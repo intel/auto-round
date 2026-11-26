@@ -1,6 +1,6 @@
 # 实验性 FP4/INT4 BKM
 
-本文记录 group size 为 16 的实验 scheme 在 Llama-3.1-8B-Instruct 上进行 HellaSwag 对比的可复现方法和结果。
+本文记录 group size 为 16 的实验结果，以及可用于 fake 格式实验的 group size 32 变体和标准 NVFP4 scheme。
 
 ## Scheme
 
@@ -10,12 +10,16 @@
 | `EXP-INT4-E4M3` | INT4 | 码值 `[-8, 7]`，signed E4M3 scale；绝对值较大的一侧映射到 -8 |
 | `EXP-INT4-UE5M3` | INT4 | 码值 `[-7, 7]`，非负 UE5M3 scale |
 | `EXP-UINT4-ZP-UE5M3` | UINT4-ZP | 无符号码 `[0, 15]`，使用逐组 zero-point 和 UE5M3 scale；反量化权重仍可为负 |
+| `EXP-FP4-UE5M3-G32` | FP4 | 与 `EXP-FP4-UE5M3` 相同，weight/activation group size 为 32 |
+| `EXP-INT4-E4M3-G32` | INT4 | 与 `EXP-INT4-E4M3` 相同，weight/activation group size 为 32 |
+| `EXP-UINT4-ZP-UE5M3-G32` | UINT4-ZP | 与 `EXP-UINT4-ZP-UE5M3` 相同，weight/activation group size 为 32 |
+| `EXP-FP4-E4M3-GS` | FP4 | 标准 `NVFP4` preset：E2M1、E4M3 scale 和 global scale |
 | `EXP-FP4-BF16` / `EXP-FP4-FP16` | FP4 | FP4，scale 使用 BF16 / FP16 |
 | `EXP-INT4-UBF16` / `EXP-INT4-UFP16` | INT4 | 码值 `[-7, 7]`，非负 BF16 / FP16 scale |
 | `EXP-UINT4-ZP-BF16` / `EXP-UINT4-ZP-FP16` | UINT4-ZP | 无符号码 `[0, 15]`，带 zero-point，scale 使用 BF16 / FP16 |
 | `EXP-INT4-BF16` / `EXP-INT4-FP16` | INT4 | 码值 `[-8, 7]`，带符号 BF16 / FP16 scale；绝对值较大的一侧映射到 -8 |
 
-所有 EXP 方案的激活都用与权重相同的格式量化（W4A4，group size 16）。BF16/FP16 scale 变体使用独立量化器，供 fake 格式实验和模型精度对比使用。`UBF16` / `UFP16` 表示对称 INT4 方案的 scale 为非负值；BF16 和 FP16 仍是浮点 dtype。
+所有 EXP 方案的激活都用与权重相同的格式量化（W4A4）；带 `G32` 的三种方案使用 group size 32，其余 EXP 方案使用 group size 16。BF16/FP16 scale 变体使用独立量化器，供 fake 格式实验和模型精度对比使用。`UBF16` / `UFP16` 表示对称 INT4 方案的 scale 为非负值；BF16 和 FP16 仍是浮点 dtype。
 旧 CLI 名称仍可使用：`EXP-FP4` 映射到 `EXP-FP4-UE5M3`，`EXP-NVSINT4` 映射到 `EXP-INT4-E4M3`，`EXP-NVINT4` 映射到 `EXP-INT4-UE5M3`，`EXP-NVINT4-ZP` 映射到 `EXP-UINT4-ZP-UE5M3`。末尾带 `S` 的 scale 方案名也仍作为对应新名称的别名。已有日志和输出目录保留原名，查看时按此映射理解。
 
 实验脚本会在新日志开头记录 `canonical_scheme`、`cli_scheme`、旧名映射、运行阶段和模型信息；成功完成标记中记录 canonical scheme 和对应日志路径。已有日志及结果目录不会重写或移动。

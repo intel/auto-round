@@ -1,6 +1,6 @@
 # Experimental FP4/INT4 BKM
 
-This note records the reproducible Llama-3.1-8B-Instruct HellaSwag comparison for the experimental group-size-16 schemes.
+This note records group-size-16 experiment results, plus group-size-32 variants and the standard NVFP4 scheme for fake-format experiments.
 
 ## Schemes
 
@@ -10,12 +10,16 @@ This note records the reproducible Llama-3.1-8B-Instruct HellaSwag comparison fo
 | `EXP-INT4-E4M3` | INT4 | Codes `[-8, 7]`, signed E4M3 scale; the larger-magnitude side maps to -8 |
 | `EXP-INT4-UE5M3` | INT4 | Codes `[-7, 7]`, nonnegative UE5M3 scale |
 | `EXP-UINT4-ZP-UE5M3` | UINT4-ZP | Unsigned codes `[0, 15]` with per-group zero-points and UE5M3 scale; dequantized weights may be negative |
+| `EXP-FP4-UE5M3-G32` | FP4 | Same as `EXP-FP4-UE5M3`, with weight/activation group size 32 |
+| `EXP-INT4-E4M3-G32` | INT4 | Same as `EXP-INT4-E4M3`, with weight/activation group size 32 |
+| `EXP-UINT4-ZP-UE5M3-G32` | UINT4-ZP | Same as `EXP-UINT4-ZP-UE5M3`, with weight/activation group size 32 |
+| `EXP-FP4-E4M3-GS` | FP4 | Standard `NVFP4` preset: E2M1 with E4M3 scale and global scale |
 | `EXP-FP4-BF16` / `EXP-FP4-FP16` | FP4 | FP4 with BF16 / FP16 scales |
 | `EXP-INT4-UBF16` / `EXP-INT4-UFP16` | INT4 | Codes `[-7, 7]` with nonnegative BF16 / FP16 scales |
 | `EXP-UINT4-ZP-BF16` / `EXP-UINT4-ZP-FP16` | UINT4-ZP | Unsigned codes `[0, 15]` with zero-point and BF16 / FP16 scales |
 | `EXP-INT4-BF16` / `EXP-INT4-FP16` | INT4 | Codes `[-8, 7]` with signed BF16 / FP16 scales; the larger-magnitude side maps to -8 |
 
-All EXP schemes quantize activations with the same format as the weights (W4A4, group size 16). The BF16/FP16 scale variants use independent quantizers and are intended for fake-format experiments and model accuracy comparisons. `UBF16` / `UFP16` marks the symmetric INT4 variant's nonnegative scales; BF16 and FP16 remain floating-point dtypes.
+All EXP schemes quantize activations with the same format as the weights (W4A4). The three `G32` schemes use group size 32; the other EXP schemes use group size 16. The BF16/FP16 scale variants use independent quantizers and are intended for fake-format experiments and model accuracy comparisons. `UBF16` / `UFP16` marks the symmetric INT4 variant's nonnegative scales; BF16 and FP16 remain floating-point dtypes.
 Legacy CLI names remain accepted: `EXP-FP4` maps to `EXP-FP4-UE5M3`, `EXP-NVSINT4` to `EXP-INT4-E4M3`, `EXP-NVINT4` to `EXP-INT4-UE5M3`, and `EXP-NVINT4-ZP` to `EXP-UINT4-ZP-UE5M3`. Scale variants ending in `S` are aliases for the corresponding names above. Existing logs and output folders keep their historical names; use this mapping when interpreting them.
 
 The experiment scripts write `canonical_scheme`, `cli_scheme`, the legacy-name mapping, run stage, and model metadata at the start of each new log. Successful completion markers record the canonical scheme and corresponding log path. Existing logs and result directories are not rewritten or moved.

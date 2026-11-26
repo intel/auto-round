@@ -83,8 +83,8 @@ def quant_tensor_exp_nvsint4(
     **kwargs,
 ):
     """Signed INT4 QDQ with signed E4M3 per-group scales."""
-    if group_size != 16:
-        raise ValueError(f"exp_nvsint4 only supports group_size=16, got {group_size}")
+    if group_size not in (16, 32):
+        raise ValueError(f"exp_nvsint4 only supports group_size=16 or 32, got {group_size}")
     tensor, orig_shape, pad_len = reshape_pad_tensor_by_group_size(tensor, group_size)
     maxq = int(2.0 ** (bits - 1))
 
@@ -118,8 +118,8 @@ def rtn_exp_nvsint4(tensor, **kwargs):
 
 @register_dtype("opt_rtn_exp_nvsint4")
 def opt_rtn_exp_nvsint4(tensor, bits=4, group_size=16, v=0, imatrix=None, q_scale_thresh=1e-5, **kwargs):
-    if group_size != 16:
-        raise ValueError(f"exp_nvsint4 only supports group_size=16, got {group_size}")
+    if group_size not in (16, 32):
+        raise ValueError(f"exp_nvsint4 only supports group_size=16 or 32, got {group_size}")
     grouped, _, _ = reshape_pad_tensor_by_group_size(tensor, group_size)
     qw = _reshape_imatrix(imatrix, grouped, group_size, bits)
     init_scale = search_scales(grouped, bits, qw=qw)
@@ -153,8 +153,8 @@ def quant_tensor_exp_nvint4(
     **kwargs,
 ):
     """Symmetric signed INT4 QDQ in [-7, 7] with unsigned E5M3 per-group scales."""
-    if group_size != 16:
-        raise ValueError(f"exp_nvint4 only supports group_size=16, got {group_size}")
+    if group_size not in (16, 32):
+        raise ValueError(f"exp_nvint4 only supports group_size=16 or 32, got {group_size}")
     tensor, orig_shape, pad_len = reshape_pad_tensor_by_group_size(tensor, group_size)
     maxq = int(2.0 ** (bits - 1))
     qmax = maxq - 1
@@ -198,8 +198,8 @@ def quant_tensor_exp_nvint4_zp(
     **kwargs,
 ):
     """Asymmetric INT4 QDQ with unsigned E5M3 scales and per-group zero points."""
-    if group_size != 16:
-        raise ValueError(f"exp_nvint4_zp only supports group_size=16, got {group_size}")
+    if group_size not in (16, 32):
+        raise ValueError(f"exp_nvint4_zp only supports group_size=16 or 32, got {group_size}")
     tensor, orig_shape, pad_len = reshape_pad_tensor_by_group_size(tensor, group_size)
     maxq = int(2.0**bits) - 1
 
@@ -235,8 +235,8 @@ def rtn_exp_nvint4(tensor, **kwargs):
 
 @register_dtype("opt_rtn_exp_nvint4")
 def opt_rtn_exp_nvint4(tensor, bits=4, group_size=16, v=0, imatrix=None, q_scale_thresh=1e-5, **kwargs):
-    if group_size != 16:
-        raise ValueError(f"exp_nvint4 only supports group_size=16, got {group_size}")
+    if group_size not in (16, 32):
+        raise ValueError(f"exp_nvint4 only supports group_size=16 or 32, got {group_size}")
     kwargs.pop("init_scale", None)
     grouped, _, _ = reshape_pad_tensor_by_group_size(tensor, group_size)
     qw = _reshape_imatrix(imatrix, grouped, group_size, bits)
@@ -252,8 +252,8 @@ def opt_rtn_exp_nvint4(tensor, bits=4, group_size=16, v=0, imatrix=None, q_scale
     )
 
 
-def search_exp_nvint4_zp_scale_zero(weight_reshape, bits, imatrix=None, q_scale_thresh=1e-5):
-    qw = _reshape_imatrix(imatrix, weight_reshape, 16, bits)
+def search_exp_nvint4_zp_scale_zero(weight_reshape, bits, imatrix=None, q_scale_thresh=1e-5, group_size=16):
+    qw = _reshape_imatrix(imatrix, weight_reshape, group_size, bits)
     maxq = 2**bits - 1
     weight = weight_reshape.to(torch.float32)
     wmin = weight.min(dim=-1, keepdim=True).values.clamp(max=0)
@@ -278,10 +278,12 @@ def rtn_exp_nvint4_zp(tensor, **kwargs):
 
 @register_dtype("opt_rtn_exp_nvint4_zp")
 def opt_rtn_exp_nvint4_zp(tensor, bits=4, group_size=16, v=0, imatrix=None, q_scale_thresh=1e-5, **kwargs):
-    if group_size != 16:
-        raise ValueError(f"exp_nvint4_zp only supports group_size=16, got {group_size}")
+    if group_size not in (16, 32):
+        raise ValueError(f"exp_nvint4_zp only supports group_size=16 or 32, got {group_size}")
     grouped, _, _ = reshape_pad_tensor_by_group_size(tensor, group_size)
-    init_scale, init_zp = search_exp_nvint4_zp_scale_zero(grouped, bits, imatrix, q_scale_thresh)
+    init_scale, init_zp = search_exp_nvint4_zp_scale_zero(
+        grouped, bits, imatrix, q_scale_thresh, group_size=group_size
+    )
     return quant_tensor_exp_nvint4_zp(
         tensor,
         bits=bits,

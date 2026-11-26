@@ -52,6 +52,10 @@ def test_exp_scale_presets_and_rtn(name, kind, dtype, symmetric, scale_dtype):
         "EXP-INT4-E4M3",
         "EXP-INT4-UE5M3",
         "EXP-UINT4-ZP-UE5M3",
+        "EXP-FP4-UE5M3-G32",
+        "EXP-INT4-E4M3-G32",
+        "EXP-UINT4-ZP-UE5M3-G32",
+        "EXP-FP4-E4M3-GS",
         "EXP-FP4-BF16",
         "EXP-FP4-FP16",
         "EXP-INT4-UBF16",
@@ -130,6 +134,9 @@ def test_exp_int4_uses_signed_levels_without_zero_point(name, scale_dtype):
         "EXP-INT4-E4M3",
         "EXP-INT4-UE5M3",
         "EXP-UINT4-ZP-UE5M3",
+        "EXP-FP4-UE5M3-G32",
+        "EXP-INT4-E4M3-G32",
+        "EXP-UINT4-ZP-UE5M3-G32",
         "EXP-FP4-BF16",
         "EXP-FP4-FP16",
         "EXP-INT4-UBF16",
@@ -143,7 +150,7 @@ def test_exp_int4_uses_signed_levels_without_zero_point(name, scale_dtype):
 def test_exp_presets_quantize_activations_like_weights(name):
     scheme = preset_name_to_scheme(name)
     assert scheme.act_bits == 4
-    assert scheme.act_group_size == scheme.group_size == 16
+    assert scheme.act_group_size == scheme.group_size
     assert scheme.act_data_type == scheme.data_type
     assert scheme.act_sym is scheme.sym
 

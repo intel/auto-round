@@ -26,22 +26,35 @@ from auto_round.schemes import preset_name_to_scheme, scheme_to_preset_name
 
 
 @pytest.mark.parametrize(
-    ("name", "expected_dtype", "expected_sym"),
+    ("name", "expected_dtype", "expected_sym", "expected_group_size"),
     [
-        ("EXP-FP4-UE5M3", "nvfp4_v2", True),
-        ("EXP-INT4-E4M3", "exp_nvsint4", True),
-        ("EXP-INT4-UE5M3", "exp_nvint4", True),
-        ("EXP-UINT4-ZP-UE5M3", "exp_nvint4_zp", False),
+        ("EXP-FP4-UE5M3", "nvfp4_v2", True, 16),
+        ("EXP-INT4-E4M3", "exp_nvsint4", True, 16),
+        ("EXP-INT4-UE5M3", "exp_nvint4", True, 16),
+        ("EXP-UINT4-ZP-UE5M3", "exp_nvint4_zp", False, 16),
+        ("EXP-FP4-UE5M3-G32", "nvfp4_v2", True, 32),
+        ("EXP-INT4-E4M3-G32", "exp_nvsint4", True, 32),
+        ("EXP-UINT4-ZP-UE5M3-G32", "exp_nvint4_zp", False, 32),
     ],
 )
-def test_exp_scheme_presets(name, expected_dtype, expected_sym):
+def test_exp_scheme_presets(name, expected_dtype, expected_sym, expected_group_size):
     scheme = preset_name_to_scheme(name)
     assert scheme.bits == 4
-    assert scheme.group_size == 16
+    assert scheme.group_size == expected_group_size
+    assert scheme.act_group_size == expected_group_size
     assert scheme.data_type == expected_dtype
     assert scheme.sym is expected_sym
     if name != "EXP-FP4-UE5M3":
         assert scheme_to_preset_name(scheme) == name
+
+
+def test_exp_fp4_e4m3_gs_is_standard_nvfp4():
+    scheme = preset_name_to_scheme("EXP-FP4-E4M3-GS")
+    nvfp4 = preset_name_to_scheme("NVFP4")
+    assert scheme == nvfp4
+    assert scheme.data_type == "nv_fp"
+    assert scheme.act_data_type == "nv_fp4_with_static_gs"
+    assert scheme.group_size == scheme.act_group_size == 16
 
 
 @pytest.mark.parametrize(
@@ -114,13 +127,20 @@ def test_exp_int4_qdq_scale_format_and_gradient(data_type, quant_func):
         ("exp_nvint4_zp", quant_tensor_exp_nvint4_zp),
     ],
 )
-def test_exp_int4_rtn_dispatch_and_group_size(data_type, quant_func):
-    selected, selected_name = get_quant_func(data_type, bits=4, sym=data_type != "exp_nvint4_zp", iters=1)
+@pytest.mark.parametrize("group_size", [16, 32])
+def test_exp_int4_rtn_dispatch_and_group_size(data_type, quant_func, group_size):
+    selected, selected_name = get_quant_func(
+        data_type, bits=4, sym=data_type != "exp_nvint4_zp", group_size=group_size, iters=1
+    )
     assert selected is quant_func
     assert selected_name == data_type
 
-    with pytest.raises(ValueError, match="group_size=16"):
-        quant_func(torch.randn(2, 32), bits=4, group_size=32)
+    quantized, scale, _ = quant_func(torch.randn(2, group_size), bits=4, group_size=group_size)
+    assert quantized.shape == (2, group_size)
+    assert scale.shape == (2, 1)
+
+    with pytest.raises(ValueError, match="group_size=16 or 32"):
+        quant_func(torch.randn(2, 64), bits=4, group_size=64)
 
 
 def test_exp_int4_optimized_tuning_dispatch():
@@ -130,6 +150,25 @@ def test_exp_int4_optimized_tuning_dispatch():
     assert get_optimized_quant_func("exp_nvint4") is quant_tensor_exp_nvint4
     assert resolve_optimized_init_scale_zero_fn("exp_nvint4_zp") is not None
     assert get_optimized_quant_func("exp_nvint4_zp") is quant_tensor_exp_nvint4_zp
+
+
+@pytest.mark.parametrize(
+    "quant_func_name",
+    ["opt_rtn_exp_nvsint4", "opt_rtn_exp_nvint4", "opt_rtn_exp_nvint4_zp"],
+)
+def test_exp_int4_opt_rtn_supports_group_size_32(quant_func_name):
+    from auto_round.data_type import exp
+
+    quant_func = getattr(exp, quant_func_name)
+    tensor = torch.randn(4, 32)
+    qdq, scale, zero = quant_func(tensor, bits=4, group_size=32, imatrix=torch.rand_like(tensor))
+
+    assert qdq.shape == tensor.shape
+    assert scale.shape == (4, 1)
+    assert torch.isfinite(qdq).all()
+    assert torch.isfinite(scale).all()
+    if quant_func_name == "opt_rtn_exp_nvint4_zp":
+        assert zero.shape == (4, 1)
 
 
 def test_exp_nvint4_zp_opt_rtn_does_not_use_neuqi(monkeypatch):
