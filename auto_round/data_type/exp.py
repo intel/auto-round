@@ -293,3 +293,74 @@ def opt_rtn_exp_nvint4_zp(tensor, bits=4, group_size=16, v=0, imatrix=None, q_sc
         init_zp=init_zp,
         q_scale_thresh=q_scale_thresh,
     )
+
+
+@register_dtype("exp_nvsint8")
+def quant_tensor_exp_nvsint8(tensor, bits=8, group_size=32, **kwargs):
+    return quant_tensor_exp_nvsint4(tensor, bits=bits, group_size=group_size, **kwargs)
+
+
+@register_dtype("rtn_exp_nvsint8")
+def rtn_exp_nvsint8(tensor, **kwargs):
+    return quant_tensor_exp_nvsint8(tensor, **kwargs)
+
+
+@register_dtype("opt_rtn_exp_nvsint8")
+def opt_rtn_exp_nvsint8(tensor, bits=8, group_size=32, **kwargs):
+    return opt_rtn_exp_nvsint4(tensor, bits=bits, group_size=group_size, **kwargs)
+
+
+@register_dtype("exp_nvint8_zp")
+def quant_tensor_exp_nvint8_zp(tensor, bits=8, group_size=32, **kwargs):
+    return quant_tensor_exp_nvint4_zp(tensor, bits=bits, group_size=group_size, **kwargs)
+
+
+@register_dtype("rtn_exp_nvint8_zp")
+def rtn_exp_nvint8_zp(tensor, **kwargs):
+    return quant_tensor_exp_nvint8_zp(tensor, **kwargs)
+
+
+@register_dtype("opt_rtn_exp_nvint8_zp")
+def opt_rtn_exp_nvint8_zp(tensor, bits=8, group_size=32, **kwargs):
+    return opt_rtn_exp_nvint4_zp(tensor, bits=bits, group_size=group_size, **kwargs)
+
+
+@register_dtype("exp_fp8_ue5m3")
+def quant_tensor_exp_fp8_ue5m3(
+    tensor, group_size=32, v=0, max_scale=1.0, tensor_max=None, tensor_min=None, q_scale_thresh=1e-5, **kwargs
+):
+    if group_size != 32:
+        raise ValueError(f"exp_fp8_ue5m3 only supports group_size=32, got {group_size}")
+    orig_dtype = tensor.dtype
+    grouped, orig_shape, pad_len = reshape_pad_tensor_by_group_size(tensor, group_size)
+    fp8_max = torch.finfo(torch.float8_e4m3fn).max
+    if tensor_max is None:
+        amax = grouped.abs().amax(dim=-1, keepdim=True)
+    elif isinstance(tensor_max, torch.Tensor):
+        amax = tensor_max.to(grouped.device).abs()
+        if tensor_min is not None:
+            amax = torch.maximum(amax, tensor_min.to(grouped.device).abs())
+        if amax.ndim == grouped.ndim - 1:
+            amax = amax.unsqueeze(-1)
+    else:
+        amax = torch.full_like(grouped[..., :1], abs(tensor_max))
+        if tensor_min is not None:
+            amax = torch.maximum(amax, torch.as_tensor(tensor_min, device=grouped.device).abs())
+    if isinstance(max_scale, torch.Tensor):
+        max_scale = max_scale.to(grouped.device)
+        if max_scale.ndim == grouped.ndim - 1:
+            max_scale = max_scale.unsqueeze(-1)
+    scale = _cast_scale(amax * max_scale / fp8_max, signed=False, q_scale_thresh=q_scale_thresh)
+    if tensor.dtype == torch.float16:
+        grouped = grouped.to(torch.bfloat16)
+    if isinstance(v, torch.Tensor):
+        v = v.to(grouped.device)
+    normalized = (grouped / scale + v).clamp(-fp8_max, fp8_max)
+    fp8_values = float8_e4m3fn_ste(normalized)
+    qdq = revert_tensor_by_pad(fp8_values * scale, orig_shape=orig_shape, pad_len=pad_len).to(orig_dtype)
+    return qdq, scale, None
+
+
+@register_dtype(("rtn_exp_fp8_ue5m3", "opt_rtn_exp_fp8_ue5m3"))
+def rtn_exp_fp8_ue5m3(tensor, **kwargs):
+    return quant_tensor_exp_fp8_ue5m3(tensor, **kwargs)

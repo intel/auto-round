@@ -26,20 +26,24 @@ from auto_round.schemes import preset_name_to_scheme, scheme_to_preset_name
 
 
 @pytest.mark.parametrize(
-    ("name", "expected_dtype", "expected_sym", "expected_group_size"),
+    ("name", "expected_dtype", "expected_sym", "expected_group_size", "expected_bits"),
     [
-        ("EXP-FP4-UE5M3", "nvfp4_v2", True, 16),
-        ("EXP-INT4-E4M3", "exp_nvsint4", True, 16),
-        ("EXP-INT4-UE5M3", "exp_nvint4", True, 16),
-        ("EXP-UINT4-ZP-UE5M3", "exp_nvint4_zp", False, 16),
-        ("EXP-FP4-UE5M3-G32", "nvfp4_v2", True, 32),
-        ("EXP-INT4-E4M3-G32", "exp_nvsint4", True, 32),
-        ("EXP-UINT4-ZP-UE5M3-G32", "exp_nvint4_zp", False, 32),
+        ("EXP-FP4-UE5M3", "nvfp4_v2", True, 16, 4),
+        ("EXP-INT4-E4M3", "exp_nvsint4", True, 16, 4),
+        ("EXP-INT4-UE5M3", "exp_nvint4", True, 16, 4),
+        ("EXP-UINT4-ZP-UE5M3", "exp_nvint4_zp", False, 16, 4),
+        ("EXP-FP4-UE5M3-G32", "nvfp4_v2", True, 32, 4),
+        ("EXP-INT4-E4M3-G32", "exp_nvsint4", True, 32, 4),
+        ("EXP-UINT4-ZP-UE5M3-G32", "exp_nvint4_zp", False, 32, 4),
+        ("EXP-INT8-E4M3-G32", "exp_nvsint8", True, 32, 8),
+        ("EXP-UINT8-ZP-UE5M3-G32", "exp_nvint8_zp", False, 32, 8),
+        ("EXP-FP8-UE5M3-G32", "exp_fp8_ue5m3", True, 32, 8),
     ],
 )
-def test_exp_scheme_presets(name, expected_dtype, expected_sym, expected_group_size):
+def test_exp_scheme_presets(name, expected_dtype, expected_sym, expected_group_size, expected_bits):
     scheme = preset_name_to_scheme(name)
-    assert scheme.bits == 4
+    assert scheme.bits == expected_bits
+    assert scheme.act_bits == expected_bits
     assert scheme.group_size == expected_group_size
     assert scheme.act_group_size == expected_group_size
     assert scheme.data_type == expected_dtype
@@ -169,6 +173,49 @@ def test_exp_int4_opt_rtn_supports_group_size_32(quant_func_name):
     assert torch.isfinite(scale).all()
     if quant_func_name == "opt_rtn_exp_nvint4_zp":
         assert zero.shape == (4, 1)
+
+
+@pytest.mark.parametrize(
+    ("scheme_name", "scale_format"),
+    [
+        ("EXP-INT8-E4M3-G32", "e4m3"),
+        ("EXP-UINT8-ZP-UE5M3-G32", "ue5m3"),
+        ("EXP-FP8-UE5M3-G32", "ue5m3"),
+    ],
+)
+def test_exp_8bit_g32_opt_rtn_qdq(scheme_name, scale_format):
+    scheme = preset_name_to_scheme(scheme_name)
+    quant_func, selected_name = get_quant_func(
+        scheme.data_type,
+        bits=scheme.bits,
+        sym=scheme.sym,
+        group_size=scheme.group_size,
+        iters=0,
+    )
+    assert selected_name.startswith("opt_rtn_")
+    tensor = torch.randn(4, 32)
+    qdq, scale, zero = quant_func(
+        tensor,
+        bits=scheme.bits,
+        group_size=scheme.group_size,
+        imatrix=torch.rand_like(tensor),
+    )
+
+    assert qdq.shape == tensor.shape
+    assert scale.shape == (4, 1)
+    assert torch.isfinite(qdq).all()
+    assert torch.isfinite(scale).all()
+    if scale_format == "e4m3":
+        assert torch.equal(scale, scale.to(torch.float8_e4m3fn).float())
+    else:
+        from auto_round.data_type.nvfp import cast_to_ue5m3
+
+        assert torch.equal(scale, cast_to_ue5m3(scale))
+    if scheme.data_type == "exp_nvint8_zp":
+        assert zero.shape == (4, 1)
+        assert ((zero >= 0) & (zero <= 255)).all()
+    else:
+        assert zero is None or zero == 128
 
 
 def test_exp_nvint4_zp_opt_rtn_does_not_use_neuqi(monkeypatch):

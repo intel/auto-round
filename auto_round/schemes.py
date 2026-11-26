@@ -807,14 +807,16 @@ NVFP4_E5M3 = QuantizationScheme.from_dict(
     }
 )
 
-def _make_exp_weight_act_scheme(data_type: str, sym: bool = True, group_size: int = 16) -> QuantizationScheme:
+def _make_exp_weight_act_scheme(
+    data_type: str, sym: bool = True, group_size: int = 16, bits: int = 4
+) -> QuantizationScheme:
     return QuantizationScheme.from_dict(
         {
-            "bits": 4,
+            "bits": bits,
             "group_size": group_size,
             "data_type": data_type,
             "sym": sym,
-            "act_bits": 4,
+            "act_bits": bits,
             "act_group_size": group_size,
             "act_data_type": data_type,
             "act_sym": sym,
@@ -828,6 +830,9 @@ EXP_NVINT4_ZP = _make_exp_weight_act_scheme("exp_nvint4_zp", sym=False)
 EXP_FP4_UE5M3_G32 = _make_exp_weight_act_scheme("nvfp4_v2", group_size=32)
 EXP_NVSINT4_G32 = _make_exp_weight_act_scheme("exp_nvsint4", group_size=32)
 EXP_NVINT4_ZP_G32 = _make_exp_weight_act_scheme("exp_nvint4_zp", sym=False, group_size=32)
+EXP_NVSINT8_G32 = _make_exp_weight_act_scheme("exp_nvsint8", group_size=32, bits=8)
+EXP_NVINT8_ZP_G32 = _make_exp_weight_act_scheme("exp_nvint8_zp", sym=False, group_size=32, bits=8)
+EXP_FP8_UE5M3_G32 = _make_exp_weight_act_scheme("exp_fp8_ue5m3", group_size=32, bits=8)
 
 
 def _make_exp_scale_scheme(kind: str, scale: str) -> QuantizationScheme:
@@ -981,6 +986,9 @@ PRESET_SCHEMES = {
     "EXP-FP4-UE5M3-G32": EXP_FP4_UE5M3_G32,
     "EXP-INT4-E4M3-G32": EXP_NVSINT4_G32,
     "EXP-UINT4-ZP-UE5M3-G32": EXP_NVINT4_ZP_G32,
+    "EXP-INT8-E4M3-G32": EXP_NVSINT8_G32,
+    "EXP-UINT8-ZP-UE5M3-G32": EXP_NVINT8_ZP_G32,
+    "EXP-FP8-UE5M3-G32": EXP_FP8_UE5M3_G32,
     "EXP-FP4-E4M3-GS": NVFP4,
     **EXP_SCALE_SCHEMES,
     "NVFP4_E5M3_GS": NVFP4_E5M3_GS,
