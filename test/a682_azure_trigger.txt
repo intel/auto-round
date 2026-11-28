@@ -1,0 +1,1 @@
+A682 Azure Pipelines fork-build probe trigger file (benign).
