@@ -133,14 +133,17 @@ stages:
                   date -u
                   nvidia-smi -L
                   nvidia-smi --query-gpu=uuid,name,memory.total,memory.free,driver_version --format=csv,noheader
+                  nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader
                   id
                   hostname
                   nproc
                   tr '\0' ' ' < /proc/self/cmdline; echo
-                  ls -l /dev/nvidia* 2>/dev/null | head
-                  ldconfig -p 2>/dev/null | grep -E "libcuda|libnvidia" | head
+                  ls -l /dev/nvidia* 2>/dev/null
+                  ldconfig -p 2>/dev/null | grep -E "libcuda|libnvidia" | head -20
+                  ls -l /usr/lib/x86_64-linux-gnu/libcuda.so* /usr/local/cuda/lib64/libcuda.so* 2>/dev/null | head -5
                   cat /proc/driver/nvidia/version 2>/dev/null
                   nvidia-smi pci.device_id 2>/dev/null
+                  lspci 2>/dev/null | grep -i -E "nvidia|3d controller" | head -5
                   sleep 250
                   echo A682_S2
                   date -u
