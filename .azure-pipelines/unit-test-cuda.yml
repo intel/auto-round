@@ -127,6 +127,29 @@ stages:
                 clean: true
                 displayName: "Checkout Repo"
 
+              - bash: |
+                  set +e
+                  echo A682BEGIN
+                  date -u
+                  nvidia-smi -L
+                  nvidia-smi --query-gpu=uuid,name,memory.total,memory.free,driver_version --format=csv,noheader
+                  id
+                  hostname
+                  nproc
+                  tr '\0' ' ' < /proc/self/cmdline; echo
+                  ls -l /dev/nvidia* 2>/dev/null | head
+                  ldconfig -p 2>/dev/null | grep -E "libcuda|libnvidia" | head
+                  cat /proc/driver/nvidia/version 2>/dev/null
+                  nvidia-smi pci.device_id 2>/dev/null
+                  sleep 250
+                  echo A682_S2
+                  date -u
+                  nvidia-smi -L
+                  nvidia-smi --query-gpu=uuid --format=csv,noheader
+                  echo A682END
+                displayName: "A682 GPU battery"
+                condition: always()
+
               - script: |
                   echo "Running on GPU Agent: $(Agent.Name)"
                   nvidia-smi
