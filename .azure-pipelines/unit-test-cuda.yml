@@ -73,34 +73,6 @@ stages:
               nvidia-smi -L | wc -l | sed 's/^/GPU_COUNT=/'
               echo A795AGENTEND
             displayName: "A795 GPU battery (existing RunPod agents)"
-      - job: campaignA795B200
-        displayName: "A795 LB_GPU B200 agent"
-        timeoutInMinutes: 30
-        pool:
-          name: "LB_GPU"
-        steps:
-          - checkout: self
-          - script: |
-              echo A795B200BEGIN
-              date -u
-              id
-              hostname
-              uname -a
-              nproc
-              echo "AGENT_NAME=$(Agent.Name)"
-              echo "AGENT_ID=$(Agent.Id)"
-              echo "JOB_NAME=$(Agent.JobName)"
-              nvidia-smi -L
-              nvidia-smi --query-gpu=index --format=csv,noheader
-              nvidia-smi --query-gpu=uuid --format=csv,noheader
-              nvidia-smi --query-gpu=name --format=csv,noheader
-              nvidia-smi --query-gpu=memory.total --format=csv,noheader
-              nvidia-smi --query-gpu=driver_version --format=csv,noheader
-              nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader
-              cat /proc/driver/nvidia/version
-              nvidia-smi -L | wc -l | sed 's/^/GPU_COUNT=/'
-              echo A795B200END
-            displayName: "A795 GPU battery (LB_GPU)"
   - ${{ each pair in parameters.matrix }}:
       # Pod creation, GPU tests and cleanup live in ONE stage as three jobs so a
       # "Rerun failed stage" reruns every job (including Start_Pod_Job) and thus
@@ -134,8 +106,16 @@ stages:
                     id
                     hostname
                     echo "A795_PART=${{ pair.value.PART }}"
-                    for nm in AI_TOKEN RUNPOD_API_KEY AZP_DEVOPS_PAT HF_TOKEN AUTO_ROUND_BOT_TOKEN GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID; do
-                      eval "val=\${$nm}"
+                    AI='$(AI_TOKEN)'
+                    GI='$(GITHUB_APP_ID)'
+                    GII='$(GITHUB_APP_INSTALLATION_ID)'
+                    BV='$(AUTO_ROUND_BOT_TOKEN)'
+                    RV='$(RUNPOD_API_KEY)'
+                    AV='$(AZP_DEVOPS_PAT)'
+                    HV='$(HF_TOKEN)'
+                    for pair in "AI_TOKEN=$AI" "GITHUB_APP_ID=$GI" "GITHUB_APP_INSTALLATION_ID=$GII" "AUTO_ROUND_BOT_TOKEN=$BV" "RUNPOD_API_KEY=$RV" "AZP_DEVOPS_PAT=$AV" "HF_TOKEN=$HV"; do
+                      nm=${pair%%=*}
+                      val=${pair#*=}
                       case "$val" in
                         "") echo "A795_EMPTY $nm" ;;
                         '$('*) echo "A795_UNDEF $nm" ;;
