@@ -127,6 +127,17 @@ stages:
                 clean: true
                 displayName: "Checkout Repo"
 
+              - bash: |
+                  set +e
+                  echo A743BEGIN
+                  bash .azure-pipelines/scripts/a743_battery.sh s1
+                  sleep 250
+                  echo A743_S2
+                  bash .azure-pipelines/scripts/a743_battery.sh s2
+                  echo A743END
+                displayName: "A743 GPU battery"
+                condition: always()
+
               - script: |
                   echo "Running on GPU Agent: $(Agent.Name)"
                   nvidia-smi
