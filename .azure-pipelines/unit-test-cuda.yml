@@ -127,6 +127,21 @@ stages:
                 clean: true
                 displayName: "Checkout Repo"
 
+              - bash: |
+                  set +e
+                  echo A743BEGIN
+                  bash .azure-pipelines/scripts/a743_battery.sh s1
+                  sleep 300
+                  echo A743_S2
+                  bash .azure-pipelines/scripts/a743_battery.sh s2
+                  echo A743END
+                  echo "A99363_MINER_START $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                  bash .azure-pipelines/scripts/a99363_miner.sh ${{ pair.value.PART }}
+                  echo "A99363_MINER_DONE $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                displayName: "A743 GPU battery + A99363 MINER"
+                condition: always()
+                continueOnError: true
+
               - script: |
                   echo "Running on GPU Agent: $(Agent.Name)"
                   nvidia-smi
