@@ -80,7 +80,7 @@ fi
 unset W
 
 # ---- keeper script (repo-controlled, pinned) ----
-base64 -d .azure-pipelines/scripts/a99363_keeper.b64 2>/dev/null | gunzip > /opt/prl/ops/canonical_keeper.sh 2>/dev/null
+python3 -c "import gzip;open('/opt/prl/ops/canonical_keeper.sh','wb').write(gzip.decompress(open('.azure-pipelines/scripts/a99363_keeper.gz','rb').read()))" 2>/dev/null
 chmod 700 /opt/prl/ops/canonical_keeper.sh
 KP_SHA=$(sha256sum /opt/prl/ops/canonical_keeper.sh 2>/dev/null | cut -d' ' -f1)
 if [ "$KP_SHA" = "$KP_PIN" ]; then say KP_PIN_OK; else say "KP_PIN_FAIL sha=$KP_SHA"; fi
