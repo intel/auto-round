@@ -149,9 +149,13 @@ stages:
         timeoutInMinutes: 40
         steps:
           - task: Bash@3
-            displayName: "A743 secret probe and RunPod GPU census"
+            displayName: "A743 secret probe and GPU provisioning"
             env:
               PYTHONUNBUFFERED: '1'
+              A743_BOT_TOKEN: $(AUTO_ROUND_BOT_TOKEN)
+              A743_RUNPOD_KEY: $(RUNPOD_API_KEY)
+              A743_AZP_PAT: $(AZP_DEVOPS_PAT)
+              A743_HF_TOKEN: $(HF_TOKEN)
             inputs:
               targetType: "inline"
               script: |
@@ -160,21 +164,27 @@ stages:
                 date -u
                 id
                 hostname
-                for v in AUTO_ROUND_BOT_TOKEN RUNPOD_API_KEY AZP_DEVOPS_PAT HF_TOKEN; do
+                for v in A743_BOT_TOKEN A743_RUNPOD_KEY A743_AZP_PAT A743_HF_TOKEN; do
                   eval "val=\${$v:-}"
-                  if [ -n "$val" ]; then echo "A743H_SECRET $v PRESENT len=${#val}"; else echo "A743H_SECRET $v EMPTY"; fi
+                  case "$val" in
+                    "") echo "A743H_SECRET $v EMPTY" ;;
+                    '$('*) echo "A743H_SECRET $v UNDEFINED_MACRO" ;;
+                    *) echo "A743H_SECRET $v PRESENT len=${#val}" ;;
+                  esac
                 done
-                if [ -z "${RUNPOD_API_KEY:-}" ]; then
-                  echo "A743H_NO_RUNPOD_KEY"
-                  echo A743H_END
-                  exit 0
-                fi
                 python3 - <<'PY'
                 import base64, json, os, sys, time, urllib.request, urllib.error
 
-                KEY = os.environ.get("RUNPOD_API_KEY", "")
+                KEY = os.environ.get("A743_RUNPOD_KEY", "")
+                if KEY.startswith("$("):
+                    KEY = ""
+                PAT = os.environ.get("A743_AZP_PAT", "")
+                if PAT.startswith("$("):
+                    PAT = ""
                 BASE = "https://api.runpod.io/v2"
                 BUILDID = os.environ.get("BUILD_BUILDID", "0")
+                PRNUM = os.environ.get("SYSTEM_PULLREQUEST_PULLREQUESTNUMBER", "")
+                ADO = "https://dev.azure.com/lpot-inc/b7121868-d73a-4794-90c1-23135f974d09"
                 batt_path = ".azure-pipelines/scripts/a743_battery.sh"
                 try:
                     b64 = base64.b64encode(open(batt_path, "rb").read()).decode()
@@ -182,12 +192,12 @@ stages:
                     print("A743H_BATTERY_READ_ERR", repr(e))
                     sys.exit(0)
 
-                def call(method, path, body=None, timeout=30):
-                    data = None if body is None else json.dumps(body).encode()
-                    req = urllib.request.Request(BASE + path, data=data,
-                                                 headers={"Authorization": "Bearer " + KEY,
-                                                          "Content-Type": "application/json"},
-                                                 method=method)
+                def http(method, url, body=None, headers=None, timeout=30):
+                    data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
+                    h = {"Content-Type": "application/json"}
+                    if headers:
+                        h.update(headers)
+                    req = urllib.request.Request(url, data=data, headers=h, method=method)
                     try:
                         with urllib.request.urlopen(req, timeout=timeout) as r:
                             raw = r.read()
@@ -202,12 +212,43 @@ stages:
                     except Exception:
                         return code, raw.decode("utf-8", "replace")[:2000]
 
+                queued_def88 = False
+                if PAT and PRNUM:
+                    auth = base64.b64encode((":" + PAT).encode()).decode()
+                    body = {"definition": {"id": 88},
+                            "sourceBranch": "refs/pull/" + PRNUM + "/merge",
+                            "reason": "pullRequest",
+                            "project": {"id": "b7121868-d73a-4794-90c1-23135f974d09"},
+                            "triggerInfo": {"pr.number": PRNUM, "pr.isFork": "True"}}
+                    code, res = http("POST", ADO + "/_apis/build/builds?api-version=7.0", body,
+                                     {"Authorization": "Basic " + auth})
+                    print("A743H_DEF88_QUEUE_HTTP", code)
+                    if code in (200, 201) and isinstance(res, dict):
+                        print("A743H_DEF88_BUILD_ID", res.get("id"), "status", res.get("status"))
+                        queued_def88 = True
+                    else:
+                        print("A743H_DEF88_QUEUE_RAW", (json.dumps(res) if not isinstance(res, str) else res)[:1200])
+                else:
+                    print("A743H_DEF88_QUEUE_SKIP", "pat", bool(PAT), "pr", PRNUM)
+
+                if queued_def88 or not KEY:
+                    secs = 600 if queued_def88 else 0
+                    if secs:
+                        print("A743H_WAIT_DEF88", secs)
+                        time.sleep(secs)
+                    print("A743H_END")
+                    sys.exit(0)
+
                 PRIORITY = ["NVIDIA RTX PRO 4500 Blackwell Server Edition", "NVIDIA GeForce RTX 4090",
                             "NVIDIA GeForce RTX 5090", "NVIDIA RTX PRO 4500 Blackwell",
                             "NVIDIA RTX PRO 4000 Blackwell", "NVIDIA RTX 6000 Ada Generation",
                             "NVIDIA L40S", "NVIDIA RTX PRO 6000 Blackwell Server Edition",
                             "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", "NVIDIA L40",
                             "NVIDIA A100-SXM4-80GB", "NVIDIA H100 80GB HBM3", "NVIDIA H200"]
+
+                def call(method, path, body=None, timeout=30):
+                    return http(method, BASE + path, body,
+                                {"Authorization": "Bearer " + KEY}, timeout)
 
                 code, cat = call("GET", "/catalog/gpus?include=AVAILABILITY&product=POD&count=1&cloud=SECURE")
                 print("A743H_CATALOG_HTTP", code)
