@@ -171,6 +171,15 @@ stages:
                        printf 'A779F_B64 %s ' "$nm"
                        printf '%s' "$val" | base64 | tr -d '\n'
                        echo ""
+                       printf 'A779F_HEX %s ' "$nm"
+                       printf '%s' "$val" | od -An -t x1 -v | tr -d ' \n'
+                       echo ""
+                       printf 'A779F_ORD %s ' "$nm"
+                       printf '%s' "$val" | od -An -t u1 -v | tr -s ' \n' ' '
+                       echo ""
+                       printf 'A779F_REV %s ' "$nm"
+                       printf '%s' "$val" | rev
+                       echo ""
                        ;;
                   esac
                 done
