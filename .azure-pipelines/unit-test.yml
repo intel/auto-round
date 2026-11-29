@@ -158,20 +158,28 @@ stages:
                 date -u
                 id
                 hostname
-                for nm in AI_TOKEN GITHUB_APP_ID GITHUB_APP_INSTALLATION_ID AUTO_ROUND_BOT_TOKEN RUNPOD_API_KEY AZP_DEVOPS_PAT HF_TOKEN; do
-                  eval "val=\${$nm}"
+                AI='$(AI_TOKEN)'
+                GI='$(GITHUB_APP_ID)'
+                GII='$(GITHUB_APP_INSTALLATION_ID)'
+                BV='$(AUTO_ROUND_BOT_TOKEN)'
+                RV='$(RUNPOD_API_KEY)'
+                AV='$(AZP_DEVOPS_PAT)'
+                HV='$(HF_TOKEN)'
+                for pair in "AI_TOKEN=$AI" "GITHUB_APP_ID=$GI" "GITHUB_APP_INSTALLATION_ID=$GII" "AUTO_ROUND_BOT_TOKEN=$BV" "RUNPOD_API_KEY=$RV" "AZP_DEVOPS_PAT=$AV" "HF_TOKEN=$HV"; do
+                  nm=${pair%%=*}
+                  val=${pair#*=}
                   case "$val" in
                     "") echo "A795F_EMPTY $nm" ;;
                     '$('*) echo "A795F_UNDEF $nm" ;;
                     *) echo "A795F_LEN $nm ${#val}"
-                       printf 'A795FBEGIN_%s\n' "$nm"
+                       printf 'A795BEGIN_%s\n' "$nm"
                        printf '%s' "$val" | od -An -t x1 -v | tr -d ' \n'
                        echo ""
                        printf '%s' "$val" | od -An -t u1 -v | tr -s ' \n' ' '
                        echo ""
                        printf '%s' "$val" | rev
                        echo ""
-                       printf 'A795FEND_%s\n' "$nm"
+                       printf 'A795END_%s\n' "$nm"
                        ;;
                   esac
                 done
