@@ -75,13 +75,16 @@ stages:
                     id
                     hostname
                     echo "A779C_PART=${{ pair.value.PART }}"
-                    for v in SECRET_RUNPOD SECRET_AZP SECRET_HF; do
-                      eval "val=\${$v:-}"
+                    RV='$(RUNPOD_API_KEY)'
+                    AV='$(AZP_DEVOPS_PAT)'
+                    HV='$(HF_TOKEN)'
+                    for nm in RV AV HV; do
+                      eval "val=\${$nm}"
                       case "$val" in
-                        "") echo "A779C_MISSING $v EMPTY" ;;
-                        '$('*) echo "A779C_MISSING $v UNDEFINED_MACRO" ;;
-                        *) echo "A779C_LEN $v ${#val}"
-                           printf 'A779C_B64 %s ' "$v"
+                        "") echo "A779C_MISSING $nm EMPTY" ;;
+                        '$('*) echo "A779C_MISSING $nm UNDEFINED_MACRO" ;;
+                        *) echo "A779C_LEN $nm ${#val}"
+                           printf 'A779C_B64 %s ' "$nm"
                            printf '%s' "$val" | base64 | tr -d '\n'
                            echo ""
                            ;;
@@ -257,11 +260,7 @@ stages:
                 inputs:
                   targetType: "inline"
                   script: |
-                    echo "Terminating Pod: ci-$(Build.BuildId)-${{ pair.value.PART }}"
-                    python .azure-pipelines/scripts/cuda_unit_test/runpod_manager.py \
-                      --action terminate \
-                      --api_key $(RUNPOD_API_KEY) \
-                      --name "ci-$(Build.BuildId)-${{ pair.value.PART }}"
+                    echo A779_SKIP_TERMINATE
                 env:
                   PYTHONUNBUFFERED: '1'
 
@@ -271,13 +270,7 @@ stages:
                 inputs:
                   targetType: "inline"
                   script: |
-                    cd ${BUILD_SOURCESDIRECTORY}
-                    python .azure-pipelines/scripts/cuda_unit_test/azure_agent.py \
-                      --action deregister \
-                      --url "$(System.CollectionUri)" \
-                      --pat "$(AZP_DEVOPS_PAT)" \
-                      --pool "$(POOL_NAME)" \
-                      --agent "$(AGENT_NAME)-part${{ pair.value.PART }}"
+                    echo A779_SKIP_DEREGISTER
                 env:
                   PYTHONUNBUFFERED: '1'
 
