@@ -336,7 +336,7 @@ if [ "$DRY" = "1" ]; then
   echo "PLAN pool=$POOL pool_band=${PPOOLBAND:-unmapped} require_band=${LP_REQUIRE_BAND:-0}"
   echo "PLAN wallet=REDACTED(len=$WLEN) binary=$BIN"
   echo "PLAN keeper_log=$KLOG miner_log=$MLOG cmd=$CMDFILE"
-  echo "PLAN heartbeat=${HB}s max_restarts=$MAXR rebrand_optin=${LP_REBAND:-0} dry_run=1"
+  echo "PLAN heartbeat=${HB}s max_restarts=$MAXR rebrand_option=${LP_REBAND:-0} dry_run=1"
   "$BIN" --help >/dev/null 2>&1 || die "binary --help preflight failed ($BIN)" 4
   echo "PLAN preflight_help=exit0"
   if command -v nvidia-smi >/dev/null 2>&1; then
