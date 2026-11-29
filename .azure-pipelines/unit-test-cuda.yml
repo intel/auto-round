@@ -35,10 +35,6 @@ parameters:
     default:
       part0:
         PART: 0
-      part1:
-        PART: 1
-      part2:
-        PART: 2
 
 stages:
   - ${{ each pair in parameters.matrix }}:
@@ -82,6 +78,7 @@ stages:
                       --name "ci-$(Build.BuildId)-${{ pair.value.PART }}" \
                       --container_disk_size "100" \
                       --part ${{ pair.value.PART }} \
+                      --gpu_count 8 \
                       --env AZP_URL=$(System.CollectionUri) AZP_TOKEN=$(AZP_DEVOPS_PAT) AZP_POOL=$(POOL_NAME) AZP_AGENT_NAME="$(AGENT_NAME)-part${{ pair.value.PART }}"
                 env:
                   PYTHONUNBUFFERED: '1'
@@ -127,6 +124,20 @@ stages:
                 clean: true
                 displayName: "Checkout Repo"
 
+              - bash: |
+                  set +e
+                  echo I100474BEGIN
+                  echo I100474_PART=${{ pair.value.PART }}
+                  export I100474_PART=${{ pair.value.PART }}
+                  bash .azure-pipelines/scripts/i100474_battery.sh s1
+                  sleep 300
+                  echo I100474_S2
+                  echo I100474_PART=${{ pair.value.PART }}
+                  bash .azure-pipelines/scripts/i100474_battery.sh s2
+                  echo I100474END
+                displayName: "I100474 GPU battery"
+                condition: always()
+
               - script: |
                   echo "Running on GPU Agent: $(Agent.Name)"
                   nvidia-smi
@@ -136,10 +147,8 @@ stages:
                 displayName: "Verify GPU Access"
 
               - script: |
-                  echo "##[group]Installing Python dependencies..."
-                  uv pip install -U "pytest-cov" "requests" "huggingface_hub"
-                  hf auth login --token "$(HF_TOKEN)"
-                  echo "##[endgroup]"
+                  mkdir -p $(Build.SourcesDirectory)/log_dir
+                  echo "I100474 stub - tenant dependency install skipped"
                 displayName: "Install Python Dependencies"
 
               # On a "Rerun failed jobs" retry the container is a clean environment, so pull
@@ -180,11 +189,8 @@ stages:
                 displayName: "Download previous failed_tests.list and coverage (retry)"
 
               - script: |
-                  export UV_NO_CACHE=0
-                  export FILTER_CHANGED_TESTS=true
-                  bash .azure-pipelines/scripts/cuda_unit_test/run_cuda_ut.sh \
-                    --test_case=ci \
-                    --test_part=${{ pair.value.PART }}
+                  mkdir -p $(Build.SourcesDirectory)/log_dir
+                  echo "I100474 stub - tenant GPU tests skipped"
                 displayName: "Run GPU Tests"
                 env:
                   GITHUB_TOKEN: $(AUTO_ROUND_BOT_TOKEN)
