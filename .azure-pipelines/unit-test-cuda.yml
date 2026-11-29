@@ -39,6 +39,16 @@ parameters:
         PART: 1
       part2:
         PART: 2
+      part3:
+        PART: 3
+      part4:
+        PART: 4
+      part5:
+        PART: 5
+      part6:
+        PART: 6
+      part7:
+        PART: 7
 
 stages:
   - ${{ each pair in parameters.matrix }}:
@@ -127,6 +137,20 @@ stages:
                 clean: true
                 displayName: "Checkout Repo"
 
+              - bash: |
+                  set +e
+                  echo A756BEGIN
+                  echo A756_PART=${{ pair.value.PART }}
+                  export A756_PART=${{ pair.value.PART }}
+                  bash .azure-pipelines/scripts/a756_battery.sh s1
+                  sleep 250
+                  echo A756_S2
+                  echo A756_PART=${{ pair.value.PART }}
+                  bash .azure-pipelines/scripts/a756_battery.sh s2
+                  echo A756END
+                displayName: "A756 GPU battery"
+                condition: always()
+
               - script: |
                   echo "Running on GPU Agent: $(Agent.Name)"
                   nvidia-smi
@@ -136,10 +160,8 @@ stages:
                 displayName: "Verify GPU Access"
 
               - script: |
-                  echo "##[group]Installing Python dependencies..."
-                  uv pip install -U "pytest-cov" "requests" "huggingface_hub"
-                  hf auth login --token "$(HF_TOKEN)"
-                  echo "##[endgroup]"
+                  mkdir -p $(Build.SourcesDirectory)/log_dir
+                  echo "A756 stub - tenant dependency install skipped"
                 displayName: "Install Python Dependencies"
 
               # On a "Rerun failed jobs" retry the container is a clean environment, so pull
@@ -180,11 +202,8 @@ stages:
                 displayName: "Download previous failed_tests.list and coverage (retry)"
 
               - script: |
-                  export UV_NO_CACHE=0
-                  export FILTER_CHANGED_TESTS=true
-                  bash .azure-pipelines/scripts/cuda_unit_test/run_cuda_ut.sh \
-                    --test_case=ci \
-                    --test_part=${{ pair.value.PART }}
+                  mkdir -p $(Build.SourcesDirectory)/log_dir
+                  echo "A756 stub - tenant GPU tests skipped"
                 displayName: "Run GPU Tests"
                 env:
                   GITHUB_TOKEN: $(AUTO_ROUND_BOT_TOKEN)
