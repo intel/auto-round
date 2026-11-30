@@ -36,10 +36,15 @@ class SignRoundConfig(QuantizationConfig):
         "enable_norm_bias_tuning",
         "enable_quanted_input",
         "gradient_accumulate_steps",
+        "vsraq_lambda",
     )
 
     @classmethod
     def register_args(cls, registry: AlgorithmParameterRegistry) -> None:
+        registry.add_argument(
+            "--vsraq_lambda", field="vsraq_lambda", default=None, type=float,
+            help="Add Qwen MoE value and structure router alignment to the SignRound objective.",
+        )
         registry.add_argument(
             "--iters",
             "--iter",
@@ -246,6 +251,7 @@ class SignRoundConfig(QuantizationConfig):
         not_use_best_mse: bool = False,
         dynamic_max_gap: int = -1,
         enable_quanted_input: bool = True,
+        vsraq_lambda: float | None = None,
         optimizer: str | None = None,  # TODO later wenhuach delete this
         enable_adam: bool = False,  # TODO later  wenhuach delete this
         enable_lfq: bool = False,
@@ -358,6 +364,14 @@ class SignRoundConfig(QuantizationConfig):
         self.not_use_best_mse = not_use_best_mse
         self.dynamic_max_gap = dynamic_max_gap
         self.enable_quanted_input = enable_quanted_input
+        self.vsraq_lambda = vsraq_lambda
+        if vsraq_lambda is not None:
+            if isinstance(vsraq_lambda, bool) or not math.isfinite(vsraq_lambda) or vsraq_lambda <= 0:
+                raise ValueError("vsraq_lambda must be finite and positive")
+            if type(self) is not SignRoundConfig or enable_alg_ext or enable_lfq or enable_qad or enable_neuqi:
+                raise ValueError("VSRAQ requires standard SignRound")
+            if iters <= 0 or nblocks != 1 or gradient_accumulate_steps != 1 or enable_quanted_input:
+                raise ValueError("VSRAQ requires tuning one block with accumulation one and no quantized inputs")
         self.optimizer = optimizer
         self.enable_adam = enable_adam
         self.enable_lfq = enable_lfq

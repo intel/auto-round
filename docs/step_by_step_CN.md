@@ -3,6 +3,13 @@
 
 [English](./step_by_step.md) | 简体中文
 
+### 实验功能：在 SignRound 中对齐 Qwen MoE 路由
+
+向 `AutoRound` 传入 `alg_configs=SignRoundConfig(iters=1000, enable_quanted_input=False, vsraq_lambda=0.1)`，
+可对齐冻结路由器的原始 logits 数值、排序和边界间隔。该功能适用于 Qwen3.5/3.6 MoE 文本块，要求单设备、
+`batch_size=1`、`enable_torch_compile=False`，并使用 MXFP4、NVFP4 或对称 group-128 W4A16 配置。
+省略 `vsraq_lambda` 即可运行匹配的基线。打包导出并不代表推理时使用 FP4 激活：应分别验证稠密层和路由专家的实际内核。
+
 本文档介绍了如何用 auto-round 量化大语言模型（LLM）。如需量化视觉大语言模型（VLM），请参阅[视觉大语言模型用户指南](../auto_round/compressors/mllm/README.md)；如需量化扩散模型，请参阅[扩散模型用户指南](../auto_round/compressors/diffusion/README.md)。
 
 * [1 安装必要库](#1-安装必要库)

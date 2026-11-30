@@ -3,6 +3,14 @@ Step-by-Step
 
 English | [简体中文](./step_by_step_CN.md)
 
+### Experimental: preserve Qwen MoE routing during SignRound
+
+Pass `alg_configs=SignRoundConfig(iters=1000, enable_quanted_input=False, vsraq_lambda=0.1)`
+to `AutoRound` to add value, ranking and boundary-margin alignment of the frozen router's raw logits.
+Use the Qwen3.5/3.6 MoE text blocks, one device, `batch_size=1`, `enable_torch_compile=False`, and
+the MXFP4, NVFP4 or symmetric group-128 W4A16 preset. Omit `vsraq_lambda` for the matched baseline.
+Packed export alone does not establish FP4 activation execution; verify dense and routed expert dispatch separately.
+
 This document presents step-by-step instructions for auto-round llm quantization. You can refer to [vlms user guide](../auto_round/compressors/mllm/README.md) for vlms quantization and [diffusions user guide](../auto_round/compressors/diffusion/README.md) for diffusions quantization.
 
 * [1 Prerequisite](#1-prerequisite)
