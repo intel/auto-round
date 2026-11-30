@@ -1,112 +1,68 @@
-# 实验性 FP4/INT4 BKM
+起
 
-本文记录 group size 为 16 的实验结果，以及可用于 fake 格式实验的 group size 32 变体和标准 NVFP4 scheme。
+# 新增量化方案测试方法
 
-## Scheme
+本说明对应 [W4A4/W8A8 评测报告](report_CN.md) 中新增的 7 种方案。测试采用 RTN fake quant，在 Llama-3.1-8B-Instruct、Phi-4、Qwen2.5-7B-Instruct 和 Qwen3-32B 上评估 GSM8K、MMLU、HellaSwag、PIQA。每个模型和方案拆成 likelihood 与 GSM8K 两个任务，共 56 个任务；scheme 定义与 BPW 以报告为准。
 
-| CLI scheme | 格式 | 说明 |
-| --- | --- | --- |
-| `EXP-FP4-UE5M3` | FP4 | `NVFP4_E5M3` preset：E2M1、UE5M3 scale、无 global scale |
-| `EXP-INT4-E4M3` | INT4 | 码值 `[-8, 7]`，signed E4M3 scale；绝对值较大的一侧映射到 -8 |
-| `EXP-INT4-UE5M3` | INT4 | 码值 `[-7, 7]`，非负 UE5M3 scale |
-| `EXP-UINT4-ZP-UE5M3` | UINT4-ZP | 无符号码 `[0, 15]`，使用逐组 zero-point 和 UE5M3 scale；反量化权重仍可为负 |
-| `EXP-FP4-UE5M3-G32` | FP4 | 与 `EXP-FP4-UE5M3` 相同，weight/activation group size 为 32 |
-| `EXP-INT4-E4M3-G32` | INT4 | 与 `EXP-INT4-E4M3` 相同，weight/activation group size 为 32 |
-| `EXP-UINT4-ZP-UE5M3-G32` | UINT4-ZP | 与 `EXP-UINT4-ZP-UE5M3` 相同，weight/activation group size 为 32 |
-| `EXP-INT8-E4M3-G32` | INT8 | 码值 `[-128, 127]`，signed E4M3 scale，weight/activation group size 为 32 |
-| `EXP-UINT8-ZP-UE5M3-G32` | UINT8-ZP | 无符号码 `[0, 255]`，逐组 zero-point 和 UE5M3 scale，group size 为 32 |
-| `EXP-FP8-UE5M3-G32` | FP8 | E4M3FN 值格式、UE5M3 per-group scale，weight/activation group size 为 32 |
-| `EXP-FP4-E4M3-GS` | FP4 | 标准 `NVFP4` preset：E2M1、E4M3 scale 和 global scale |
-| `EXP-FP4-BF16` / `EXP-FP4-FP16` | FP4 | FP4，scale 使用 BF16 / FP16 |
-| `EXP-INT4-UBF16` / `EXP-INT4-UFP16` | INT4 | 码值 `[-7, 7]`，非负 BF16 / FP16 scale |
-| `EXP-UINT4-ZP-BF16` / `EXP-UINT4-ZP-FP16` | UINT4-ZP | 无符号码 `[0, 15]`，带 zero-point，scale 使用 BF16 / FP16 |
-| `EXP-INT4-BF16` / `EXP-INT4-FP16` | INT4 | 码值 `[-8, 7]`，带符号 BF16 / FP16 scale；绝对值较大的一侧映射到 -8 |
+## 环境
 
-所有 EXP 方案的激活都用与权重相同的格式量化；INT4/FP4 为 W4A4，新增的 INT8/FP8 方案为 W8A8。带 `G32` 的方案使用 group size 32，其余 EXP 方案使用 group size 16。BF16/FP16 scale 变体使用独立量化器，供 fake 格式实验和模型精度对比使用。`UBF16` / `UFP16` 表示对称 INT4 方案的 scale 为非负值；BF16 和 FP16 仍是浮点 dtype。
-旧 CLI 名称仍可使用：`EXP-FP4` 映射到 `EXP-FP4-UE5M3`，`EXP-NVSINT4` 映射到 `EXP-INT4-E4M3`，`EXP-NVINT4` 映射到 `EXP-INT4-UE5M3`，`EXP-NVINT4-ZP` 映射到 `EXP-UINT4-ZP-UE5M3`。末尾带 `S` 的 scale 方案名也仍作为对应新名称的别名。已有日志和输出目录保留原名，查看时按此映射理解。
+控制器从一台节点启动，默认同时管理 h20-120 和 h20-97（`118.195.144.97`）。默认识别 `aice-h20-120` / `aice-h20-97` 为本机；其余节点通过 SSH BatchMode 访问。两台节点都需要有 `/data/xinhe/auto-round`、`/data/xinhe/.venv`、模型缓存和评测数据缓存，并允许 SSH、`rsync`。控制器从远端复制回结果，因此不要求 run root 是共享文件系统。
 
-实验脚本会在新日志开头记录 `canonical_scheme`、`cli_scheme`、旧名映射、运行阶段和模型信息；成功完成标记中记录 canonical scheme 和对应日志路径。已有日志及结果目录不会重写或移动。
-
-## 运行
-
-将 `SCHEME` 设为上表中的一个 scheme，将 `MODE` 设为 `rtn`、`opt-rtn` 或 `tuned`。选择 0-6 中一张空闲 GPU；GPU 7 保留禁用。设置 `CUDA_VISIBLE_DEVICES` 后，`--device_map 0` 表示所选的可见 GPU。
+在控制器节点运行：
 
 ```bash
-MODEL_PATH=/models/Llama-3.1-8B-Instruct
-GPU_ID=0
-SCHEME=EXP-INT4-UE5M3
-MODE=tuned
-RUN_ID="$(date +%Y%m%d-%H%M%S)"
-OUTPUT_ROOT="/data0/xinhe/autoround-exp-hellaswag/runs/${RUN_ID}"
-
-case "${MODE}" in
-  rtn)
-    MODE_ARGS=(--iters 0 --disable_opt_rtn)
-    ;;
-  opt-rtn)
-    MODE_ARGS=(--iters 0)
-    ;;
-  tuned)
-    MODE_ARGS=(--iters 200 --enable_minmax_tuning)
-    ;;
-  *)
-    printf 'Unknown MODE: %s\n' "${MODE}" >&2
-    exit 2
-    ;;
-esac
-
-CUDA_VISIBLE_DEVICES="${GPU_ID}" python -m auto_round "${MODEL_PATH}" \
-  --scheme "${SCHEME}" \
-  --format fake \
-  --tasks hellaswag \
-  --eval_bs 32 \
-  --nsamples 128 \
-  --seqlen 2048 \
-  --dataset NeelNanda/pile-10k \
-  --seed 42 \
-  --device_map 0 \
-  --enable_deterministic_algorithms \
-  --output_dir "${OUTPUT_ROOT}/${SCHEME}-${MODE}/model" \
-  "${MODE_ARGS[@]}"
+cd /data/xinhe/auto-round
+/data/xinhe/.venv/bin/python experiments/exp_new_schemes_20261126.py
 ```
 
-三种模式的区别：
+先用 `--dry-run` 检查队列，不会连接 GPU 或启动任务：
 
-| 模式 | 参数 | 行为 |
-| --- | --- | --- |
-| RTN | `--iters 0 --disable_opt_rtn` | Round-to-nearest 基线，并禁用优化 RTN pass |
-| opt-RTN | `--iters 0` | 使用优化 RTN pass，不进行迭代调优 |
-| tuned | `--iters 200 --enable_minmax_tuning` | 运行 200 次调优迭代，并启用 min/max tuning |
+```bash
+/data/xinhe/.venv/bin/python experiments/exp_new_schemes_20261126.py --dry-run
+```
 
-记录的实验使用 `NeelNanda/pile-10k` 作为校准数据（128 个样本，序列长度 2048），HellaSwag 评测 batch size 为 32，随机种子为 42。下表每项依次为 `acc` 和 `acc_norm`；评测日志中对应的近似 95% 置信区间分别为 ±0.49 和 ±0.41 个百分点。
+若本机主机名无法自动识别，可显式指定，例如 `--local-host h20-120` 或 `--local-host 118.195.144.97`。主机列表可用 `--hosts h20-120 118.195.144.97` 覆盖。不要同时启动多个控制器；`controller.lock` 会阻止重复实例。
 
-## 结果
+## 任务与 batch size
 
-模型：Llama-3.1-8B-Instruct；评测集：HellaSwag。
+- 每个评测任务只使用一张空闲 GPU，包括 Qwen3-32B。
+- likelihood（MMLU、HellaSwag、PIQA）默认 batch size 64；GSM8K 默认 16。
+- Qwen3-32B 默认预先减半：likelihood 32，GSM8K 8。
+- 控制器每 60 秒查询一次两台节点。无 compute process 且显存占用不超过 2 GiB 的卡视为空闲。
+- 初始队列优先 4bit，再测 8bit；三个较小模型优先于 Qwen3-32B，同一模型层级内 GSM8K 优先于 likelihood。发现空卡后立即从队列派发，不提前锁定 GPU。
+- OOM 以退出码 75 标记；batch size 整数减半后任务放回队首。batch size 为 1 仍 OOM 时任务阻塞在队首，等待处理。
+- 其他失败也保留在队列首部并进入 blocked 状态，控制器会跳过它继续运行其他任务。修复环境或代码后，停止旧控制器，再用 `--retry-failed` 重启；该选项清除 blocked 状态并优先重跑失败任务。
+- Ctrl-C 会保存队列状态，不会主动终止远端任务。重启控制器会检查远端 pid/status；发现进程消失且没有完成状态时，会把任务放回队首。SSH 节点暂时不可达时会保留运行记录，待恢复连接后再判定，避免重复启动。
 
-| Scheme | RTN acc / acc_norm | opt-RTN acc / acc_norm | tuned acc / acc_norm |
-| --- | ---: | ---: | ---: |
-| `EXP-FP4-UE5M3` | 58.48% / 77.67% | 58.70% / 78.13% | 58.11% / 77.33% |
-| `EXP-INT4-E4M3`† | 58.40% / 77.79% | 58.44% / 77.56% | 58.33% / 77.81% |
-| `EXP-UINT4-ZP-UE5M3`† | 59.34% / 78.99% | 59.31% / 78.90% | 59.23% / 78.92% |
+## 输出与恢复
 
-在这次实验中，tuned 没有稳定优于 RTN 或 opt-RTN。考虑到评测误差，这些小幅差异不应过度解读；仅凭单次实验不足以确定可靠的排序。
+默认结果目录为 `/data/xinhe/exp_new_schemes_20261126`，可用 `--run-root` 覆盖；远端临时目录默认为 `/tmp/xinhe-exp-new-schemes-20261126`，可用 `--remote-root` 覆盖。
 
-`†` 这些历史结果是在激活按权重格式量化之前测得的只量化权重结果（W4A16），不代表当前 W4A4 preset。详见 `exp.md` 及其 W4A4 复测。
+```text
+RUN_ROOT/
+  queue_state.json
+  controller.lock
+  completed/{model}__{scheme}__{stage}.json
+  {model}/{scheme}/{likelihood|gsm8k}.json
+  logs/{model}__{scheme}__{stage}.attempt-{n}.log
+```
 
-## 建议验证矩阵
+结果 JSON 保留完整 lm-eval `results`、`versions`、`n-shot`、任务指标（包括 acc 和 acc_norm）及模型、scheme、group size、stage、batch size、seed、host/GPU 元数据。每次尝试的完整 stdout/stderr 都单独保留；OOM 和失败尝试也会有 log。`queue_state.json` 保存 pending、running、blocked、completed，可用于控制器中断后的续跑。请勿在控制器运行时手动编辑该文件。
 
-建议用以下模型和数据集扩大验证范围。Llama-3.1-8B-Instruct/HellaSwag 已由上方结果覆盖；其余组合是后续测试建议，不代表已有实测结果。
+## 单任务调试
 
-| 模型 | GSM8K | MMLU | HellaSwag | PIQA |
-| --- | --- | --- | --- | --- |
-| Phi-4 | 建议测试 | 建议测试 | 建议测试 | 建议测试 |
-| Llama-3.1-8B-Instruct | 建议测试 | 建议测试 | 已完成，见上表 | 建议测试 |
-| Qwen2.5-7B-Instruct | 建议测试 | 建议测试 | 建议测试 | 建议测试 |
-| Qwen3-32B | 建议测试 | 建议测试 | 建议测试 | 建议测试 |
+先确认缓存和 scheme 可用，可用空卡运行一个小样本。调试结果不要放进正式 run root：
 
-`--tasks` 使用对应 lm-eval task 名称（`gsm8k`、`mmlu`、`hellaswag`、`piqa`）；具体任务名应以当前安装的 lm-eval 版本支持情况为准。运行完整矩阵前，先确认任务可用，并根据所选 GPU 调整评测 batch size。比较不同 scheme 时，应固定模型 revision、任务配置、量化模式、校准数据和随机种子。
+```bash
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=/data/xinhe/auto-round \
+  /data/xinhe/.venv/bin/python /data/xinhe/auto-round/experiments/exp_w4a4_in_memory_eval.py \
+  --model Qwen/Qwen2.5-7B-Instruct --scheme EXP-FP4-UE5M3-G32 \
+  --device-map 0 --tasks mmlu,hellaswag,piqa --eval-bs 64 \
+  --output-json /tmp/exp-smoke.json --host local --gpu 0 --limit 20
+```
 
-## 参考
+GSM8K 单任务使用 `--tasks gsm8k --eval-bs 16 --gsm8k`。正式队列不设 `--limit`，并固定 seed 42、BF16 评测 dtype、5-shot greedy GSM8K（max generation 1024）。
 
-BKM 代码：[intel/auto-round 的 exp-int4 分支](https://github.com/intel/auto-round/tree/exp-int4)
+## 汇总
+
+每个 stage 的 JSON 是结果源文件。似然 JSON 含 MMLU acc、HellaSwag acc/acc_norm、PIQA acc/acc_norm；GSM8K JSON 含 strict-match 和 flexible-extract。完成任务后运行 `experiments/exp_new_schemes_collect.py --run-root RUN_ROOT` 生成 report 表格；加 `--strict` 可在 56 个 JSON 未全部齐备时返回失败。只对 4 项平均使用 GSM8K strict-match、MMLU acc、HellaSwag acc_norm、PIQA acc_norm。未完成的任务不得填入推测值。

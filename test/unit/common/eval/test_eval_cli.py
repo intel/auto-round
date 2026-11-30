@@ -516,14 +516,16 @@ class TestEvalTaskByTask:
         )
 
         captured = {}
+        expected_result = {"results": {"mmlu": {"acc,none": 0.5}}}
 
         def fake_evaluate(*args, **kwargs):
             captured["tasks"] = kwargs.get("tasks", args[0] if args else None)
             captured["hflm"] = kwargs.get("hflm", args[1] if len(args) > 1 else None)
+            return expected_result
 
         monkeypatch.setattr(eval_cli, "_evaluate_tasks_with_retry", fake_evaluate)
 
-        eval_cli.eval_task_by_task(
+        result = eval_cli.eval_task_by_task(
             model="hf-causallm-model",
             device="cpu",
             tasks="mmlu",
@@ -532,6 +534,7 @@ class TestEvalTaskByTask:
         )
 
         assert captured["hflm"] is fake_hflm
+        assert result == expected_result
 
     def test_non_parallel_non_string_model_skips_gguf(self, monkeypatch):
         fake_model = object()
@@ -581,7 +584,7 @@ class TestEvaluateTasksWithRetry:
             lambda res: "",
         )
 
-        eval_cli._evaluate_tasks_with_retry(
+        result = eval_cli._evaluate_tasks_with_retry(
             tasks=["mmlu"],
             hflm=fake_hflm,
             device_str="cpu",
@@ -589,6 +592,24 @@ class TestEvaluateTasksWithRetry:
             limit=None,
             retry_times=3,
         )
+        assert result == fake_res
+
+    def test_oom_is_raised_when_retry_is_disabled(self, monkeypatch):
+        def fake_simple_evaluate(**kwargs):
+            raise torch.OutOfMemoryError("CUDA out of memory")
+
+        monkeypatch.setattr("lm_eval.simple_evaluate", fake_simple_evaluate)
+
+        with pytest.raises(torch.OutOfMemoryError, match="CUDA out of memory"):
+            eval_cli._evaluate_tasks_with_retry(
+                tasks=["mmlu"],
+                hflm=object(),
+                device_str="cpu",
+                batch_size=64,
+                limit=None,
+                retry_times=1,
+                retry_oom=False,
+            )
 
     def test_string_tasks_are_split(self, monkeypatch):
         fake_hflm = object()

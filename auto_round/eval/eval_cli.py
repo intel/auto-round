@@ -374,6 +374,7 @@ def eval_task_by_task(
     num_fewshot=None,
     gen_kwargs=None,
     fewshot_as_multiturn=False,
+    retry_oom=True,
 ):
     require_version(
         "lm_eval>=0.4.2", "lm-eval is required for evaluation, please install it with `pip install 'lm-eval>=0.4.2'`"
@@ -436,7 +437,7 @@ def eval_task_by_task(
             add_bos_token=add_bos_token,
         )
 
-    _evaluate_tasks_with_retry(
+    return _evaluate_tasks_with_retry(
         tasks,
         hflm,
         device_str,
@@ -446,6 +447,7 @@ def eval_task_by_task(
         num_fewshot=num_fewshot,
         gen_kwargs=gen_kwargs,
         fewshot_as_multiturn=fewshot_as_multiturn,
+        retry_oom=retry_oom,
     )
 
 
@@ -538,6 +540,7 @@ def _evaluate_tasks_with_retry(
     num_fewshot=None,
     gen_kwargs=None,
     fewshot_as_multiturn=False,
+    retry_oom=True,
 ):
     """Evaluate tasks with automatic retry on OOM errors.
 
@@ -588,6 +591,8 @@ def _evaluate_tasks_with_retry(
                 )
                 break
             except torch.OutOfMemoryError as e:
+                if not retry_oom:
+                    raise
                 last_error = e
                 cuda_error_msg = traceback.format_exc()
                 ori_batch_sizes = getattr(hflm, "batch_sizes", None) or {"0": 64}
@@ -630,6 +635,7 @@ def _evaluate_tasks_with_retry(
         print(make_table(res_all))
 
     print("total eval time:", time.time() - st)
+    return res_all
 
 
 def parse_vllm_args(vllm_args_str):
