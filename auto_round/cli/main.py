@@ -306,7 +306,7 @@ def tune(args):
                     f"{fmt} is not supported for lm-head quantization, please change to {auto_round_formats}"
                 )
 
-    enable_torch_compile = True if "--enable_torch_compile" in sys.argv else False
+    enable_torch_compile = args.enable_torch_compile
     scheme = args.scheme.upper()
 
     from auto_round.schemes import PRESET_SCHEMES

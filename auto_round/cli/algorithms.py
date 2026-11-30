@@ -121,6 +121,9 @@ class AlgorithmHandler(ABC):
         if not ({"awq", "rtn", "auto_round"} & seen):
             canonical.append("rtn" if getattr(args, "iters", 0) == 0 else "auto_round")
 
+        if getattr(args, "vsraq_lambda", None) is not None and canonical != ["auto_round"]:
+            raise ValueError("--vsraq_lambda requires --algorithm auto_round without additional algorithms.")
+
         return [cls.get(name).build(args, common_kwargs) for name in canonical]
 
     @classmethod
@@ -334,6 +337,11 @@ class AutoRound(AlgorithmHandler):
             action=argparse.BooleanOptionalAction,
             help="Use the Adam-based SignRound variant.",
         )
+        group.add_argument(
+            "--vsraq_lambda",
+            type=float,
+            help="Enable VSRAQ for Qwen MoE with W4A16, MXFP4, or NVFP4 using this positive weight.",
+        )
 
     def build(self, args, common_kwargs: dict[str, Any]):
         from auto_round.algorithms.quantization.sign_round.config import SignRoundConfig
@@ -351,6 +359,7 @@ class AutoRound(AlgorithmHandler):
             not_use_best_mse=getattr(args, "not_use_best_mse", False),
             enable_quanted_input=getattr(args, "enable_quanted_input", True),
             enable_adam=getattr(args, "enable_adam", False),
+            vsraq_lambda=getattr(args, "vsraq_lambda", None),
             **common_kwargs,
         )
 

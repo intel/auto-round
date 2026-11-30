@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from math import isfinite
 from typing import Any, Callable, Union
 
 from auto_round.algorithms.quantization.config import QuantizationConfig
@@ -37,6 +38,7 @@ class SignRoundConfig(QuantizationConfig):
         dynamic_max_gap: int = -1,
         enable_quanted_input: bool = True,
         optimizer: str = None,
+        vsraq_lambda: float | None = None,
         enable_adam: bool = False,
         **kwargs,
     ) -> None:
@@ -67,6 +69,7 @@ class SignRoundConfig(QuantizationConfig):
             enable_quanted_input: Whether each block should consume the
                 quantized output of previous blocks during calibration.
             optimizer: Optional optimizer name override.
+            vsraq_lambda: Positive router-loss weight to enable VSRAQ. None leaves SignRound unchanged.
             enable_adam: Whether to use the Adam-based SignRound variant.
             **kwargs: Common quantization arguments forwarded to
                 QuantizationConfig, such as bits, group_size, sym,
@@ -101,6 +104,15 @@ class SignRoundConfig(QuantizationConfig):
         self.enable_quanted_input = enable_quanted_input
         self.optimizer = optimizer
         self.enable_adam = enable_adam
+        if vsraq_lambda is not None:
+            if not isfinite(vsraq_lambda) or vsraq_lambda <= 0:
+                raise ValueError("vsraq_lambda must be finite and positive.")
+            if iters <= 0 or nblocks != 1 or gradient_accumulate_steps != 1 or enable_quanted_input:
+                raise ValueError(
+                    "VSRAQ requires iters > 0, nblocks=1, gradient_accumulate_steps=1, "
+                    "and enable_quanted_input=False."
+                )
+        self.vsraq_lambda = vsraq_lambda
 
     def finalize_scheme(self) -> None:
         """Resolve lr/minmax_lr once `bits` is known (low-bit schemes use a higher lr)."""
@@ -134,4 +146,7 @@ class AdamRoundConfig(SignRoundConfig):
 
 
 class SignRoundV2Config(SignRoundConfig):
-    pass
+    def __init__(self, *, vsraq_lambda: float | None = None, **kwargs) -> None:
+        if vsraq_lambda is not None:
+            raise ValueError("VSRAQ is not supported by SignRoundV2; use SignRoundConfig.")
+        super().__init__(**kwargs)

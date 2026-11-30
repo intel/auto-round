@@ -746,6 +746,9 @@ class DataDrivenCompressor(BaseCompressor):
         else:
             all_blocks = get_block_names(self.model_context.model)
 
+        if getattr(self.quantizer, "vsraq_lambda", None) is not None:
+            self.quantizer.validate_vsraq(self.model_context.model, all_blocks, self.pipeline.preprocessors)
+
         if len(all_blocks) == 0:
             logger.warning("could not find blocks, exit with original model")
             return self.model_context.model, self.quantizer.layer_config

@@ -486,6 +486,42 @@ Embedding layer is not supported in AutoScheme, it will use the best scheme in o
 
 When using AutoScheme with `model_free=True`, only INT (`W2A16`/`W4A16`/`W8A16`) and MXFP (`MXFP4`/`MXFP8`) option families are supported. Options like `W3A16`, `GGUF:*`, and `NVFP4` will raise a `ValueError`. INT and MXFP families cannot be mixed in the same `AutoScheme`.
 
+### VSRAQ router objective (experimental)
+
+Standard SignRound minimizes block-output reconstruction error. On Qwen
+3.5/3.6 MoE, enable VSRAQ to add value, rank, and boundary-margin alignment
+between the original and quantized block's raw router logits. Setting no
+router-loss weight preserves the standard reconstruction-only path.
+
+```python
+from auto_round import SignRoundConfig
+from auto_round.compressors.entry import AutoRound
+
+model = "/path/to/Qwen3.6-35B-A3B"
+config = SignRoundConfig(iters=1000, enable_quanted_input=False, vsraq_lambda=0.1)
+ar = AutoRound(model, scheme="MXFP4", alg_configs=config, batch_size=1,
+               device_map=0, enable_torch_compile=False, format="llm_compressor")
+ar.quantize_and_save("outputs/qwen-vsraq")
+```
+
+```bash
+auto_round --model /path/to/Qwen3.6-35B-A3B --algorithm auto_round \
+  --scheme MXFP4 --device_map 0 --batch_size 1 --iters 1000 \
+  --no-enable_quanted_input --vsraq_lambda 0.1 --format llm_compressor \
+  --output_dir outputs/qwen-vsraq
+```
+
+Do not enable `torch.compile` for VSRAQ tuning. The initial implementation
+supports the `W4A16` (symmetric group-128 INT4 weights), `MXFP4` (dynamic
+group-32 W4A4), and `NVFP4` (group-16 W4A4 with a calibrated activation global
+scale) presets. It requires one device, one block per group, batch size and
+gradient accumulation of one, and no preprocessors. Routed-expert gates
+remain unquantized at their loaded precision.
+For a matched baseline, omit `vsraq_lambda` and preserve the other settings.
+The `llm_compressor` export stores packed weights; native FP4 activation
+execution depends on your inference engine and GPU and must be checked
+separately.
+
 ### AWQ Quantization Algorithm
 
 AWQ (`algorithm="awq"`) is a pre-processing quantization algorithm that analyzes activation patterns and applies channel-wise scaling to protect salient weights. It runs BEFORE the actual quantization (RTN by default, or auto_round/SignRound).

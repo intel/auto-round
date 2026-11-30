@@ -365,6 +365,8 @@ class AutoRound(object):
         model_free_disable_opt_rtn = getattr(quant_config, "disable_opt_rtn", None)
         route_decision_kwargs = dict(route_kwargs, format=format)
         if is_model_free_route(model, scheme, model_free_iters, model_free_disable_opt_rtn, route_decision_kwargs):
+            if getattr(quant_config, "vsraq_lambda", None) is not None:
+                raise ValueError("VSRAQ requires data-driven SignRound; disable model-free quantization.")
             from auto_round.compressors.model_free import ModelFreeCompressor
 
             if not isinstance(model, str):

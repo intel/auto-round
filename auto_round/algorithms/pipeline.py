@@ -492,6 +492,7 @@ class BlockContext:
     # during immediate_save to persist FP param changes alongside packed weights.
     # Pipelines without FP-param preprocessors leave this empty, no behavior change.
     modified_fp_params: list = field(default_factory=list)
+    vsraq_reference: list[torch.Tensor] | None = field(default=None, repr=False)
 
     def mark_modified_fp_params(self, param_names: list[str]) -> None:
         """Called by preprocessors to declare which FP params were modified in-place."""

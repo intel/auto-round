@@ -13,7 +13,7 @@
 # limitations under the License.
 import copy
 from collections import defaultdict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Optional, Union
 
@@ -24,6 +24,7 @@ from torch import autocast
 from auto_round.algorithms.quantization.base import BaseQuantizer, RTNLayerFallbackMixin
 from auto_round.algorithms.quantization.sign_round.config import SignRoundConfig
 from auto_round.algorithms.quantization.sign_round.sign_sgd import SignSGD
+from auto_round.algorithms.quantization.sign_round.vsraq import VSRAQ_SCHEMES, capture_router, qwen_router, router_loss
 from auto_round.algorithms.registry import register_pipeline_member
 from auto_round.compressors.utils import (
     IndexSampler,
@@ -73,9 +74,69 @@ class SignRoundQuantizer(RTNLayerFallbackMixin, BaseQuantizer):
         self.not_use_best_mse = config.not_use_best_mse
         self.enable_quanted_input = config.enable_quanted_input
         self.dynamic_max_gap = config.dynamic_max_gap
+        self.vsraq_lambda = config.vsraq_lambda
 
         self.optimizer = self._get_optimizer(optimizer=config.optimizer)
         self.wrapper_block = wrapper_block
+
+    def validate_vsraq(self, model, all_blocks, preprocessors):
+        name, required = next(
+            ((name, spec) for name, spec in VSRAQ_SCHEMES.items()
+             if all(getattr(self.config, key) == value for key, value in spec.items())),
+            (None, None),
+        )
+        if required is None:
+            raise ValueError("VSRAQ supports only symmetric group-128 W4A16, MXFP4, or NVFP4 presets.")
+        if self.batch_size != 1 or self.compress_context.enable_torch_compile:
+            raise ValueError("VSRAQ requires batch_size=1 and enable_torch_compile=False.")
+        if preprocessors or len(device_manager.device_list) > 1 or (
+            torch.distributed.is_initialized()
+        ):
+            raise ValueError("VSRAQ requires standalone SignRound on a single device, without preprocessors or DDP.")
+        config = getattr(model, "config", None)
+        get_text_config = getattr(config, "get_text_config", None)
+        text_config = get_text_config() if get_text_config is not None else config
+        if getattr(text_config, "model_type", None) != "qwen3_5_moe_text" or not any(all_blocks):
+            raise ValueError("VSRAQ requires Qwen3.5/3.6 MoE text decoder blocks; check model and block selection.")
+        blocks = tuple(block for group in all_blocks for block in group)
+        projections = set()
+        for block in blocks:
+            gate = qwen_router(get_module(model, block), block)
+            if check_to_quantized(gate) or check_to_quantized(self.layer_config.get(f"{block}.mlp.gate", {})):
+                raise ValueError(f"VSRAQ requires an unquantized routed-expert gate in {block}.")
+            projections.add(block + ".")
+        for layer, spec in self.layer_config.items():
+            if not check_to_quantized(spec):
+                continue
+            if any(spec.get(key) != value for key, value in required.items()):
+                raise ValueError(f"VSRAQ requires the same {name} preset for quantized layer {layer}.")
+            if not layer.startswith(tuple(projections)):
+                raise ValueError(f"VSRAQ does not support quantizing layers outside the selected text blocks: {layer}.")
+
+    @contextmanager
+    def block_forward_hooks(self, ctx: "BlockContext"):
+        with super().block_forward_hooks(ctx) as handles:
+            if self.vsraq_lambda is None:
+                yield handles
+                return
+            reference = []
+            gate = qwen_router(ctx.block, ctx.block_name)
+            with capture_router(gate, reference, reference=True):
+                yield handles
+            if len(reference) != ctx.num_samples:
+                raise ValueError(f"Expected one VSRAQ router output per calibration sample in {ctx.block_name}.")
+            ctx.vsraq_reference = reference
+
+    def _forward_with_vsraq(self, ctx, indices, device, loss_device, router, reference):
+        captured = []
+        with capture_router(router, captured):
+            output = ctx.forward_block_batch(indices, device=device, cache_device=loss_device)
+        if len(captured) != 1 or not captured[0].requires_grad:
+            raise ValueError(f"VSRAQ requires one differentiable router output in {ctx.block_name}.")
+        # With batch size one, Qwen returns this sample's tokens in sequence order.
+        index = int(indices[0])
+        token_mask = self.attention_mask[index] if self.attention_mask else None
+        return output, router_loss(captured[0], reference[index], router.top_k, token_mask)
 
     def _get_non_zero_cnt(self, tensor: list[torch.Tensor], indices: list[int]) -> int:
         current_tensors = [tensor[i] for i in indices]
@@ -135,6 +196,13 @@ class SignRoundQuantizer(RTNLayerFallbackMixin, BaseQuantizer):
         device = device_manager.device
         loss_device = ctx.loss_device
         mid_iter_mem_check = ctx.mid_iter_mem_check
+
+        if self.vsraq_lambda is not None:
+            reference = ctx.vsraq_reference
+            ctx.vsraq_reference = None
+            router = qwen_router(block, ctx.block_name)
+            if reference is None or router.weight.requires_grad:
+                raise ValueError(f"VSRAQ requires cached references and a frozen router in {ctx.block_name}.")
 
         quantized_layer_names, unquantized_layer_names = self.wrapper_block(
             block,
@@ -227,8 +295,15 @@ class SignRoundQuantizer(RTNLayerFallbackMixin, BaseQuantizer):
                 ref_output = ctx.get_reference_outputs(indices, device=loss_device)
                 # BlockIO centralizes batch input selection, reference caching,
                 # and forwarding for the currently scheduled block (ctx.block).
-                pred_output = ctx.forward_block_batch(indices, device=device, cache_device=loss_device)
+                if self.vsraq_lambda is None:
+                    pred_output = ctx.forward_block_batch(indices, device=device, cache_device=loss_device)
+                else:
+                    pred_output, router_term = self._forward_with_vsraq(
+                        ctx, indices, device, loss_device, router, reference
+                    )
                 loss = self._get_loss(pred_output, ref_output, indices, mse_loss, device)
+                if self.vsraq_lambda is not None:
+                    loss = loss + self.vsraq_lambda * router_term.to(loss.device)
                 num_elm = 1 if num_elm <= 0 else num_elm
                 total_loss += loss.item() / num_elm
 
@@ -267,7 +342,8 @@ class SignRoundQuantizer(RTNLayerFallbackMixin, BaseQuantizer):
         if self.iters > 0:
             dump_info = (
                 f"quantized {len(quantized_layer_names)}/{(len(quantized_layer_names) + len(unquantized_layer_names))} "
-                f"layers in the block, loss iter 0: {init_loss:.6f} -> iter {best_iter}: {last_loss:.6f}"
+                f"layers in the block, {'VSRAQ + reconstruction ' if self.vsraq_lambda is not None else ''}"
+                f"loss iter 0: {init_loss:.6f} -> iter {best_iter}: {last_loss:.6f}"
             )
         else:
             dump_info = (
