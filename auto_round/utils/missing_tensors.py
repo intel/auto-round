@@ -607,6 +607,21 @@ def copy_missing_tensors_from_source(
     )
 
 
+def _already_ignored(ignore_list: list, module_name: str) -> bool:
+    import re as _re
+
+    for entry in ignore_list:
+        if entry == module_name:
+            return True
+        if isinstance(entry, str) and entry.startswith("re:"):
+            try:
+                if _re.match(entry[len("re:") :], module_name):
+                    return True
+            except _re.error:
+                continue
+    return False
+
+
 def _register_missing_modules_in_ct_ignore(
     target_dir: str, missing_tensors_dict: dict, exclude: set[str] | None = None
 ) -> None:
@@ -655,18 +670,6 @@ def _register_missing_modules_in_ct_ignore(
             and isinstance(qcfg.get("config_groups"), dict)
         )
 
-    def _already_ignored(ignore_list: list, module_name: str) -> bool:
-        for entry in ignore_list:
-            if entry == module_name:
-                return True
-            if isinstance(entry, str) and entry.startswith("re:"):
-                try:
-                    if _re.match(entry[len("re:") :], module_name):
-                        return True
-                except _re.error:
-                    continue
-        return False
-
     def _update_qcfg(qcfg: dict) -> list:
         ignore_list = qcfg.get("ignore")
         if not isinstance(ignore_list, list):
@@ -681,7 +684,7 @@ def _register_missing_modules_in_ct_ignore(
         if not os.path.exists(cfg_path):
             continue
         try:
-            with open(cfg_path) as f:
+            with open(cfg_path, encoding="utf-8") as f:
                 cfg_data = json.load(f)
             qcfg = cfg_data.get("quantization_config", {}) if cfg_file == "config.json" else cfg_data
             if not _is_compressed_tensors(qcfg):
@@ -689,7 +692,7 @@ def _register_missing_modules_in_ct_ignore(
             added = _update_qcfg(qcfg)
             if not added:
                 continue
-            with open(cfg_path, "w") as f:
+            with open(cfg_path, "w", encoding="utf-8") as f:
                 json.dump(cfg_data, f, indent=2)
             logger.info(
                 f"Added {len(added)} copied-through module(s) to the compressed-tensors "
@@ -706,7 +709,7 @@ def _ct_mxfp_quantize_missing_tensors(target_dir: str, missing_tensors_dict: dic
         return missing_tensors_dict, set()
 
     try:
-        with open(config_path) as f:
+        with open(config_path, encoding="utf-8") as f:
             config_data = json.load(f)
         qcfg = config_data.get("quantization_config", {})
     except (OSError, ValueError):
@@ -718,53 +721,46 @@ def _ct_mxfp_quantize_missing_tensors(target_dir: str, missing_tensors_dict: dic
     if not isinstance(groups, dict):
         return missing_tensors_dict, set()
 
-    from auto_round.utils.model_free_utils import _is_mxfp_ct_group, _quantize_weight_mxfp
-
-    candidates = [
-        (name, group) for name, group in groups.items() if isinstance(group, dict) and _is_mxfp_ct_group(group)
-    ]
-    if not candidates:
-        return missing_tensors_dict, set()
-    # A non-MXFP catch-all is the default scheme; MXFP groups there are only per-layer overrides.
-    if any(
-        isinstance(value, dict) and "Linear" in (value.get("targets") or []) and not _is_mxfp_ct_group(value)
-        for value in groups.values()
-    ):
-        return missing_tensors_dict, set()
-    group_name, group = next(
-        ((name, value) for name, value in candidates if "Linear" in (value.get("targets") or [])),
-        max(candidates, key=lambda item: len(item[1].get("targets") or [])),
+    from auto_round.utils.model_free_utils import (
+        _is_mxfp_ct_group,
+        _lookup_ct_group,
+        _quantize_weight_mxfp,
     )
-    bits = group["weights"]["num_bits"]
-    ignore = qcfg.get("ignore") if isinstance(qcfg.get("ignore"), list) else []
 
-    import re as _re
-
-    def _is_ignored(module_name: str) -> bool:
-        for entry in ignore:
-            if entry == module_name:
-                return True
-            if isinstance(entry, str) and entry.startswith("re:"):
-                try:
-                    if _re.match(entry[3:], module_name):
-                        return True
-                except _re.error:
-                    continue
-        return False
+    group_names = {id(group): name for name, group in groups.items() if isinstance(group, dict)}
+    mxfp_formats = {"mxfp4-pack-quantized", "mxfp8-quantized"}
+    mxfp_candidates = [
+        (name, group)
+        for name, group in groups.items()
+        if isinstance(group, dict) and _is_mxfp_ct_group(group) and group.get("format") in mxfp_formats
+    ]
+    if not mxfp_candidates:
+        return missing_tensors_dict, set()
 
     block_name_to_ignore = (".shared_expert_gate.", ".gate.", ".g_proj.", "mtp.fc.", "talker.")
-    quantized_modules: set[str] = set()
+    quantized_modules_by_group: dict[str, set[str]] = {}
     new_tensors: dict[str, torch.Tensor] = {}
     for tensor_name, weight in missing_tensors_dict.items():
         if not tensor_name.endswith(".weight") or weight.ndim != 2 or not weight.is_floating_point():
             continue
         module_name = tensor_name[: -len(".weight")]
+        ignored = _already_ignored(qcfg.get("ignore") or [], module_name)
+        group = None if ignored else _lookup_ct_group(qcfg, module_name)
+        if group is None and not ignored:
+            # Missing modules with no declared target inherit the most common MXFP group.
+            group = max(mxfp_candidates, key=lambda item: len(item[1].get("targets") or []))[1]
         if (
-            weight.shape[1] % 32
-            or _is_ignored(module_name)
+            group is None
+            or not _is_mxfp_ct_group(group)
+            or group.get("format") not in mxfp_formats
+            or weight.shape[1] % 32
             or any(part in tensor_name for part in block_name_to_ignore)
         ):
             continue
+        group_name = group_names.get(id(group))
+        if group_name is None:
+            continue
+        bits = group["weights"]["num_bits"]
         try:
             new_tensors.update(
                 _quantize_weight_mxfp(
@@ -777,10 +773,11 @@ def _ct_mxfp_quantize_missing_tensors(target_dir: str, missing_tensors_dict: dic
                     disable_opt_rtn=False,
                 )
             )
-            quantized_modules.add(module_name)
+            quantized_modules_by_group.setdefault(group_name, set()).add(module_name)
         except Exception as e:
             logger.warning(f"Failed to MXFP-quantize {tensor_name}: {e}, keeping original weight")
 
+    quantized_modules = set().union(*quantized_modules_by_group.values()) if quantized_modules_by_group else set()
     if not quantized_modules:
         return missing_tensors_dict, set()
 
@@ -791,16 +788,18 @@ def _ct_mxfp_quantize_missing_tensors(target_dir: str, missing_tensors_dict: dic
     }
     result.update(new_tensors)
 
-    targets = group.get("targets") if isinstance(group.get("targets"), list) else []
-    if "Linear" not in targets:
-        group["targets"] = list(dict.fromkeys([*targets, *sorted(quantized_modules)]))
+    for group_name, modules in quantized_modules_by_group.items():
+        group = groups[group_name]
+        targets = group.get("targets") if isinstance(group.get("targets"), list) else []
+        if "Linear" not in targets:
+            group["targets"] = list(dict.fromkeys([*targets, *sorted(modules)]))
 
     for cfg_file in ("config.json", "quantization_config.json"):
         cfg_path = os.path.join(target_dir, cfg_file)
         if not os.path.isfile(cfg_path):
             continue
         try:
-            with open(cfg_path) as f:
+            with open(cfg_path, encoding="utf-8") as f:
                 cfg_data = json.load(f)
             target_qcfg = cfg_data.get("quantization_config", {}) if cfg_file == "config.json" else cfg_data
             if not isinstance(target_qcfg, dict) or target_qcfg.get("quant_method") != "compressed-tensors":
@@ -809,15 +808,19 @@ def _ct_mxfp_quantize_missing_tensors(target_dir: str, missing_tensors_dict: dic
             target_group = target_groups.get(group_name) if isinstance(target_groups, dict) else None
             if not isinstance(target_group, dict):
                 continue
+            target_modules = quantized_modules_by_group.get(group_name, set())
             target_targets = target_group.get("targets") if isinstance(target_group.get("targets"), list) else []
             if "Linear" not in target_targets:
-                target_group["targets"] = list(dict.fromkeys([*target_targets, *sorted(quantized_modules)]))
-            with open(cfg_path, "w") as f:
+                target_group["targets"] = list(dict.fromkeys([*target_targets, *sorted(target_modules)]))
+            with open(cfg_path, "w", encoding="utf-8") as f:
                 json.dump(cfg_data, f, indent=2)
         except Exception as e:
             logger.warning(f"Failed to update {cfg_file} for MXFP missing tensors: {e}")
 
-    logger.info(f"Successfully MXFP-quantized {len(quantized_modules)} missing Linear weight(s) in {group_name}.")
+    logger.info(
+        f"Successfully MXFP-quantized {len(quantized_modules)} missing Linear weight(s) "
+        f"across {len(quantized_modules_by_group)} config group(s)."
+    )
     return result, quantized_modules
 
 
