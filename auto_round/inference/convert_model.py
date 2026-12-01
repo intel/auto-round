@@ -61,6 +61,15 @@ def flatten_list(nested_list):
     return flattened
 
 
+def get_moe_router_names(model: nn.Module) -> list[str]:
+    """Return router names of MoE blocks, which NVFP4 MoE checkpoints keep unquantized."""
+    return [
+        f"{name}.gate" if name else "gate"
+        for name, module in model.named_modules()
+        if hasattr(module, "experts") and getattr(module, "gate", None) is not None
+    ]
+
+
 def skip_not_convert_modules(model, quantization_config, layer_names, layer_configs):
     modules_to_not_convert = getattr(quantization_config, "modules_to_not_convert", [])
     try:  # transformers new api
@@ -882,6 +891,34 @@ def convert_hf_model(model: nn.Module, target_device: str = "cpu") -> tuple[nn.M
             act_data_type="nvfp4_v2_with_static_gs" if with_global_scale else "nvfp4_v2",
             act_dynamic=True,
             extra_config={name: {"bits": 16, "act_bits": 16} for name in ignored},
+        )
+        model.config.quantization_config = quantization_config
+    elif config_format == "nvfp4-pack-quantized":
+        config_dict = quantization_config if isinstance(quantization_config, dict) else quantization_config.to_dict()
+        nvfp4_scheme = dict(
+            bits=4,
+            group_size=16,
+            sym=True,
+            data_type="nv_fp",
+            act_bits=4,
+            act_group_size=16,
+            act_sym=True,
+            act_data_type="nv_fp4_with_static_gs",
+            act_dynamic=True,
+        )
+        fp_scheme = {"bits": 16, "act_bits": 16}
+        # Explicit ignores win because regex expansion never overwrites an existing layer entry.
+        extra_config = {name.removeprefix("re:"): fp_scheme for name in config_dict.get("ignore") or []}
+        extra_config.update({name: fp_scheme for name in get_moe_router_names(model)})
+        targets = {t for group in (config_dict.get("config_groups") or {}).values() for t in group.get("targets", [])}
+        quantize_all = "Linear" in targets
+        if not quantize_all:
+            extra_config.update({t.removeprefix("re:"): nvfp4_scheme for t in targets})
+        quantization_config = SimpleNamespace(
+            quant_method="auto-round",
+            packing_format="auto_round:llm_compressor",
+            **(nvfp4_scheme if quantize_all else {**nvfp4_scheme, **fp_scheme}),
+            extra_config=extra_config,
         )
         model.config.quantization_config = quantization_config
 
