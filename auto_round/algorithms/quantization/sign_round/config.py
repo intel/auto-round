@@ -37,6 +37,7 @@ class SignRoundConfig(QuantizationConfig):
         "enable_quanted_input",
         "gradient_accumulate_steps",
         "vsraq_lambda",
+        "vsraq_alpha",
     )
 
     @classmethod
@@ -47,6 +48,20 @@ class SignRoundConfig(QuantizationConfig):
             default=None,
             type=float,
             help="Add Qwen MoE value and structure router alignment to the SignRound objective.",
+        )
+        registry.add_argument(
+            "--vsraq_alpha",
+            field="vsraq_alpha",
+            default=0.3,
+            type=float,
+            help="Sigmoid auxiliary fraction in VSRAQ value alignment (paper: 0.3; logit-only value control: 0).",
+        )
+        registry.add_argument(
+            "--vsraq_probe_steps",
+            field="vsraq_probe_steps",
+            default=0,
+            type=int,
+            help="Log separate loss and gradient norms for the first N VSRAQ tuning steps per block.",
         )
         registry.add_argument(
             "--iters",
@@ -255,6 +270,8 @@ class SignRoundConfig(QuantizationConfig):
         dynamic_max_gap: int = -1,
         enable_quanted_input: bool = True,
         vsraq_lambda: float | None = None,
+        vsraq_alpha: float = 0.3,
+        vsraq_probe_steps: int = 0,
         optimizer: str | None = None,  # TODO later wenhuach delete this
         enable_adam: bool = False,  # TODO later  wenhuach delete this
         enable_lfq: bool = False,
@@ -302,6 +319,9 @@ class SignRoundConfig(QuantizationConfig):
                 logic.
             enable_quanted_input: Whether each block should consume the
                 quantized output of previous blocks during calibration.
+            vsraq_lambda: Positive router loss weight. None retains standard SignRound.
+            vsraq_alpha: Fraction of the value loss assigned to the paper's sigmoid term.
+            vsraq_probe_steps: Number of initial calibration steps per block to diagnose, without updating lambda.
             optimizer: Optional optimizer name override.
             enable_adam: Whether to use the Adam-based SignRound variant.
             enable_lfq: Enable the last-block LM loss (LFQ) for the final
@@ -368,6 +388,14 @@ class SignRoundConfig(QuantizationConfig):
         self.dynamic_max_gap = dynamic_max_gap
         self.enable_quanted_input = enable_quanted_input
         self.vsraq_lambda = vsraq_lambda
+        if isinstance(vsraq_alpha, bool) or not isinstance(vsraq_alpha, (int, float)) or not 0 <= vsraq_alpha <= 1:
+            raise ValueError("vsraq_alpha must be a number in [0, 1]")
+        if type(vsraq_probe_steps) is not int or not 0 <= vsraq_probe_steps <= self.iters:
+            raise ValueError("vsraq_probe_steps must be an integer between zero and iters")
+        if vsraq_lambda is None and (vsraq_alpha != 0.3 or vsraq_probe_steps):
+            raise ValueError("Non-default VSRAQ options require vsraq_lambda")
+        self.vsraq_alpha = vsraq_alpha
+        self.vsraq_probe_steps = vsraq_probe_steps
         if vsraq_lambda is not None:
             if isinstance(vsraq_lambda, bool) or not math.isfinite(vsraq_lambda) or vsraq_lambda <= 0:
                 raise ValueError("vsraq_lambda must be finite and positive")

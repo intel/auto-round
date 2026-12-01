@@ -44,9 +44,14 @@ def _masked_mean(values: torch.Tensor, token_mask: torch.Tensor | None) -> torch
 
 
 def router_loss(
-    quantized: torch.Tensor, reference: torch.Tensor, top_k: int, token_mask: torch.Tensor | None = None
+    quantized: torch.Tensor,
+    reference: torch.Tensor,
+    top_k: int,
+    token_mask: torch.Tensor | None = None,
+    *,
+    alpha: float = 0.3,
 ) -> torch.Tensor:
-    """Unweighted VSRAQ loss on raw logits, with the original component coefficients."""
+    """Unweighted VSRAQ on teacher-selected experts (Park et al., Eqs. 8–17)."""
     if quantized.ndim != 2 or quantized.shape != reference.shape or not quantized.shape[0]:
         raise ValueError("VSRAQ requires matching nonempty [tokens, experts] router logits")
     if not 1 <= top_k <= quantized.shape[-1]:
@@ -58,10 +63,12 @@ def router_loss(
     top = order[:, :top_k]
     ref_top, quant_top = reference.gather(-1, top), quantized.gather(-1, top)
     raw_mse = (quant_top - ref_top).square().mean(dim=-1)
-    ref_prob = ref_top.sigmoid()
-    weights = ref_prob * (1 - ref_prob) + 1e-3
-    weighted_mse = (weights * (quant_top.sigmoid() - ref_prob).square()).mean(dim=-1)
-    loss = 0.7 * raw_mse + 0.3 * weighted_mse
+    loss = raw_mse
+    if alpha:
+        ref_prob = ref_top.sigmoid()
+        weights = ref_prob * (1 - ref_prob) + 1e-3
+        weighted_mse = (weights * (quant_top.sigmoid() - ref_prob).square()).mean(dim=-1)
+        loss = (1 - alpha) * raw_mse + alpha * weighted_mse
     if top_k > 1:
         loss = loss + 0.01 * F.softplus(quant_top[:, 1:] - quant_top[:, :-1]).mean(dim=-1)
     if top_k < quantized.shape[-1]:
@@ -70,6 +77,29 @@ def router_loss(
         quant_gap = quant_top[:, -1:] - quantized.gather(-1, boundary)
         loss = loss + 0.05 * (quant_gap - ref_gap).square().squeeze(-1)
     return _masked_mean(loss, token_mask)
+
+
+def probe_rounding_parameter(block: torch.nn.Module) -> tuple[str, torch.Tensor]:
+    """Use the token-mixer output rounding parameter, upstream of both Qwen loss paths."""
+    for path in ("linear_attn.out_proj", "self_attn.o_proj"):
+        try:
+            projection = block.get_submodule(path)
+        except AttributeError:
+            continue
+        parameter = getattr(projection, "params", {}).get("value")
+        if parameter is not None and parameter.requires_grad:
+            return f"{path}.value", parameter
+    raise ValueError("VSRAQ probes require dense rounding on the Qwen attention output projection")
+
+
+def probe_objectives(reconstruction, weighted_router, parameter, normalizer):
+    """Return mean-scale loss values and pre-SignSGD gradient L2 norms without touching .grad."""
+    metrics = []
+    for objective in (reconstruction, weighted_router):
+        mean = objective / normalizer
+        (gradient,) = torch.autograd.grad(mean, parameter, retain_graph=True)
+        metrics.extend((mean.detach(), torch.linalg.vector_norm(gradient.detach().float())))
+    return torch.stack(metrics).tolist()
 
 
 def qwen_router(block: torch.nn.Module, block_name: str) -> torch.nn.Module:

@@ -29,6 +29,8 @@ from auto_round.algorithms.quantization.sign_round.sign_sgd import SignSGD
 from auto_round.algorithms.quantization.sign_round.vsraq import (
     VSRAQ_SCHEMES,
     capture_router,
+    probe_objectives,
+    probe_rounding_parameter,
     qwen_router,
     register_router_capture,
     router_loss,
@@ -161,6 +163,8 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
         self.enable_quanted_input = config.enable_quanted_input
         self.dynamic_max_gap = config.dynamic_max_gap
         self.vsraq_lambda = config.vsraq_lambda
+        self.vsraq_alpha = config.vsraq_alpha
+        self.vsraq_probe_steps = config.vsraq_probe_steps
         self.enable_lfq = config.enable_lfq
         self.lfq_loss_type = getattr(config, "lfq_loss", "ce")
         self.lfq_top_k = getattr(config, "lfq_top_k", 32)
@@ -476,6 +480,8 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
             lora_alpha=getattr(self.config, "lora_alpha", None),
         )
         _perf.stop("wrap")
+        if self.vsraq_probe_steps:
+            probe_name, probe_parameter = probe_rounding_parameter(block)
         _perf.start("prepare")
 
         round_params = []
@@ -806,7 +812,9 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
                             raise ValueError(f"Expected differentiable routing logits in {block_ctx.block_name}")
                         index = int(indices[0])
                         mask = valid_token_mask[index] if valid_token_mask else None
-                        alignment = router_loss(captured[0], references[index], router.top_k, mask)
+                        alignment = router_loss(
+                            captured[0], references[index], router.top_k, mask, alpha=self.vsraq_alpha
+                        )
                     if loss_device is not None:
                         pred_output = pred_output.to(loss_device)
                     _perf.stop("s_fwd")
@@ -846,7 +854,21 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
                         loss = self._get_loss(pred_output, ref_output, indices, mse_loss, loss_device, valid_token_mask)
                         if self.vsraq_lambda is not None:
                             multiplier = num_elm * pred_output.shape[-1] if mse_reduction == "sum" else 1
-                            loss = loss + self.vsraq_lambda * multiplier * alignment.to(loss.device)
+                            weighted_router = self.vsraq_lambda * multiplier * alignment.to(loss.device)
+                            if i < self.vsraq_probe_steps:
+                                metrics = probe_objectives(loss, weighted_router, probe_parameter, max(1, multiplier))
+                                logger.info(
+                                    "VSRAQ probe block=%s step=%d sample=%d parameter=%s lambda=%g alpha=%g "
+                                    "recon=%g grad_recon=%g weighted_router=%g grad_weighted_router=%g",
+                                    block_ctx.block_name,
+                                    i,
+                                    index,
+                                    probe_name,
+                                    self.vsraq_lambda,
+                                    self.vsraq_alpha,
+                                    *metrics,
+                                )
+                            loss = loss + weighted_router
                     num_elm = 1 if num_elm <= 0 else num_elm
                     total_loss += loss.item() / num_elm
                     _perf.stop("s_loss")

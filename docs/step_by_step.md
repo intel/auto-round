@@ -11,6 +11,20 @@ Use the Qwen3.5/3.6 MoE text blocks, one device, `batch_size=1`, `enable_torch_c
 the MXFP4, NVFP4 or symmetric group-128 W4A16 preset. Omit `vsraq_lambda` for the matched baseline.
 Packed export alone does not establish FP4 activation execution; verify dense and routed expert dispatch separately.
 
+**Choosing the router weight.** [Park et al., §4.1 and Table 1](https://arxiv.org/abs/2606.05688)
+used `vsraq_lambda=0.01` for Solar and `0.1` for Nemotron, **not** a universal setting for Qwen.
+Start with those two candidates on identical calibration tokens, separately for each format. Set
+`vsraq_probe_steps=4` for a short diagnostic run: the first four tuning steps of each selected block log
+the reconstruction and already-weighted router losses and their pre-update gradient L2 norms on the same
+attention output rounding parameter. Compare their scales across representative blocks; a zero or nonfinite
+norm is not evidence of balance. This is a local diagnostic, not a whole-model gradient or an accuracy metric.
+Fix lambda on calibration data before evaluating benchmarks, and disable probes for production (the default).
+
+The paper uses one boundary expert, sigmoid power 1, weight floor 0.001, rank margin 0 and rank/boundary
+weights 0.01/0.05. `vsraq_alpha=0.3` preserves its sigmoid auxiliary; the Qwen routed gate actually uses
+softmax, not sigmoid. For a separate control set `vsraq_alpha=0` to keep raw top-k logit, ordering and boundary
+alignment without sigmoid. Neither control changes the model's router or inference graph.
+
 This document presents step-by-step instructions for auto-round llm quantization. You can refer to [vlms user guide](../auto_round/compressors/mllm/README.md) for vlms quantization and [diffusions user guide](../auto_round/compressors/diffusion/README.md) for diffusions quantization.
 
 * [1 Prerequisite](#1-prerequisite)
