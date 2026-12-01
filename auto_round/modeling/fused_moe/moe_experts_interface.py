@@ -220,14 +220,20 @@ def _expert_mlp(experts: nn.Module, expert: nn.Module, expert_input: torch.Tenso
 
     Non-gated MLP experts (e.g. NemotronH's @use_experts_implementation(has_gate=False)) expose only
     up_proj/down_proj: out = down_proj(act_fn(up_proj(x))). Gated experts (Mixtral/Qwen3-MoE/...)
-    additionally own gate_proj. Mirrors the grouped path (grouped_linear_experts_forward), which keys
-    the same branch off gate_proj presence.
+    additionally own gate_proj. Mirrors the grouped path (grouped_linear_experts_forward in
+    grouped_experts.py), which keys the same branch off gate_proj presence: a change to one belongs in
+    the other, or the two paths compute different experts on the same model.
 
     While tuning, linear_loop_experts_forward runs this under torch.utils.checkpoint, so backward calls it
     a second time on the same input. That is exact only while the expert's forward has no side effects:
     a projection that updated state during forward (an activation scale or amax history refreshed from
-    the batch) would quantise differently on the recompute and its gradients would drift. The cast back
-    to the hidden-states dtype stays outside, in the caller.
+    the batch) would quantise differently on the recompute and its gradients would drift. WrapperLinear,
+    the projection while tuning, keeps no such state: weight and dynamic activation scales are computed
+    from the tuned parameters and the current input; a static activation's act_max is collected by the
+    calibration hooks before tuning and only read here; its in-place clamp_ of act_min_scale /
+    act_max_scale gives the same values on the second call. The tests run the recompute through
+    WrapperLinear and through a deliberately stateful projection, so a wrapper that starts updating state
+    in forward fails them. The cast back to the hidden-states dtype stays outside, in the caller.
     """
     up_out = expert.up_proj(expert_input)
     if hasattr(expert, "gate_proj"):

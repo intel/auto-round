@@ -397,10 +397,18 @@ def test_apply_custom_replacements_skips_linearized_moe_and_logs_reason(monkeypa
     assert any("skipped because linearize_moe" in msg for msg in messages)
 
 
+@pytest.mark.parametrize("wrap", ["plain", "weight", "weight_act_dynamic", "weight_act_static"])
 @pytest.mark.parametrize("has_gate", [True, False])
-def test_linear_loop_expert_recompute_matches_saved_activations(monkeypatch, has_gate):
-    """Recomputing each expert in backward gives the same output and gradients bit for bit."""
+def test_linear_loop_expert_recompute_matches_saved_activations(monkeypatch, has_gate, wrap):
+    """Recomputing each expert in backward gives the same output and gradients bit for bit.
+
+    "plain" uses nn.Linear; the other cases wrap every projection in WrapperLinear as tuning does (weight
+    quantisation with min/max tuning, plus dynamic or static activation quantisation), so a wrapper that
+    starts updating state inside forward fails here: the recompute would see different state and the
+    gradients would part.
+    """
     from auto_round.modeling.fused_moe.moe_experts_interface import linear_loop_experts_forward
+    from auto_round.wrapper import WrapperLinear
 
     num_experts, hidden_dim, intermediate_dim, num_tokens, top_k = 6, 16, 24, 40, 2
 
@@ -422,6 +430,28 @@ def test_linear_loop_expert_recompute_matches_saved_activations(monkeypatch, has
 
     torch.manual_seed(0)
     module = Experts()
+    if wrap != "plain":
+        for i in range(num_experts):
+            container = getattr(module, str(i))
+            for name in ("gate_proj", "up_proj", "down_proj"):
+                if not hasattr(container, name):
+                    continue
+                layer = getattr(container, name)
+                layer.bits, layer.group_size, layer.sym, layer.data_type = 4, 8, True, "int"
+                layer.scale_dtype = torch.float32
+                layer.act_bits = 16 if wrap == "weight" else 8
+                layer.act_group_size, layer.act_sym, layer.act_data_type = -1, True, "int"
+                layer.act_dynamic = wrap != "weight_act_static"
+                if wrap == "weight_act_static":
+                    layer.act_max = torch.tensor([4.0])
+                wrapped = WrapperLinear(
+                    layer,
+                    enable_minmax_tuning=True,
+                    enable_norm_bias_tuning=False,
+                    enable_torch_compile=False,
+                    device="cpu",
+                )
+                setattr(container, name, wrapped)
     hidden_states = torch.randn(num_tokens, hidden_dim, requires_grad=True)
     top_k_index = torch.randint(0, num_experts, (num_tokens, top_k))
     top_k_weights = torch.softmax(torch.randn(num_tokens, top_k), dim=-1)
@@ -450,3 +480,55 @@ def test_linear_loop_expert_recompute_matches_saved_activations(monkeypatch, has
     assert len(grads_saved) == len(grads_recomputed) > 0
     assert all(torch.equal(a, b) for a, b in zip(grads_saved, grads_recomputed))
     assert torch.equal(input_grad_saved, input_grad_recomputed)
+
+
+def test_linear_loop_expert_recompute_parts_on_stateful_forward(monkeypatch):
+    """The check above has teeth: a projection that refreshes state from the batch in forward (an amax
+    refreshed each call) makes the recomputed backward use different state, and its gradients part."""
+    from auto_round.modeling.fused_moe.moe_experts_interface import linear_loop_experts_forward
+
+    num_experts, hidden_dim, intermediate_dim, num_tokens, top_k = 4, 16, 24, 40, 2
+
+    class AmaxLinear(nn.Linear):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.register_buffer("amax", torch.ones(()))
+
+        def forward(self, x):
+            self.amax = 0.5 * self.amax + 0.5 * x.detach().abs().amax()
+            return super().forward(x / self.amax)
+
+    class Expert(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = AmaxLinear(hidden_dim, intermediate_dim, bias=False)
+            self.up_proj = AmaxLinear(hidden_dim, intermediate_dim, bias=False)
+            self.down_proj = AmaxLinear(intermediate_dim, hidden_dim, bias=False)
+
+    class Experts(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.num_experts = num_experts
+            self.act_fn = nn.SiLU()
+            for i in range(num_experts):
+                setattr(self, str(i), Expert())
+
+    torch.manual_seed(0)
+    hidden_states = torch.randn(num_tokens, hidden_dim, requires_grad=True)
+    top_k_index = torch.randint(0, num_experts, (num_tokens, top_k))
+    top_k_weights = torch.softmax(torch.randn(num_tokens, top_k), dim=-1)
+
+    grads = {}
+    recompute = torch.utils.checkpoint.checkpoint
+    for mode in ("saved", "recomputed"):
+        torch.manual_seed(1)
+        module = Experts()  # the same weights and starting state on both sides
+        if mode == "saved":
+            monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", lambda fn, *args, **kwargs: fn(*args))
+        else:
+            monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", recompute)
+        linear_loop_experts_forward(module, hidden_states, top_k_index, top_k_weights).pow(2).sum().backward()
+        grads[mode] = [p.grad.clone() for p in module.parameters() if p.grad is not None]
+
+    assert len(grads["saved"]) == len(grads["recomputed"]) > 0
+    assert not all(torch.equal(a, b) for a, b in zip(grads["saved"], grads["recomputed"]))
