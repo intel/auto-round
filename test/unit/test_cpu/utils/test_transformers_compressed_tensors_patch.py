@@ -21,12 +21,68 @@ import torch
 
 from ...envs import require_compressed_tensors
 
+_ORIGINAL_QWEN3_MOE_BLOCK = None
 
-def _build_nvfp4_moe_checkpoint(path, dequantize, quant_method="compressed-tensors"):
+
+def test_get_moe_router_names_supports_gate_and_router_attributes():
+    from auto_round.inference.convert_model import get_moe_router_names
+
+    class MoeWithGate(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
+            self.gate = torch.nn.Linear(4, 1)
+
+    class MoeWithRouter(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
+            self.router = torch.nn.Linear(4, 1)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gated_moe = MoeWithGate()
+            self.routed_moe = MoeWithRouter()
+
+    assert get_moe_router_names(Model()) == ["gated_moe.gate", "routed_moe.router"]
+
+
+def test_nvfp4_routed_experts_target_preserves_moe_ignore():
+    from auto_round.inference.utils import _expand_regex_config
+
+    ignored_moe = "model.layers.0.mlp.experts"
+    ignored_expert = f"{ignored_moe}.0.gate_proj"
+    other_expert = "model.layers.1.mlp.experts.0.gate_proj"
+    fp_scheme = {"bits": 16, "act_bits": 16}
+    nvfp4_scheme = {"bits": 4, "act_bits": 4}
+
+    for ignore_pattern in (ignored_moe, ignored_expert):
+        extra_config = {
+            ignore_pattern: fp_scheme,
+            r"\.experts\.\d+\.[^.]+$": nvfp4_scheme,
+        }
+        expanded = _expand_regex_config(
+            regex_config=extra_config,
+            base_config=extra_config,
+            layer_names=[ignored_expert, other_expert],
+            model=torch.nn.Module(),
+        )
+
+        assert expanded[ignored_expert] == fp_scheme
+        assert expanded[other_expert] == nvfp4_scheme
+
+
+def _build_nvfp4_moe_checkpoint(path, dequantize, quant_method="compressed-tensors", targets=None):
     from compressed_tensors.compressors.nvfp4.base import NVFP4PackedCompressor
     from compressed_tensors.quantization import preset_name_to_scheme
     from safetensors.torch import load_file, save_file
     from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+    from transformers.models.qwen3_moe import modeling_qwen3_moe
+
+    global _ORIGINAL_QWEN3_MOE_BLOCK
+    if _ORIGINAL_QWEN3_MOE_BLOCK is None:
+        _ORIGINAL_QWEN3_MOE_BLOCK = modeling_qwen3_moe.Qwen3MoeSparseMoeBlock
 
     torch.manual_seed(0)
     config = Qwen3MoeConfig(
@@ -41,7 +97,12 @@ def _build_nvfp4_moe_checkpoint(path, dequantize, quant_method="compressed-tenso
         num_experts=4,
         num_experts_per_tok=2,
     )
-    model = Qwen3MoeForCausalLM(config).to(torch.bfloat16)
+    current_block = modeling_qwen3_moe.Qwen3MoeSparseMoeBlock
+    modeling_qwen3_moe.Qwen3MoeSparseMoeBlock = _ORIGINAL_QWEN3_MOE_BLOCK
+    try:
+        model = Qwen3MoeForCausalLM(config).to(torch.bfloat16)
+    finally:
+        modeling_qwen3_moe.Qwen3MoeSparseMoeBlock = _ORIGINAL_QWEN3_MOE_BLOCK
     if quant_method == "auto-round":
         from auto_round.modeling.unfused_moe import apply_modeling_patch
 
@@ -55,6 +116,8 @@ def _build_nvfp4_moe_checkpoint(path, dequantize, quant_method="compressed-tenso
     for name in list(state_dict):
         match = re.match(r"(.*(?:experts\.(\d+)|self_attn)\.\w+_proj)\.weight$", name)
         if not match:
+            continue
+        if targets == ["RoutedExperts"] and match.group(2) is None:
             continue
         out_features, in_features = state_dict.pop(name).shape
         packed = torch.randint(0, 256, (out_features, in_features // 2), dtype=torch.uint8)
@@ -77,6 +140,8 @@ def _build_nvfp4_moe_checkpoint(path, dequantize, quant_method="compressed-tenso
         model_config = json.load(f)
     group = json.loads(scheme.model_dump_json())
     group["format"] = "nvfp4-pack-quantized"
+    if targets is not None:
+        group["targets"] = targets
     if quant_method == "compressed-tensors":
         model_config["quantization_config"] = {
             "quant_method": "compressed-tensors",
@@ -134,11 +199,31 @@ def test_nvfp4_moe_experts_use_per_expert_global_scale(tmp_path, quant_method):
             )
 
     assert torch.isfinite(model(torch.tensor([[1, 2, 3]])).logits).all()
-    q_proj = model.model.layers[0].self_attn.q_proj
-    assert q_proj.__class__.__name__ == "NVFP4QuantLinear"
-    torch.testing.assert_close(
-        q_proj.weight.float(), reference["model.layers.0.self_attn.q_proj.weight"].float(), rtol=5e-3, atol=1e-2
-    )
+
+
+@require_compressed_tensors
+def test_nvfp4_moe_routed_experts_target_loads_expert_weights(tmp_path):
+    pytest.importorskip("transformers.integrations.compressed_tensors", reason="needs fused-MoE CT loading")
+    from transformers import AutoModelForCausalLM
+
+    import auto_round  # noqa: F401  # applies the transformers patches
+
+    config, reference = _build_nvfp4_moe_checkpoint(str(tmp_path), False, targets=["RoutedExperts"])
+    model, info = AutoModelForCausalLM.from_pretrained(str(tmp_path), dtype=torch.bfloat16, output_loading_info=True)
+
+    assert not [key for key in info["unexpected_keys"] if not key.endswith("weight_shape")]
+    assert not info["missing_keys"]
+    assert type(model.model.layers[0].self_attn.q_proj) is torch.nn.Linear
+    for expert in range(config.num_experts):
+        prefix = f"model.layers.0.mlp.experts.{expert}."
+        for projection in ("gate_proj", "up_proj", "down_proj"):
+            linear = getattr(model.model.layers[0].mlp.experts[expert], projection)
+            assert linear.__class__.__name__ == "NVFP4QuantLinear"
+            torch.testing.assert_close(
+                linear.weight.float(), reference[prefix + projection + ".weight"].float(), rtol=5e-3, atol=1e-2
+            )
+
+    assert torch.isfinite(model(torch.tensor([[1, 2, 3]])).logits).all()
 
 
 @require_compressed_tensors

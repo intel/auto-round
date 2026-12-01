@@ -62,12 +62,15 @@ def flatten_list(nested_list):
 
 
 def get_moe_router_names(model: nn.Module) -> list[str]:
-    """Return router names of MoE blocks, which NVFP4 MoE checkpoints keep unquantized."""
-    return [
-        f"{name}.gate" if name else "gate"
-        for name, module in model.named_modules()
-        if hasattr(module, "experts") and getattr(module, "gate", None) is not None
-    ]
+    """Return gate/router names of MoE blocks, which NVFP4 checkpoints keep unquantized."""
+    router_names = []
+    for name, module in model.named_modules():
+        if not hasattr(module, "experts"):
+            continue
+        for attribute in ("gate", "router"):
+            if isinstance(getattr(module, attribute, None), nn.Module):
+                router_names.append(f"{name}.{attribute}" if name else attribute)
+    return router_names
 
 
 def skip_not_convert_modules(model, quantization_config, layer_names, layer_configs):
@@ -913,7 +916,13 @@ def convert_hf_model(model: nn.Module, target_device: str = "cpu") -> tuple[nn.M
         targets = {t for group in (config_dict.get("config_groups") or {}).values() for t in group.get("targets", [])}
         quantize_all = "Linear" in targets
         if not quantize_all:
-            extra_config.update({t.removeprefix("re:"): nvfp4_scheme for t in targets})
+            target_names = set()
+            for target in targets:
+                if target == "RoutedExperts":
+                    target_names.add(r"\.experts\.\d+\.[^.]+$")
+                else:
+                    target_names.add(target.removeprefix("re:"))
+            extra_config.update({name: nvfp4_scheme for name in target_names})
         quantization_config = SimpleNamespace(
             quant_method="auto-round",
             packing_format="auto_round:llm_compressor",
