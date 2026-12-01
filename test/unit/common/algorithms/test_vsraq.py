@@ -20,8 +20,8 @@ def test_baseline_never_requires_a_router():
 
 
 def test_joint_gradient_respects_mask_and_teacher():
-    teacher = torch.tensor([[3., 1., 0.], [1., 3., 0.]], requires_grad=True)
-    student = torch.tensor([[2., 2., 2.], [3., 0., 1.]], requires_grad=True)
+    teacher = torch.tensor([[3.0, 1.0, 0.0], [1.0, 3.0, 0.0]], requires_grad=True)
+    student = torch.tensor([[2.0, 2.0, 2.0], [3.0, 0.0, 1.0]], requires_grad=True)
     router_loss(student, teacher, 2, torch.tensor([1, 0])).backward()
     assert teacher.grad is None
     assert student.grad[0].count_nonzero() == 3

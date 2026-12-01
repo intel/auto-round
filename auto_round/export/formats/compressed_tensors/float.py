@@ -155,6 +155,13 @@ def pack_layer(name, model, device=None):
     release_layer_safely(layer)
 
 
+def _single_group_targets(model, layer_config, quantized_names, ignore):
+    accounted = set(layer_config) | set(ignore)
+    if any(name not in accounted and isinstance(module, nn.Linear) for name, module in model.named_modules()):
+        return list(quantized_names)
+    return None
+
+
 def _get_scheme(bits, data_type, act_bits=16):
     """Determine the compressed-tensors format string for a given data type and bit-width."""
     if data_type == "int" and 2 <= bits <= 8 and act_bits >= 16:
@@ -478,6 +485,7 @@ def save_checkpoint(
         format = _get_group_format(bits, data_type)
         quantization_config = initialize_quantization(
             scheme=scheme,
+            targets=_single_group_targets(model, layer_config, next(iter(scheme_groups.values()), []), ignore),
             kv_cache_scheme=kv_cache_scheme,
             ignore=ignore,
         )

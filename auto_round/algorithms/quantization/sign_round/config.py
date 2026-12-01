@@ -42,7 +42,10 @@ class SignRoundConfig(QuantizationConfig):
     @classmethod
     def register_args(cls, registry: AlgorithmParameterRegistry) -> None:
         registry.add_argument(
-            "--vsraq_lambda", field="vsraq_lambda", default=None, type=float,
+            "--vsraq_lambda",
+            field="vsraq_lambda",
+            default=None,
+            type=float,
             help="Add Qwen MoE value and structure router alignment to the SignRound objective.",
         )
         registry.add_argument(

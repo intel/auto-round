@@ -10,12 +10,26 @@ import torch.nn.functional as F
 VSRAQ_SCHEMES = {
     "W4A16": dict(bits=4, group_size=128, data_type="int", sym=True, act_bits=16),
     "MXFP4": dict(
-        bits=4, group_size=32, data_type="mx_fp", sym=True, act_bits=4,
-        act_group_size=32, act_data_type="mx_fp", act_sym=True, act_dynamic=True,
+        bits=4,
+        group_size=32,
+        data_type="mx_fp",
+        sym=True,
+        act_bits=4,
+        act_group_size=32,
+        act_data_type="mx_fp",
+        act_sym=True,
+        act_dynamic=True,
     ),
     "NVFP4": dict(
-        bits=4, group_size=16, data_type="nv_fp", sym=True, act_bits=4,
-        act_group_size=16, act_data_type="nv_fp4_with_static_gs", act_sym=True, act_dynamic=True,
+        bits=4,
+        group_size=16,
+        data_type="nv_fp",
+        sym=True,
+        act_bits=4,
+        act_group_size=16,
+        act_data_type="nv_fp4_with_static_gs",
+        act_sym=True,
+        act_dynamic=True,
     ),
 }
 

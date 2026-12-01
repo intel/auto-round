@@ -208,8 +208,14 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
         text = self.model.config.get_text_config()
         if text.model_type != "qwen3_5_moe_text" or not run.quant_block_list:
             raise ValueError("VSRAQ requires selected Qwen3.5/3.6 MoE text blocks")
-        preset = next((spec for spec in VSRAQ_SCHEMES.values()
-                       if all(getattr(self.scheme, key, None) == value for key, value in spec.items())), None)
+        preset = next(
+            (
+                spec
+                for spec in VSRAQ_SCHEMES.values()
+                if all(getattr(self.scheme, key, None) == value for key, value in spec.items())
+            ),
+            None,
+        )
         if preset is None:
             raise ValueError("VSRAQ requires the W4A16, MXFP4 or NVFP4 preset")
         blocks = tuple(name for group in run.quant_block_list for name in group)
@@ -219,7 +225,8 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
                 raise ValueError(f"VSRAQ requires an unquantized router in {name}")
         for name, spec in run.layer_config.items():
             if check_to_quantized(spec) and (
-                not name.startswith(prefixes) or name.endswith((".gate", ".router", ".shared_expert_gate"))
+                not name.startswith(prefixes)
+                or name.endswith((".gate", ".router", ".shared_expert_gate"))
                 or any(spec.get(key) != value for key, value in preset.items())
             ):
                 raise ValueError(f"Unexpected VSRAQ quantization target or scheme: {name}")
@@ -452,7 +459,9 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
             references = self._vsraq_reference
             self._vsraq_reference = None
             if len(references) != nsamples or router.weight.requires_grad:
-                raise ValueError(f"VSRAQ requires one FP reference per sample and a frozen router in {block_ctx.block_name}")
+                raise ValueError(
+                    f"VSRAQ requires one FP reference per sample and a frozen router in {block_ctx.block_name}"
+                )
 
         _perf = _PerfCounters()
         _perf.start("wrap")
