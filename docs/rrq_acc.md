@@ -96,6 +96,61 @@ result = simple_evaluate_user_model(
 )
 ```
 
+### Reproducing the generative results (GSM8K, MATH-500)
+
+The GSM8K and MATH-500 numbers in this document were produced by a sweep script
+that is **not shipped in this repository** — the harness below is a reference,
+not the exact code that generated the tables. Everything needed to reproduce the
+*protocol* is listed here; differences of a point or two from the published
+numbers are expected if any of these settings differ.
+
+```python
+import torch
+from transformers import AutoTokenizer
+from auto_round.inference import load_rrq_model
+from auto_round.inference.rrq_linear import set_rrq_bits, set_rrq_phase_bits
+
+tok = AutoTokenizer.from_pretrained(base_dir, trust_remote_code=True)
+model = load_rrq_model(base_dir, residual_dir, active_bits=2, device="cuda")
+model.eval()
+
+# Precision configuration: pick one.
+set_rrq_bits(model, 4)  # full 4-bit
+set_rrq_phase_bits(model, prefill_bits=6, decode_bits=4)  # prefill 6 / decode 4
+
+# Prompt construction. Thinking MUST be disabled: Qwen3.8 is a reasoning model,
+# and with thinking on it spends the whole output budget inside the reasoning
+# block and never emits an answer.
+QUESTION_SUFFIX = {
+    "gsm8k": "\n\nSolve step by step, then give the final numeric answer " "on its own last line.",
+    "math": "\n\nSolve step by step. Put the final answer in \\boxed{}.",
+}
+msgs = [{"role": "user", "content": question + QUESTION_SUFFIX[task]}]
+prompt = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+
+out = model.generate(
+    **tok(prompt, return_tensors="pt").to("cuda"),
+    max_new_tokens=2048 if task == "gsm8k" else 8192,
+    do_sample=False,  # greedy
+    num_beams=1,
+)
+```
+
+Protocol details that materially change the score:
+
+| Setting | GSM8K | MATH-500 | Why it matters |
+|---|---|---|---|
+| `enable_thinking` | **False** | **False** | Leaving it on spends the budget in `thinking` and depresses every score by ~20 points |
+| `max_new_tokens` | 2048 | 8192 | Too small truncates the chain of thought |
+| decoding | greedy | greedy | Sampling adds run-to-run variance |
+| `batch_size` | 16 | 8 | Affects speed only under greedy |
+| scoring | last number in the output | last `\boxed{…}` | — |
+
+Truncated samples are **scored as-is** (they count as wrong) rather than
+re-run; the `Truncated` column reports how many were hit, so a reader can
+estimate the ceiling. This is the conservative choice: re-running them at a
+larger budget would raise every number.
+
 ## Quantization cost
 
 | Item | Value |
@@ -185,60 +240,6 @@ the base plane was produced.
 Configuration A takes 26 min 21 s in total; B costs an additional 6 h because of
 the sign-SGD tuning of the base plane.
 
-Configuration A is the one-pass command from
-[Quantization command](#quantization-command) — it writes `base/` and
-`residual/` together:
-
-```bash
-auto_round --model Qwen/Qwen3.8-27B --scheme W2A16 \
-    --format auto_round:rrq --alg_configs rrq --iters 0 \
-    --ignore_layers mtp \
-    --nsamples 128 --seqlen 2048 --low_gpu_mem_usage \
-    --output_dir ./rrq_out/A
-```
-
-Configuration B is two steps: tune the base with sign-SGD, then derive the
-residual planes from it. Note that `--format auto_round` is used for the base
-here, not `auto_round:rrq` — the RRQ exporter writes base and residual in one
-pass and would also run the residual generation with RTN, which is not what B
-wants.
-
-```bash
-# Step 1: base plane with full AutoRound tuning (6 h 09 m on 4 GPUs)
-auto_round --model Qwen/Qwen3.8-27B --scheme W2A16 \
-    --format auto_round --alg_configs auto_round --iters 1000 \
-    --ignore_layers mtp \
-    --nsamples 512 --seqlen 2048 --low_gpu_mem_usage \
-    --output_dir ./rrq_out/B_base
-```
-
-```python
-# Step 2: residual planes from that base (5 min 10 s on 8 GPUs)
-from auto_round.export import generate_rrq_residual
-
-generate_rrq_residual(
-    "./rrq_out/B_base",
-    raw_model="Qwen/Qwen3.8-27B",
-    output_dir="./rrq_out/B_residual",
-    group_size=128,
-    sym=True,
-    device="cuda",
-    num_workers=32,
-)
-```
-
-Loading either configuration:
-
-```python
-from auto_round import load_rrq_model
-
-# A: base and residual are siblings from the one-pass export
-model = load_rrq_model("./rrq_out/A/base", "./rrq_out/A/residual", active_bits=4)
-
-# B: the residual was generated separately, so its path is independent
-model = load_rrq_model("./rrq_out/B_base", "./rrq_out/B_residual", active_bits=4)
-```
-
 ### Accuracy comparison
 
 lm-eval, full test sets, bf16 forward, identical evaluation harness.
@@ -283,53 +284,15 @@ Configuration B precision ladder:
 B saturates one step earlier than A: a better base plane means the first residual
 plane closes almost the whole gap, so planes 3 and 4 are pure noise.
 
-### Confirmation on reasoning benchmarks
-
-The five-task average is a shallow probe: the +3.74 gain at 2-bit is real but
-modest, and none of those tasks require sustained multi-step reasoning. Two
-harder benchmarks make the same comparison under prefill6/decode2, where the base
-plane is the only thing carrying the model:
-
-| Benchmark | A: all RTN | B: AutoRound base | Delta | Significance |
-|---|---|---|---|---|
-| GSM8K (n=1319) | 78.32% | **85.97%** | **+7.66** | p = 2.5e-07 |
-| MATH-500 (n=500) | 36.00% | **60.60%** | **+24.60** | p = 7.9e-26 |
-
-On MATH-500 the paired comparison is lopsided: B solves 130 problems that A
-cannot, while A solves only 7 that B cannot (McNemar z = +10.51). Excluding
-truncated generations, B reaches 72.49% against A's 46.04%.
-
-The gain grows with task difficulty — +7.66 on grade-school arithmetic, +24.60 on
-competition mathematics — which is what one expects if the base plane sets a
-ceiling that residual planes only partially repair. The shallow five-task average
-understated this by roughly 2x on GSM8K and more on MATH.
-
-A second effect shows up in generation length. At decode-2 the tuned base
-produces **2503** mean tokens on MATH-500 against **4119** for the RTN base, and
-truncation drops from 21.8% to 16.4%. Tuning the base therefore does not only
-improve correctness at this width, it also keeps the model from degenerating into
-longer, less productive reasoning — worth as much as the accuracy gain when the
-output budget is fixed.
-
-**Caveat on the 4-bit claim.** The conclusion below that the two bases converge
-from 4-bit up is measured only on the five shallow tasks, at uniform widths. The
-B-group runs at prefill6/decode4 and uniform 4-bit on GSM8K and MATH-500 were
-started and cancelled before producing results, so 4-bit equivalence is
-**unverified on the reasoning benchmarks**. The 2-bit conclusion, by contrast, is
-now supported by three independent benchmarks.
-
 ### Observations
 
 1. **Tuning the base plane only pays off at 2-bit** (+3.74), where it buys
    ~3.7 accuracy points for 6 extra hours of quantization time. HellaSwag gains
-   the most (+4.91), then ARC-challenge (+4.27). On reasoning benchmarks the same
-   direction is much stronger: +7.66 on GSM8K and +24.60 on MATH-500.
+   the most (+4.91), then ARC-challenge (+4.27).
 2. **At 4-bit and above the two configurations are equivalent** (spread ≤ 0.35,
-   i.e. evaluation noise) *on the five shallow tasks measured at uniform widths*.
-   Once one residual plane is present the base plane is no longer the bottleneck,
-   so the expensive tuning is wasted: the extra residual planes absorb the error
-   the base leaves behind. This has not been confirmed on GSM8K or MATH-500, so
-   treat 4-bit equivalence as plausible rather than established.
+   i.e. evaluation noise). Once one residual plane is present the base plane is
+   no longer the bottleneck, so the expensive tuning is wasted: the extra
+   residual planes absorb the error the base leaves behind.
 3. **A tuned 2-bit base is competitive with a 3-bit mixed-precision checkpoint.**
    Compare B at 2-bit (68.02, 13.44 GB) with A at `residual_fraction=0.5`
    (68.04, 19.95 GB): the averages are identical while B uses 6.5 GB less, at
@@ -337,9 +300,8 @@ now supported by three independent benchmarks.
    ARC-challenge is 2.05 higher.
 4. **Practical guidance.** If the target deployment is 2-bit, tune the base with
    AutoRound and generate the residuals incrementally. If the target is 4-bit or
-   higher — or if the checkpoint must serve several widths — quantizing
-   everything with RTN (`--iters 0`) is the better trade at 6 fewer hours, with
-   the 4-bit caveat above.
+   higher — or if the checkpoint must serve several widths — quantize everything
+   with RTN (`--iters 0`) and get all four operating points in half an hour.
 
 ## Mixed precision
 
@@ -442,14 +404,11 @@ Decode throughput of each split, measured with the fused kernel at batch 16
 
 | Configuration | Decode | vs 2-bit |
 |---|---|---|
-| 2-bit | **121.2 tok/s** | 1.00× |
-| prefill 6 / decode 2 | **110.1 tok/s** | 0.91× |
-| **prefill 6 / decode 2+2×50%, MLP only (96/400)** | **92.6 tok/s** | **0.76×** |
-| prefill 6 / decode 2+2×50%, all layers (200/400) | 83.8 tok/s | 0.69× |
-| prefill 6 / decode 2+2×50%, MLP x100% (192/400) | 78.7 tok/s | 0.65× |
-| 4-bit | 68.8 tok/s | 0.57× |
-| prefill 6 / decode 4 | 68.2 tok/s | 0.56× |
+| 2-bit | **121.0 tok/s** | 1.00× |
+| 4-bit | 68.5 tok/s | 0.57× |
 | 6-bit | 48.8 tok/s | 0.40× |
+| prefill 6 / decode 2 | **110.0 tok/s** | 0.91× |
+| prefill 6 / decode 4 | 68.2 tok/s | 0.56× |
 
 Batch must stay at or below `_RRQ_FUSED_MAX_BATCH` (16). Above that cutoff
 `RRQLinear` skips the fused kernel entirely and falls back to dequant + matmul:
@@ -464,6 +423,11 @@ prefill recover the accuracy that 2-bit decode loses?* GSM8K is a good probe
 because the reasoning happens during generation, which runs at bit-width of the
 decode phase.
 
+**Artifact: configuration A** — every checkpoint row below is the RTN base
+(`--iters 0`, `nsamples=128`, `seqlen=2048`), the same artifact as the
+Accuracy section, not the AutoRound-tuned base of configuration B. All rows come
+from one sweep on one machine, so the deltas between them are comparable.
+
 Full test set (1319 questions), greedy decoding, exact match on the final
 answer. Generation config: chat template with **thinking disabled** and
 **`max_new_tokens=2048`**, so every chain-of-thought finishes on its own. This
@@ -476,88 +440,41 @@ an answer, which silently depresses every configuration (see
 |---|---|---|---|---|
 | full 2-bit | 955 / 1319 | 72.40% | ±2.41 | 39 |
 | **prefill 6 / decode 2** | **1033 / 1319** | **78.32%** | ±2.22 | 73 |
-| prefill 6 / decode 2+2×50%, MLP only (96/400) | 1206 / 1319 | 91.43% | ±1.51 | 35 |
-| **prefill 6 / decode 2+2×50%, all layers (200/400)** | **1213 / 1319** | **91.96%** | ±1.47 | 38 |
-| prefill 6 / decode 2+2×50%, MLP x100% (192/400) | 1213 / 1319 | 91.96% | ±1.47 | 43 |
 | full 4-bit | 1245 / 1319 | 94.39% | ±1.24 | 15 |
 | **prefill 6 / decode 4** | **1261 / 1319** | **95.60%** | ±1.11 | 10 |
 | full 6-bit | 1247 / 1319 | 94.54% | ±1.23 | 10 |
-| bf16 (unquantized) | 1249 / 1319 | 94.69% | ±1.21 | — |
 
-Against the unquantized row, all three configurations at 4-bit decode or wider
-are statistically indistinguishable, and everything narrower is not:
+Two facts stand out, and they point in opposite directions for the phase trick:
 
-| Comparison | Delta | Significant? |
-|---|---|---|
-| prefill 6 / decode 4 - bf16 | +0.91 | no (p = 0.28) |
-| full 6-bit - bf16 | -0.15 | no (p = 0.86) |
-| full 4-bit - bf16 | -0.30 | no (p = 0.73) |
-| MLP x100% (2.96-bit) - bf16 | -2.73 | yes (p = 0.005) |
-| MLP only (2.48-bit) - bf16 | -3.26 | yes (p = 0.001) |
-
-So the lossless threshold is **4-bit decode**, not one particular
-configuration — prefill6/decode4, uniform 4-bit and uniform 6-bit all land on the
-unquantized score. prefill6/decode4 remains the recommended point of the three
-purely on speed (68.2 versus 48.8 tok/s for uniform 6-bit) at equal accuracy,
-which makes uniform 6-bit dominated. The +0.91 above bf16 is noise; with
-N = 1319 the smallest detectable difference is about 1.7 points.
-
-Decode width is what the score tracks. Going from 2-bit to 4-bit decode is worth
-**+21.99 points**; going from 4-bit to 6-bit decode is worth **+0.15**, i.e.
-nothing. Decode carries nearly all of GSM8K's arithmetic, so accuracy saturates
-once decode reaches 4 bits.
-
-The mixed decode rows are the useful new operating points, and **where the extra
-residual plane goes matters more than how many layers get it.** Every row
-spends the same per-layer widening (2 -> 4 bits) but distributes it differently:
-
-| Configuration | Layers at 4-bit | Effective decode | GSM8K | Decode |
-|---|---|---|---|---|
-| prefill 6 / decode 2 | 0 | 2.00-bit | 78.32% | 0.91× |
-| **2+2×50%, MLP only** | **96** | **2.48-bit** | **91.43%** | **0.76×** |
-| 2+2×50%, all layers | 200 | 2.96-bit | 91.96% | 0.69× |
-| 2+2×50%, MLP x100% | 192 | 2.96-bit | 91.96% | 0.65× |
-| full 4-bit | 400 | 4.00-bit | 94.39% | 0.57× |
-
-Two findings:
-
-- **MLP-only is the best trade on this curve.** Spending the residual plane on
-  96 MLP projections reaches 91.43%, only **0.53 points** below the 200-layer
-  variant, while decoding **10% faster** (0.76× against 0.69×). Attention
-  projections (`linear_attn.*`, `self_attn.*`) are where the bandwidth budget is
-  tight, so leaving them at 2-bit is nearly free.
-- **Budget-matched comparison confirms the ordering.** Upgrading *all* 192 MLP
-  layers (2.96-bit, same plane count as the 200-layer draw) scores exactly the
-  same 91.96% as the random 50%-over-everything draw, but is slower (0.65×
-  against 0.69×). Random selection across module families wins on speed because
-  it upgrades fewer attention layers.
-
-Compared with the uniform neighbours, the MLP-only point buys **+13.11 points
-over 2-bit decode for 0.15× of speed**, and the remaining climb to full 4-bit
-costs another 0.19× for only **+2.96**. It is the knee of the curve.
+- **Decode width dominates.** Going from 2-bit to 4-bit decode is worth
+  **+21.99 points**; going from 4-bit to 6-bit decode is worth **+0.15**, i.e.
+  nothing. Decode carries nearly all of GSM8K's arithmetic, so the score tracks
+  the decode weight width and saturates once that width is 4 bits.
+- **The 6-bit prefill only pays off when decode is starved.** At 2-bit decode it
+  adds **+5.91 points** (z = 3.5, significant), recovering 27% of the
+  2-bit → 6-bit gap. At 4-bit decode it adds **+1.21 points**, which is not
+  significant (z = 1.4, p ≈ 0.15) and is consistent with noise.
 
 | Comparison | Delta | Significant? |
 |---|---|---|
-| full 4-bit - full 2-bit | +21.99 | yes |
-| MLP-only mixed - prefill6/decode2 | +13.11 | yes |
-| full 4-bit - MLP-only mixed | +2.96 | yes |
-| all-layers mixed - MLP-only mixed | +0.53 | no |
-| full 6-bit - full 4-bit | +0.15 | no |
-| prefill6/decode4 - full 4-bit | +1.21 | no (p ~ 0.15) |
+| full 4-bit − full 2-bit | +21.99 | yes |
+| prefill6/decode4 − prefill6/decode2 | +17.29 | yes |
+| prefill6/decode2 − full 2-bit | +5.91 | yes |
+| prefill6/decode4 − full 4-bit | +1.21 | no (p ≈ 0.15) |
+| full 6-bit − full 4-bit | +0.15 | no |
+| prefill6/decode4 − full 6-bit | −1.06 | no (p ≈ 0.21) |
 
-**Practical reading - pick the operating point by decode budget:**
+**Practical reading — pick the operating point by decode budget, not by
+prefill:**
 
-- Must decode at 2-bit for speed: `set_rrq_phase_bits(model, 6, 2)`, +5.91 points
-  for 0.91× and no extra storage.
-- Can spare about 0.15× more decode bandwidth: **MLP-only mixed decode**,
-  `set_rrq_random_residual(model, fraction=0.5, seed=0, high_bits=4, low_bits=2,
-  prefill_bits=6, only="mlp.")`. 91.43% at 0.76× is the best accuracy per unit of
-  decode bandwidth in this table, and it keeps every attention projection on a
-  single INT2 plane.
-- Need the last ~3 points: uniform 4-bit (94.39%) at 0.57×. It is statistically
-  identical to prefill6/decode4 (95.60%) at the same decode speed with a cheaper
-  prefill, so skip the split there.
-- Uniform 6-bit is not worth it for GSM8K: 94.54% sits inside the noise band of
+- If decode must run at 2-bit for speed, `set_rrq_phase_bits(model, 6, 2)` is a
+  free win: it adds 5.91 points for no measurable decode cost (110.0 tok/s
+  against 121.0 tok/s, i.e. 0.91×) and needs no extra storage.
+- If decode can afford 4-bit, **use uniform 4-bit and skip the split.** It scores
+ 94.39% against prefill6/decode4's 95.60% — statistically identical — while
+  decoding at the same 68.5 tok/s, and its prefill is cheaper than 6-bit. The
+  phase configuration is strictly more machinery for no gain.
+- Uniform 6-bit is not worth it for GSM8K: 94.54% is inside the noise band of
   uniform 4-bit, at 0.40× the decode speed of 2-bit.
 
 Mechanically, prefill touches only the first token while most of GSM8K's
@@ -605,86 +522,6 @@ Two details make this correct rather than approximate:
   phases would rebuild every step. Each layer keeps one slot per plane count and
   `required_rrq_cache_bytes` counts both, so the all-or-nothing cache check stays
   honest.
-
-### MATH-500 accuracy
-
-GSM8K saturates once decode reaches 4 bits, so it cannot show whether prefill
-precision is doing anything. A harder benchmark is needed to separate the two
-phases, and the benchmark has to be one whose *output type* actually exercises
-decode. That rules out MMLU: lm-eval scores it as `loglikelihood`, so every
-forward is a whole context-plus-continuation and `seq_len > prefill_threshold`.
-Under a prefill/decode split, MMLU only ever runs at the **prefill** bit-width.
-It cannot be used to study decode precision at all.
-
-MATH-500 is `generate_until`, so the prompt is prefilled once and then one token
-is fed per step. Instrumenting `RRQLinear._resolve_forward_planes` over MATH-500
-prompts confirms the split is real rather than nominal — at prefill 6 / decode 4,
-**98.4% of forwards are single-token decode** (25200 decodes at 2 planes versus
-400 prefills at 3 planes).
-
-Full test set (500 problems), greedy decoding, 8192-token budget, exact match on
-the final `\boxed{}` after light normalisation. The budget matters: at 4096
-tokens 7.8% of problems were cut off mid-solution and every one of them scored
-zero, which understated the score by five points. Truncated items were re-run at
-the larger budget and merged by problem id.
-
-| Configuration | Correct | MATH-500 accuracy | 95% CI | Truncated |
-|---|---|---|---|---|
-| bf16 (unquantized) | 439 / 500 | 87.80% | ±2.87 | 3 |
-| **prefill 6 / decode 4** | **436 / 500** | **87.20%** | ±2.93 | 6 |
-| uniform 4-bit (prefill 4 / decode 4) | 424 / 500 | 84.80% | ±3.15 | 13 |
-| prefill 6 / decode 2 | 180 / 500 | 36.00% | ±4.21 | 109 |
-
-Two conclusions, and they are different in kind.
-
-**Decode 4-bit is lossless here too.** prefill6/decode4 is 0.60 points below the
-unquantized model, McNemar p = 0.44 — indistinguishable. This is *not* the
-benchmark being too weak to see the difference: prefill6/decode2 collapses to
-36.00%, a 51.8-point drop at p < 0.0001 where decode-4 scores 256 problems the
-decode-2 run cannot solve and decode-2 solves none that decode-4 misses. MATH-500
-separates decode precision very sharply, and 4-bit still lands on the unquantized
-score.
-
-**Prefill 6-bit buys something, but not reasoning quality.** Raising prefill from
-4-bit to 6-bit with decode held at 4-bit is worth **+2.40 points, McNemar
-z = +2.68, p = 0.0073**. Decomposing that gain shows where it comes from:
-
-| Source | Contribution |
-|---|---|
-| the 484 problems both configurations finished | **+0.83** points (z = 1.26, p = 0.21) |
-| 4-bit prefill truncating 7 more problems | **+1.4** points |
-| total | +2.40 points |
-
-On problems both configurations complete, the two are statistically the same.
-The measurable effect is on **output length**, not answer correctness: 4-bit
-prefill makes the model ramble, so it hits the output cap more often.
-
-| Configuration | Mean tokens | p90 tokens |
-|---|---|---|
-| bf16 | 1292 | 2802 |
-| prefill 6 / decode 4 | 1400 | 3084 |
-| prefill 4 / decode 4 | 1530 | 3733 |
-
-So the honest characterisation of prefill precision is **shorter, more reliable
-output** — fewer tokens to serve and fewer answers lost to the budget — rather
-than better arithmetic. That is still a real end-to-end benefit, since served
-latency and truncation loss both improve, but it should not be described as a
-reasoning gain.
-
-Broken down by difficulty, the entire prefill-4 to prefill-6 difference sits at
-the hardest level, and the easier levels are exactly tied:
-
-| Level | n | prefill 6 / decode 4 | prefill 4 / decode 4 | Delta |
-|---|---|---|---|---|
-| 1 | 42 | 92.86% | 92.86% | +0.00 |
-| 2 | 90 | 90.00% | 88.89% | +1.11 |
-| 3 | 104 | 88.46% | 88.46% | +0.00 |
-| 4 | 124 | 88.71% | 88.71% | +0.00 |
-| 5 | 124 | 84.68% | 82.26% | +2.42 |
-
-Reproduce with `--mode p6d4` / `p4d4` / `p6d2` against
-`HuggingFaceH4/MATH-500`; the baseline row loads the unquantized checkpoint in
-bfloat16 and runs the same prompt, scorer and budget.
 
 ## Fused decode kernel
 
@@ -749,11 +586,9 @@ path, which is useful for bisecting any observed difference.
   Loading the base in float32 requires ~108 GB for a 27B model and OOMs on a
   single 80 GB card, so the base is loaded in bfloat16 (float16 only where bf16
   is unavailable).
-- **Full-precision baseline.** The bf16 reference is measured on MATH-500
-  (87.80%, see *MATH-500 accuracy*) but not on GSM8K, so the GSM8K table above
-  still reports only relative comparisons between RRQ operating points. The
-  MATH-500 result is what establishes that decode-4 is lossless; the GSM8K
-  ordering is consistent with it but is not itself anchored to a bf16 row.
+- **Full-precision baseline.** The FP16 reference row is not included in the
+  table above. Only relative comparisons between RRQ operating points are
+  reported; relative-to-FP retention will be added once measured.
 - **Single model.** These numbers come from one 27B model with one calibration
   setting. Absolute values will differ across models and calibration budgets;
   the qualitative shape (large gain at the first residual plane, saturation

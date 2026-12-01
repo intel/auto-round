@@ -224,12 +224,23 @@ def enable_rrq_weight_cache_if_it_fits(model: nn.Module, dtype: torch.dtype = to
     free, _total = torch.cuda.mem_get_info(device)
     if needed > free * 0.8:
         set_rrq_weight_cache_budget(0)
-        logger.info(
-            "RRQ: %.1f GiB needed to cache dequantized weights but only %.1f GiB is free; "
-            "running without the cache (slow). Call auto_round.inference.materialize_rrq(model) "
-            "once for ~30x faster dense inference.",
+        # Say how much is missing and what the runtime consequence is.  A phase
+        # configuration needs two slots per layer, so it can miss the cut while
+        # a uniform run of the same model fits -- without this warning the only
+        # symptom is a large, unexplained slowdown.
+        shortfall = needed - free * 0.8
+        logger.warning(
+            "RRQ: %.1f GiB needed to cache dequantized weights but only %.1f GiB of the "
+            "%.1f GiB free is usable (20%% headroom reserved for activations), i.e. %.1f GiB "
+            "short; running WITHOUT the cache, which is roughly 5x slower per step. "
+            "Phase precision needs two slots per layer, so it fails this check more easily "
+            "than a uniform bit-width. Options: free device memory, reduce "
+            "max_new_tokens/batch, or call auto_round.inference.materialize_rrq(model) once "
+            "for ~30x faster dense inference.",
             needed / 2**30,
+            free * 0.8 / 2**30,
             free / 2**30,
+            shortfall / 2**30,
         )
         return False
     set_rrq_weight_cache_budget(needed)
@@ -582,15 +593,9 @@ class RRQLinear(nn.Module):
         return _rrq_cache_acquire(nbytes)
 
     def _release_cached_weight(self) -> None:
-        """Drop the cached weights and return their bytes to the budget.
-
-        The cache attributes only exist on the packed path, so a layer built
-        from dense planes has never set them; ``getattr`` keeps this callable
-        before the first packed forward.
-        """
-        cached = getattr(self, "_packed_weight", None)
-        if cached:
-            for stored in cached.values():
+        """Drop the cached weights and return their bytes to the budget."""
+        if self._packed_weight:
+            for stored in self._packed_weight.values():
                 _rrq_cache_release(stored.numel() * stored.element_size())
         self._packed_weight = None
         self._packed_weight_planes = None
@@ -785,9 +790,6 @@ def set_rrq_random_residual(
     seed: int = 0,
     high_bits: int = 4,
     low_bits: int = 2,
-    prefill_bits: int | None = None,
-    prefill_threshold: int = 1,
-    only: str | tuple[str, ...] | None = None,
 ) -> int:
     """Randomly give a fraction of RRQLinear layers the higher precision.
 
@@ -796,40 +798,19 @@ def set_rrq_random_residual(
     This yields a mixed operating point between the two levels (e.g. ``0.5`` of
     the layers at 4-bit and the rest at 2-bit is an effective ~3-bit model).
 
-    Passing ``prefill_bits`` combines the mixed precision with
-    :func:`set_rrq_phase_bits`: the random draw only governs *decode*, and every
-    layer still uses ``prefill_bits`` during prefill.  For example
-    ``fraction=0.5, high_bits=4, low_bits=2, prefill_bits=6`` gives a 6-bit
-    prefill over a ~3-bit decode, which is what a deployment that can afford
-    6-bit prompt encoding but only ~3-bit decode bandwidth would want.
-
-    ``only`` restricts *which* layers may be upgraded.  Layers whose name
-    contains none of the given substrings stay at ``low_bits``, so the widened
-    planes are spent on a single module family.  For instance
-    ``only="mlp."`` upgrades only MLP projections and leaves every attention
-    projection at ``low_bits`` -- useful when the attention module is the
-    bandwidth-critical one and must not pay for an extra residual plane.
-
     Args:
         model: Model containing ``RRQLinear`` modules.
-        fraction: Fraction of the *eligible* layers assigned ``high_bits``.
+        fraction: Fraction of layers assigned ``high_bits`` (0.0 <= f <= 1.0).
         seed: RNG seed for the layer selection (reproducible).
         high_bits: Effective bit-width for the selected layers (2/4/6/8).
         low_bits: Effective bit-width for the rest (2/4/6/8).
-        prefill_bits: If set, apply this bit-width to *every* layer during
-            prefill via phase precision (2/4/6/8).  ``None`` keeps a single
-            mixed precision for both phases.
-        prefill_threshold: Sequence length above which a forward counts as
-            prefill (only used when ``prefill_bits`` is set).
-        only: Substring(s) a layer name must contain to be eligible for the
-            random upgrade.  ``None`` makes every layer eligible.
 
     Returns:
         The number of layers assigned ``high_bits``.
 
     Raises:
         ValueError: If ``fraction`` is out of range, bit-widths are invalid,
-            ``only`` matches no layer, or no RRQLinear modules exist.
+            or no RRQLinear modules exist.
     """
     import random
 
@@ -838,53 +819,31 @@ def set_rrq_random_residual(
     valid_bits = {2, 4, 6, 8}
     if high_bits not in valid_bits or low_bits not in valid_bits:
         raise ValueError(f"high_bits/low_bits must be in {valid_bits}, got {high_bits}/{low_bits}")
-    if prefill_bits is not None and prefill_bits not in valid_bits:
-        raise ValueError(f"prefill_bits must be in {valid_bits} or None, got {prefill_bits}")
 
     layers = [(name, m) for name, m in model.named_modules() if isinstance(m, RRQLinear)]
     if not layers:
         raise ValueError("No RRQLinear modules found in model.")
 
-    patterns = None
-    if only is not None:
-        patterns = (only,) if isinstance(only, str) else tuple(only)
-        patterns = tuple(p for p in patterns if p)
-    eligible = [name for name, _ in layers if patterns is None or any(p in name for p in patterns)]
-    if patterns is not None and not eligible:
-        raise ValueError(f"only={patterns!r} matched none of the {len(layers)} RRQLinear layers.")
-
     high_planes = high_bits // 2
     low_planes = low_bits // 2
-    requested = max(high_bits, low_bits) if prefill_bits is None else max(high_bits, low_bits, prefill_bits)
     for name, m in layers:
-        if requested > m.num_planes * m.bits:
+        if max(high_planes, low_planes) > m.num_planes:
             raise ValueError(
-                f"Requested {requested}-bit but {name!r} only holds "
-                f"{m.num_planes * m.bits} bits ({m.num_planes} planes of {m.bits} bits)."
+                f"Requested {max(high_bits, low_bits)}-bit but {name!r} only has " f"{m.num_planes} planes."
             )
 
-    n_high = round(fraction * len(eligible))
-    keep = set(random.Random(seed).sample(eligible, n_high))
+    names = [name for name, _ in layers]
+    n_high = round(fraction * len(names))
+    keep = set(random.Random(seed).sample(names, n_high))
     for name, m in layers:
         if m.phase_bits is not None:
             m.disable_phase_bits()
         m.active_planes = high_planes if name in keep else low_planes
-        if prefill_bits is not None:
-            # Random draw governs decode only; prefill is uniform across layers.
-            m.set_phase_bits(prefill_bits, high_bits if name in keep else low_bits, prefill_threshold)
 
-    scope = "" if patterns is None else f" within {patterns!r} ({len(eligible)} eligible)"
-    if prefill_bits is None:
-        logger.info(
-            f"RRQ random residual: {n_high}/{len(eligible)} layers{scope} at {high_bits}-bit, "
-            f"rest at {low_bits}-bit (fraction={fraction}, seed={seed})."
-        )
-    else:
-        logger.info(
-            f"RRQ random residual: prefill {prefill_bits}-bit for all {len(layers)} layers; decode "
-            f"{n_high}/{len(eligible)} layers{scope} at {high_bits}-bit, rest at {low_bits}-bit "
-            f"(fraction={fraction}, seed={seed})."
-        )
+    logger.info(
+        f"RRQ random residual: {n_high}/{len(names)} layers at {high_bits}-bit, "
+        f"rest at {low_bits}-bit (fraction={fraction}, seed={seed})."
+    )
     return n_high
 
 
@@ -938,6 +897,25 @@ def materialize_rrq(model: nn.Module, dtype: torch.dtype | None = None) -> int:
         dtype = torch.float32
 
     names = [name for name, module in model.named_modules() if isinstance(module, RRQLinear)]
+
+    # A phase configuration cannot survive materialization: the dense weight is
+    # frozen at one plane count, so a layer that wanted 6-bit prefill and 4-bit
+    # decode would silently become uniform 6-bit.  Warn loudly rather than let
+    # the caller believe the split is still active.
+    phased = [name for name in names if model.get_submodule(name).phase_bits is not None]
+    if phased:
+        logger.warning(
+            "materialize_rrq: %d of %d RRQ layers have phase precision enabled "
+            "(prefill != decode); materializing freezes them at the prefill "
+            "precision, so the decode phase will no longer run at its lower "
+            "bit-width.  Call set_rrq_bits(model, decode_bits) first if the "
+            "decode precision is what you want to measure.  Example affected "
+            "layer: %s",
+            len(phased),
+            len(names),
+            phased[0],
+        )
+
     for name in names:
         module = model.get_submodule(name)
         planes = module.active_planes

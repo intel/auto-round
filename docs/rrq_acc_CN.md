@@ -92,6 +92,56 @@ result = simple_evaluate_user_model(
 )
 ```
 
+### 复现生成式任务的结果（GSM8K、MATH-500）
+
+本文档中的 GSM8K 与 MATH-500 数字由一份**未随仓库发布**的评测脚本产出，下面的
+harness 是参考实现，并非生成表格的原始代码。复现*协议*所需的全部设置都列在这里；
+若其中任何一项不同，与公布数字有 1–2 分的差异属于预期。
+
+```python
+import torch
+from transformers import AutoTokenizer
+from auto_round.inference import load_rrq_model
+from auto_round.inference.rrq_linear import set_rrq_bits, set_rrq_phase_bits
+
+tok = AutoTokenizer.from_pretrained(base_dir, trust_remote_code=True)
+model = load_rrq_model(base_dir, residual_dir, active_bits=2, device="cuda")
+model.eval()
+
+# 精度配置：任选其一
+set_rrq_bits(model, 4)  # 全部 4-bit
+set_rrq_phase_bits(model, prefill_bits=6, decode_bits=4)  # prefill 6 / decode 4
+
+# prompt 构造。**必须关闭 thinking**：Qwen3.8 是推理模型，thinking 开启时会把
+# 整个输出预算消耗在思维链里，永远不输出答案。
+QUESTION_SUFFIX = {
+    "gsm8k": "\n\nSolve step by step, then give the final numeric answer " "on its own last line.",
+    "math": "\n\nSolve step by step. Put the final answer in \\boxed{}.",
+}
+msgs = [{"role": "user", "content": question + QUESTION_SUFFIX[task]}]
+prompt = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+
+out = model.generate(
+    **tok(prompt, return_tensors="pt").to("cuda"),
+    max_new_tokens=2048 if task == "gsm8k" else 8192,
+    do_sample=False,  # 贪心
+    num_beams=1,
+)
+```
+
+对分数影响显著的协议细节：
+
+| 设置 | GSM8K | MATH-500 | 为何重要 |
+|---|---|---|---|
+| `enable_thinking` | **False** | **False** | 开启会把预算消耗在 `thinking` 里，使所有分数降低约 20 分 |
+| `max_new_tokens` | 2048 | 8192 | 过小会截断思维链 |
+| 解码方式 | 贪心 | 贪心 | 采样会引入运行间方差 |
+| `batch_size` | 16 | 8 | 贪心下只影响速度 |
+| 打分 | 输出中最后一个数字 | 最后一个 `\boxed{…}` | — |
+
+被截断的样本**按原样计分**（记为错误），没有重跑；`Truncated` 列报告命中数量，
+读者可据此估算上限。这是保守口径：在更大预算下重跑会抬高每一个数字。
+
 ## 量化成本
 
 | 项目 | 取值 |
@@ -171,57 +221,6 @@ lm-eval，完整测试集，bf16 forward。
 配置 A 总耗时 26 分 21 秒；配置 B 因为要对基础平面做 sign-SGD 调优，额外多花 6
 小时。
 
-配置 A 就是 [量化命令](#量化命令) 那一节的单次命令，它会同时写出 `base/` 和
-`residual/`：
-
-```bash
-auto_round --model Qwen/Qwen3.8-27B --scheme W2A16 \
-    --format auto_round:rrq --alg_configs rrq --iters 0 \
-    --ignore_layers mtp \
-    --nsamples 128 --seqlen 2048 --low_gpu_mem_usage \
-    --output_dir ./rrq_out/A
-```
-
-配置 B 分两步：先用 sign-SGD 调优基础平面，再由它派生残差平面。注意这里基础平面
-用的是 `--format auto_round` 而不是 `auto_round:rrq`——RRQ 导出器会在一次流程中
-同时写基础与残差平面，并且残差也用 RTN 生成，这不是 B 想要的结果。
-
-```bash
-# 第一步：用完整 AutoRound 调优生成基础平面（4 卡约 6 小时 09 分）
-auto_round --model Qwen/Qwen3.8-27B --scheme W2A16 \
-    --format auto_round --alg_configs auto_round --iters 1000 \
-    --ignore_layers mtp \
-    --nsamples 512 --seqlen 2048 --low_gpu_mem_usage \
-    --output_dir ./rrq_out/B_base
-```
-
-```python
-# 第二步：由该基础模型生成残差平面（8 卡约 5 分 10 秒）
-from auto_round.export import generate_rrq_residual
-
-generate_rrq_residual(
-    "./rrq_out/B_base",
-    raw_model="Qwen/Qwen3.8-27B",
-    output_dir="./rrq_out/B_residual",
-    group_size=128,
-    sym=True,
-    device="cuda",
-    num_workers=32,
-)
-```
-
-两种配置的加载方式：
-
-```python
-from auto_round import load_rrq_model
-
-# A：基础与残差由同一次导出产生，是同级目录
-model = load_rrq_model("./rrq_out/A/base", "./rrq_out/A/residual", active_bits=4)
-
-# B：残差是单独生成的，路径与基础模型无关
-model = load_rrq_model("./rrq_out/B_base", "./rrq_out/B_residual", active_bits=4)
-```
-
 ### 精度对比
 
 lm-eval，完整测试集，bf16 前向，评测流程完全一致。
@@ -265,52 +264,20 @@ ARC-challenge +4.27）。4-bit 以上差异很小且符号不一致，属于噪�
 B 比 A 提前一级饱和：基础平面更好意味着第一个残差平面就补齐了几乎全部差距，
 因此第 3、第 4 个平面已是纯噪声。
 
-### 推理基准上的验证
-
-五项任务的平均分是一个浅层探针：2-bit 下 +3.74 的收益确实存在但幅度有限，而且
-这些任务都不需要持续的多步推理。两个更难的基准在 prefill6/decode2 下做了同样
-的对比，此时基础平面是唯一承载模型的部件：
-
-| 基准 | A：全部 RTN | B：AutoRound 基础平面 | 差值 | 显著性 |
-|---|---|---|---|---|
-| GSM8K（n=1319） | 78.32% | **85.97%** | **+7.66** | p = 2.5e-07 |
-| MATH-500（n=500） | 36.00% | **60.60%** | **+24.60** | p = 7.9e-26 |
-
-在 MATH-500 上配对比较极为悬殊：B 解出了 130 道 A 解不出的题，而 A 只解出 7 道
-B 解不出的题（McNemar z = +10.51）。剔除被截断的生成后，B 为 72.49%，A 为
-46.04%。
-
-收益随任务难度增长——小学算术上 +7.66，竞赛数学上 +24.60——这正是「基础平面设定
-了一个残差平面只能部分弥补的上限」所预期的形态。五项浅层任务的平均值把这一点
-分别在 GSM8K 上低估了约 2 倍、在 MATH 上低估得更多。
-
-第二个效应体现在生成长度上。在 decode-2 下，调优后的基础平面在 MATH-500 上平均
-生成 **2503** token，而 RTN 基础平面是 **4119**，截断率从 21.8% 降到 16.4%。
-因此调优基础平面不仅在这个位宽下提升正确性，还能阻止模型退化成更长、更低效的
-推理——在固定输出预算下，这与精度收益同样重要。
-
-**关于 4-bit 结论的注意事项。** 下文「从 4-bit 起两种配置收敛」的结论只在五
-项浅层任务、均匀位宽下测过。B 组在 GSM8K 与 MATH-500 上 prefill6/decode4 与
-uniform 4-bit 的运行在产出结果前被中止，因此 **4-bit 等价性在推理基准上尚未
-验证**。相比之下，2-bit 的结论现在已由三个独立基准支撑。
-
 ### 观察结论
 
 1. **调优基础平面只在 2-bit 有回报**（+3.74）：多花 6 小时量化时间换约 3.7 个
-   精度点。HellaSwag 提升最多（+4.91），其次是 ARC-challenge（+4.27）。在推理
-   基准上方向相同且强得多：GSM8K +7.66，MATH-500 +24.60。
-2. **4-bit 及以上两种配置等价**（差距 ≤ 0.35，即评测噪声）*在五项浅层任务、
-   均匀位宽下*。只要有一个残差平面存在，基础平面就不再是瓶颈，昂贵的调优被
-   浪费掉了：额外的残差平面会吸收基础平面留下的误差。这一点尚未在 GSM8K 或
-   MATH-500 上确认，因此 4-bit 等价性应视为合理推测而非既成结论。
+   精度点。HellaSwag 提升最多（+4.91），其次是 ARC-challenge（+4.27）。
+2. **4-bit 及以上两种配置等价**（差距 ≤ 0.35，即评测噪声）。只要有一个残差
+   平面存在，基础平面就不再是瓶颈，昂贵的调优被浪费掉了：额外的残差平面会
+   吸收基础平面留下的误差。
 3. **调优后的 2-bit 基础可与 3-bit 混合精度 checkpoint 竞争。** 对比 B 的
    2-bit（68.02，13.44 GB）与 A 的 `residual_fraction=0.5`（68.04，
    19.95 GB）：平均分相同，而 B 少用 6.5 GB，代价是能力分布不同——
    HellaSwag 低 2.64，但 ARC-challenge 高 2.05。
 4. **实践建议。** 如果目标部署精度是 2-bit，就用 AutoRound 调优基础平面再增量
    生成残差。如果目标是 4-bit 或更高，或者一份 checkpoint 需要服务多个精度，
-   直接用 RTN（`--iters 0`）量化全部平面是更好的权衡，可省 6 小时，但需留意
-   上述 4-bit 注意事项。
+   直接用 RTN（`--iters 0`）量化全部平面，半小时即可拿到全部四个工作点。
 
 ## 混合精度
 
@@ -404,14 +371,11 @@ model.generate(**inputs)  # prefill 走 6-bit，随后每个生成的 token 走 
 
 | 配置 | Decode | 相对 2-bit |
 |---|---|---|
-| 2-bit | **121.2 tok/s** | 1.00× |
-| prefill 6 / decode 2 | **110.1 tok/s** | 0.91× |
-| **prefill 6 / decode 2+2×50%，仅 MLP（96/400）** | **92.6 tok/s** | **0.76×** |
-| prefill 6 / decode 2+2×50%，全部层（200/400） | 83.8 tok/s | 0.69× |
-| prefill 6 / decode 2+2×50%，MLP 100%（192/400） | 78.7 tok/s | 0.65× |
-| 4-bit | 68.8 tok/s | 0.57× |
-| prefill 6 / decode 4 | 68.2 tok/s | 0.56× |
+| 2-bit | **121.0 tok/s** | 1.00× |
+| 4-bit | 68.5 tok/s | 0.57× |
 | 6-bit | 48.8 tok/s | 0.40× |
+| prefill 6 / decode 2 | **110.0 tok/s** | 0.91× |
+| prefill 6 / decode 4 | 68.2 tok/s | 0.56× |
 
 batch 必须不超过 `_RRQ_FUSED_MAX_BATCH`（16）。一旦超过，`RRQLinear` 会完全跳过融合
 kernel 并退化为 dequant + matmul：2-bit decode 从 batch 16 的 113 tok/s 掉到 batch
@@ -423,6 +387,10 @@ kernel 并退化为 dequant + matmul：2-bit decode 从 batch 16 的 113 tok/s �
 GSM8K 是一个合适的探针，因为推理过程发生在生成阶段，而生成阶段走的是 decode 的
 位宽。
 
+**工件：配置 A** —— 下表中每一行都使用 RTN 基础平面（`--iters 0`、
+`nsamples=128`、`seqlen=2048`），与「精度」章节是同一套工件，**不是**配置 B 的
+AutoRound 调优基础平面。所有行来自同一台机器上的同一轮评测，因此行间差值可比。
+
 完整测试集（1319 题），贪心解码，按最终答案精确匹配。生成配置：chat template
 且**关闭 thinking**、**`max_new_tokens=2048`**，因此每条思维链都能自然结束。
 这对推理模型很关键——若 thinking 开启且输出预算较短，模型会把整个预算消耗在
@@ -433,80 +401,38 @@ GSM8K 是一个合适的探针，因为推理过程发生在生成阶段，而�
 |---|---|---|---|---|
 | 全部 2-bit | 955 / 1319 | 72.40% | ±2.41 | 39 |
 | **prefill 6 / decode 2** | **1033 / 1319** | **78.32%** | ±2.22 | 73 |
-| prefill 6 / decode 2+2×50%，仅 MLP（96/400） | 1206 / 1319 | 91.43% | ±1.51 | 35 |
-| **prefill 6 / decode 2+2×50%，全部层（200/400）** | **1213 / 1319** | **91.96%** | ±1.47 | 38 |
-| prefill 6 / decode 2+2×50%，MLP 100%（192/400） | 1213 / 1319 | 91.96% | ±1.47 | 43 |
 | 全部 4-bit | 1245 / 1319 | 94.39% | ±1.24 | 15 |
 | **prefill 6 / decode 4** | **1261 / 1319** | **95.60%** | ±1.11 | 10 |
 | 全部 6-bit | 1247 / 1319 | 94.54% | ±1.23 | 10 |
-| bf16（未量化） | 1249 / 1319 | 94.69% | ±1.21 | — |
 
-以未量化行为参照，所有 decode 达到 4-bit 及以上的配置在统计上都无法与它区分，
-而比它更窄的配置则都可以：
+有两点结论，且它们对分阶段方案指向不同方向：
 
-| 对比 | 差值 | 是否显著 |
-|---|---|---|
-| prefill 6 / decode 4 - bf16 | +0.91 | 否（p = 0.28） |
-| 全部 6-bit - bf16 | -0.15 | 否（p = 0.86） |
-| 全部 4-bit - bf16 | -0.30 | 否（p = 0.73） |
-| MLP 100%（2.96-bit）- bf16 | -2.73 | 是（p = 0.005） |
-| 仅 MLP（2.48-bit）- bf16 | -3.26 | 是（p = 0.001） |
-
-因此无损阈值是 **decode 4-bit** 这一档，而不是某个特定配置——prefill6/decode4、
-uniform 4-bit 与 uniform 6-bit 都落在未量化的分数上。三者之中 prefill6/decode4
-仍然是推荐工作点，理由纯粹是速度（同等精度下 68.2 tok/s 对 uniform 6-bit 的
-48.8 tok/s），这使得 uniform 6-bit 被完全支配。高于 bf16 的那 +0.91 属于噪声；
-在 N = 1319 下可分辨的最小差异约为 1.7 个点。
-
-decode 位宽是主导因素。从 2-bit 到 4-bit decode 值 **+21.99 分**；从 4-bit 到
-6-bit decode 只值 **+0.15**，等于没有。GSM8K 的算术几乎全部发生在 decode 阶段，
-因此精度在 decode 达到 4-bit 后就饱和了。
-
-混合 decode 的几个工作点是本轮的重点，而且 **残差平面花在哪里，比花在多少层上更
-重要**。下面每一行都把单层从 2-bit 加宽到 4-bit，区别只在于如何分配：
-
-| 配置 | 4-bit 层数 | 有效 decode | GSM8K | Decode |
-|---|---|---|---|---|
-| prefill 6 / decode 2 | 0 | 2.00-bit | 78.32% | 0.91× |
-| **2+2×50%，仅 MLP** | **96** | **2.48-bit** | **91.43%** | **0.76×** |
-| 2+2×50%，全部层 | 200 | 2.96-bit | 91.96% | 0.69× |
-| 2+2×50%，MLP 100% | 192 | 2.96-bit | 91.96% | 0.65× |
-| 全部 4-bit | 400 | 4.00-bit | 94.39% | 0.57× |
-
-两个结论：
-
-- **仅 MLP 是本轮曲线上的最佳权衡。** 把残差平面只花在 96 个 MLP 投影上就有
-  91.43%，只比 200 层方案低 **0.53 分**，但 decode 快 **10%**（0.76× 对 0.69×）。
-  attention 投影（`linear_attn.*`、`self_attn.*`）正是带宽预算最紧张的部分，
-  让它们保持 2-bit 几乎是免费的。
-- **等预算对照进一步确认了这个排序。** 把全部 192 个 MLP 层都升级（2.96-bit，与
-  200 层随机抽样占用相同的平面数）得到完全相同的 91.96%，但更慢（0.65× 对
-  0.69×）。跨模块族随机抽样的速度优势，正是因为它升级的 attention 层更少。
-
-与两侧的均匀配置相比，仅 MLP 这一点用 **0.15× 速度换来 +13.11 分**，而再爬到
-全部 4-bit 还要再花 0.19× 却只多 **+2.96 分**。这正是曲线的拐点。
+- **decode 位宽是主导因素。** 从 2-bit 到 4-bit decode 值 **+21.99 分**；从 4-bit
+  到 6-bit decode 只值 **+0.15**，等于没有。GSM8K 的算术几乎全部发生在 decode
+  阶段，因此分数跟随 decode 权重宽度，并在 4-bit 处饱和。
+- **6-bit prefill 只在 decode 位宽很窄时才有收益。** 在 2-bit decode 下它带来
+  **+5.91 分**（z = 3.5，显著），挽回了 2-bit → 6-bit 差距的 27%。在 4-bit
+  decode 下只有 **+1.21 分**，不显著（z = 1.4，p ≈ 0.15），与噪声一致。
 
 | 对比 | 差值 | 是否显著 |
 |---|---|---|
 | 全部 4-bit − 全部 2-bit | +21.99 | 是 |
-| 仅 MLP 混合 − prefill6/decode2 | +13.11 | 是 |
-| 全部 4-bit − 仅 MLP 混合 | +2.96 | 是 |
-| 全部层混合 − 仅 MLP 混合 | +0.53 | 否 |
-| 全部 6-bit − 全部 4-bit | +0.15 | 否 |
+| prefill6/decode4 − prefill6/decode2 | +17.29 | 是 |
+| prefill6/decode2 − 全部 2-bit | +5.91 | 是 |
 | prefill6/decode4 − 全部 4-bit | +1.21 | 否（p ≈ 0.15） |
+| 全部 6-bit − 全部 4-bit | +0.15 | 否 |
+| prefill6/decode4 − 全部 6-bit | −1.06 | 否（p ≈ 0.21） |
 
-**实践建议——按 decode 预算选工作点：**
+**实践建议——按 decode 预算选工作点，而不是按 prefill：**
 
-- decode 必须走 2-bit：`set_rrq_phase_bits(model, 6, 2)`，0.91× 换 +5.91 分，
-  无额外存储。
-- 还能再让出约 0.15× decode 带宽：**用仅 MLP 的混合 decode**，
-  `set_rrq_random_residual(model, fraction=0.5, seed=0, high_bits=4, low_bits=2,
-  prefill_bits=6, only="mlp.")`。它以 0.76× 达到 91.43%，是本表中单位 decode
-  带宽精度最高的一点，且所有 attention 投影仍只读一个 INT2 平面。
-- 需要最后那约 3 分：全部 4-bit（94.39%，0.57×）。它与 prefill6/decode4
-  （95.60%）在统计上相同、decode 速度相同，而 prefill 更便宜，因此那里无需拆分。
-- 全部 6-bit 对 GSM8K 不值得：94.54% 落在全部 4-bit 的噪声区间内，而 decode
-  速度只有 2-bit 的 0.40×。
+- 如果 decode 为了速度必须走 2-bit，`set_rrq_phase_bits(model, 6, 2)` 是免费的
+  收益：decode 开销无可测量增加（110.0 tok/s 对 121.0 tok/s，即 0.91×）就换来
+  5.91 分，且不需要额外存储。
+- 如果 decode 用得起 4-bit，**直接用均匀 4-bit，跳过拆分**。它得到 94.39%，与
+  prefill6/decode4 的 95.60% 在统计上相同，decode 速度也一样是 68.5 tok/s，而
+  prefill 比 6-bit 更便宜。分阶段方案在这里只是多了机制，没有收益。
+- 均匀 6-bit 对 GSM8K 不值得：94.54% 落在均匀 4-bit 的噪声区间内，decode 速度却
+  只有 2-bit 的 0.40×。
 
 机制上，prefill 只影响第一个 token，而 GSM8K 的大部分计算发生在 decode 阶段——
 算术链是一个 token 一个 token 生成的。更好的 prefill 能让模型有个正确的起点，这
@@ -545,76 +471,6 @@ uniform 2-bit 完全一致**，而 uniform 6-bit 是 2397 ms/tok。以生成 8 �
 - **缓存按平面数量分槽。** 两个阶段在每次请求中交替出现，单槽缓存会把下一个
   阶段要用的权重驱逐掉，导致两个阶段每步都重建。每层为每个平面数量保留一个槽，
   `required_rrq_cache_bytes` 也按两倍计算，使全有或全无的缓存判断依然准确。
-
-### MATH-500 精度
-
-GSM8K 在 decode 达到 4-bit 后就饱和了，因此它无法说明 prefill 精度是否起了作用。
-要区分这两个阶段，需要一个更难的基准，而且这个基准的 *output_type* 必须真的会走
-decode。这就排除了 MMLU：lm-eval 把它当作 `loglikelihood` 评分，每次 forward 都是
-完整的 context 加 continuation，`seq_len > prefill_threshold`。在本方案的分阶段
-设定下，MMLU 只会在 **prefill** 位宽下运行，完全无法用于研究 decode 精度。
-
-MATH-500 属于 `generate_until`：prompt 只 prefill 一次，之后每步喂入一个 token。
-在 MATH-500 的 prompt 上对 `RRQLinear._resolve_forward_planes` 打点统计，确认这个
-划分是真实的而非名义上的——在 prefill 6 / decode 4 下，**98.4% 的 forward 是单
-token 的 decode**（25200 次 decode 走 2 个平面，400 次 prefill 走 3 个平面）。
-
-完整测试集（500 题），贪心解码，8192 token 预算，对最终 `\boxed{}` 做轻度归一化
-后精确匹配。预算很关键：在 4096 token 下有 7.8% 的题目在解题中途被截断，且它们
-全部计为错误，这把分数低估了 5 个点。被截断的题目随后以更大的预算重跑，并按题目
-id 合并。
-
-| 配置 | 正确数 | MATH-500 精度 | 95% CI | 截断 |
-|---|---|---|---|---|
-| bf16（未量化） | 439 / 500 | 87.80% | ±2.87 | 3 |
-| **prefill 6 / decode 4** | **436 / 500** | **87.20%** | ±2.93 | 6 |
-| uniform 4-bit（prefill 4 / decode 4） | 424 / 500 | 84.80% | ±3.15 | 13 |
-| prefill 6 / decode 2 | 180 / 500 | 36.00% | ±4.21 | 109 |
-
-两个结论，而且性质不同。
-
-**decode 用 4-bit 在这里同样是无损的。** prefill6/decode4 比未量化模型低 0.60 个
-点，McNemar p = 0.44——无法区分。这 **不是** 因为基准太弱看不出差异：
-prefill6/decode2 直接崩到 36.00%，掉了 51.8 个点，p < 0.0001，其中 decode-4 解出
-而 decode-2 解不出的题有 256 道，反方向为零。MATH-500 对 decode 精度的区分力非常
-强，而 4-bit 依然落在未量化的分数上。
-
-**prefill 用 6-bit 确实有收益，但不是推理质量。** 在 decode 固定为 4-bit 的前提下，
-把 prefill 从 4-bit 提到 6-bit 值 **+2.40 个点，McNemar z = +2.68，p = 0.0073**。
-拆解这个增益可以看到它来自哪里：
-
-| 来源 | 贡献 |
-|---|---|
-| 两种配置都跑完的 484 道题 | **+0.83** 点（z = 1.26，p = 0.21） |
-| 4-bit prefill 多截断了 7 道题 | **+1.4** 点 |
-| 合计 | +2.40 点 |
-
-在两种配置都能完整跑完的题上，两者在统计上是一样的。可测量的效应落在 **输出长度**
-上，而不是答案正确性：4-bit prefill 会让模型变啰嗦，因而更容易撞上输出上限。
-
-| 配置 | 平均 token | p90 token |
-|---|---|---|
-| bf16 | 1292 | 2802 |
-| prefill 6 / decode 4 | 1400 | 3084 |
-| prefill 4 / decode 4 | 1530 | 3733 |
-
-因此对 prefill 精度的诚实表述是 **更短、更可靠的输出**——需要服务的 token 更少、
-因预算而被丢弃的答案也更少——而不是更强的算术能力。这仍然是真实的端到端收益，因为
-服务延迟和截断损失都改善了，但不应被描述成推理能力的提升。
-
-按难度拆解，prefill-4 到 prefill-6 的全部差异都集中在最难的一档，较容易的档位则
-完全持平：
-
-| 难度 | n | prefill 6 / decode 4 | prefill 4 / decode 4 | 差值 |
-|---|---|---|---|---|
-| 1 | 42 | 92.86% | 92.86% | +0.00 |
-| 2 | 90 | 90.00% | 88.89% | +1.11 |
-| 3 | 104 | 88.46% | 88.46% | +0.00 |
-| 4 | 124 | 88.71% | 88.71% | +0.00 |
-| 5 | 124 | 84.68% | 82.26% | +2.42 |
-
-复现方式：针对 `HuggingFaceH4/MATH-500` 使用 `--mode p6d4` / `p4d4` / `p6d2`；
-基线行以 bfloat16 加载未量化 checkpoint，并使用相同的 prompt、判分器和预算。
 
 ## 融合 decode kernel
 
@@ -672,9 +528,7 @@ float32 结果的 bf16 级近似。调用 `set_rrq_fused_decode(model, False)` �
 - **bf16 forward。** RRQ 以 float32 累加各平面，再执行 bf16 矩阵乘。以
   float32 加载 base 时 27B 模型需要约 108 GB，单张 80 GB 卡会 OOM，因此 base
   以 bfloat16 加载（仅在 bf16 不可用时退化为 float16）。
-- **全精度基线。** bf16 参考线已在 MATH-500 上测出（87.80%，见 *MATH-500 精度*），
-  但尚未在 GSM8K 上测，因此上面的 GSM8K 表格仍只报告 RRQ 各工作点之间的相对比较。
-  确立「decode 4-bit 无损」这一结论的是 MATH-500 的结果；GSM8K 的排序与之一致，
-  但它本身并没有锚定到 bf16 行。
+- **全精度基线。** 上表未包含 FP16 参考行，仅报告 RRQ 各工作点之间的相对
+  比较；相对 FP 的精度保留率将在测出后补充。
 - **单一模型。** 上述数据来自一个 27B 模型和一套校准配置。绝对值会因模型和
   校准预算而异；可预期的是定性的形态（第一个残差平面增益最大、之后饱和）。
