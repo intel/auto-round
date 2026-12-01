@@ -124,6 +124,10 @@ if(UT_BUILD)
     list(REMOVE_ITEM srcs ${sycl_srcs})
   endif()
   list(REMOVE_ITEM srcs ${benchmark_srcs})
+  # Standalone benchmark files each carry their own main() and are compiled
+  # manually (see their headers); keep them out of the UT target.
+  file(GLOB standalone_bench_srcs ${PROJECT_NAME}/ut/bench_*.cpp)
+  list(REMOVE_ITEM srcs ${standalone_bench_srcs})
 	file(GLOB ut_headers ${PROJECT_NAME}/ut/*.h)
   include_directories(${PROJECT_NAME})
 	add_executable(${PROJECT_NAME}_ut ${srcs} ${headers} ${sycl_headers} ${ut_headers})

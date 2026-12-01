@@ -24,6 +24,11 @@
 #else
 #include <sched.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <cctype>
+#include <fstream>
+#include <sstream>
+#include <algorithm>
 #define FIXED_CACHE 0
 #endif
 
@@ -228,6 +233,106 @@ class CpuRuntimeV2 {
   float PR[MAX_KERNEL_NUM];
 };
 
+// NUMA topology: a node owns a contiguous (or listed) set of logical cores.
+// Detected from /sys/devices/system/node/node*/cpulist on Linux.
+struct NumaNode {
+  int id = 0;
+  std::vector<int> cores;  // logical core ids belonging to this node
+  size_t free_bytes = 0;   // MemAvailable from /sys/devices/system/node/node*/meminfo
+  int core_count() const { return static_cast<int>(cores.size()); }
+};
+
+// Result of splitting a GEMM dimension across NUMA nodes. Shared by the scheduler
+// (to build per-node sub-schedulers) and the memory allocator (to size per-node
+// buffers), so both always agree on the segmentation. `offset`/`size` are the
+// global offset and width of each node's segment (M rows or N columns).
+struct NumaSegments {
+  int numa_node_count = 1;
+  std::vector<int> node_ids;    // distinct node ids, in first-seen order
+  std::vector<int> offset;      // global offset of node i's segment (M row / N col)
+  std::vector<int> size;        // width of node i's segment (M rows / N columns)
+  std::vector<int> thread_start;  // thread_start[i] = first global thread id on node i
+  std::vector<int> thread_count;  // thread_count[i] = number of threads on node i
+};
+
+// Split a dimension (total size, aligned to `step`) across the nodes the given
+// threads are bound to, proportional to each node's thread count. Reused for both
+// M-split (step=MTILE) and N-split/TP (step=NTILE). Returns numa_node_count==1 when
+// all threads are on a single node (no segmentation needed).
+static NumaSegments compute_numa_segments(int total, int step, const std::vector<int>& thread_nodes) {
+  NumaSegments seg;
+  if (thread_nodes.empty()) return seg;
+  std::vector<int> node_ids;
+  for (int node : thread_nodes)
+    if (std::find(node_ids.begin(), node_ids.end(), node) == node_ids.end()) node_ids.push_back(node);
+  if (node_ids.size() <= 1) return seg;  // single node
+  int n = static_cast<int>(node_ids.size());
+  seg.numa_node_count = n;
+  seg.node_ids = node_ids;
+  seg.offset.assign(n, 0);
+  seg.size.assign(n, 0);
+  seg.thread_start.assign(n, 0);
+  seg.thread_count.assign(n, 0);
+  int total_threads = static_cast<int>(thread_nodes.size());
+  for (int tid = 0; tid < total_threads; tid++) {
+    int idx = static_cast<int>(std::find(node_ids.begin(), node_ids.end(), thread_nodes[tid]) - node_ids.begin());
+    if (seg.thread_count[idx] == 0) seg.thread_start[idx] = tid;
+    seg.thread_count[idx]++;
+  }
+  int loc = 0;
+  for (int i = 0; i < n; i++) {
+    int sz = (i == n - 1) ? (total - loc) : utils::padto(total * seg.thread_count[i] / total_threads, step);
+    sz = std::min(sz, total - loc);
+    seg.offset[i] = loc;
+    seg.size[i] = sz;
+    loc += sz;
+  }
+  return seg;
+}
+
+// NUMA-aware GEMM operand layout. `split`/`shared` are the two operand types:
+//   M-split:  split = A (per-node),   shared = B (read-only, node 0)
+//   N-split:  split = B (per-node),   shared = A (read-only, node 0 — small in inference)
+// C is always per-node (the other output dim). numa_node_count()==1 means single
+// node (empty layout, caller uses the plain A/B/C pointers).
+template <typename SplitT, typename SharedT, typename CType>
+struct NumaLayout {
+  int numa_node_count = 1;
+  std::vector<SplitT*> split;  // per-node base of the split-dim operand (A or B)
+  std::vector<CType*> C;       // per-node base of each node's C segment
+  const SharedT* shared = nullptr;  // shared operand base (B for M-split, A for N-split)
+  std::vector<int> offset;  // global offset of each node's segment (M row / N col)
+  std::vector<int> size;    // width of each node's segment (M rows / N cols)
+  NumaSegments seg;         // full segmentation (thread start/count, node ids)
+  bool empty() const { return numa_node_count <= 1; }
+  SplitT* split_ptr(int node) const { return split[node]; }
+  CType* c_ptr(int node) const { return C[node]; }
+  int offset_of(int node) const { return offset[node]; }
+  int size_of(int node) const { return size[node]; }
+};
+
+// Parse a Linux cpulist string like "0-21,44-65" into a sorted vector of core ids.
+static std::vector<int> parse_cpulist(const std::string& s) {
+  std::vector<int> out;
+  std::stringstream ss(s);
+  std::string token;
+  while (std::getline(ss, token, ',')) {
+    if (token.empty()) continue;
+    auto dash = token.find('-');
+    if (dash == std::string::npos) {
+      out.push_back(std::stoi(token));
+    } else {
+      int lo = std::stoi(token.substr(0, dash));
+      int hi = std::stoi(token.substr(dash + 1));
+      if (hi < lo) std::swap(lo, hi);
+      for (int i = lo; i <= hi; i++) out.push_back(i);
+    }
+  }
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
+  return out;
+}
+
 class CpuDevice {
  public:
   inline int getThreads() { return numthreads; }
@@ -257,6 +362,15 @@ class CpuDevice {
   inline int* getPCores() { return P_core.data(); }
   inline int* getECores() { return E_core.data(); }
   inline int* getSMTCores() { return SMT_core.data(); }
+  // NUMA topology. numa_node_count()==1 means single-node (no NUMA awareness needed).
+  inline int numa_node_count() const { return static_cast<int>(numa_nodes_.size()); }
+  inline const NumaNode& numa_node(int i) const { return numa_nodes_[i]; }
+  inline const std::vector<NumaNode>& numa_nodes() const { return numa_nodes_; }
+  // Map a logical core id to its NUMA node index; returns 0 if unknown.
+  inline int numa_node_of_core(int core) const {
+    auto it = core_to_node_.find(core);
+    return it == core_to_node_.end() ? 0 : it->second;
+  }
 #define ADD_FLAG(isa) mHas##isa = _cpu.has(_cpu.t##isa)
   CpuDevice() {
     static Xbyak::util::Cpu _cpu;
@@ -392,6 +506,7 @@ class CpuDevice {
     L2Cache = L2Cache >= FIXED_CACHE_SIZE ? FIXED_CACHE_SIZE : L2Cache;
     E_L2Cache = E_L2Cache >= FIXED_CACHE_SIZE ? FIXED_CACHE_SIZE : E_L2Cache;
 #endif
+    detect_numa();
   }
 
   static CpuDevice* getInstance() {
@@ -521,6 +636,72 @@ class CpuDevice {
   std::vector<int> P_core, E_core, SMT_core;
   uint32_t E_L2Cache = 0, E_L1Cache = 0;
   float PE[int(BTLA_ISA::ISA_COUNT)] = {1.f};
+  std::vector<NumaNode> numa_nodes_;
+  std::map<int, int> core_to_node_;
+
+  // Populate numa_nodes_ and core_to_node_ from the Linux sysfs NUMA topology.
+  // Falls back to a single node containing all cores when sysfs is unavailable.
+  void detect_numa() {
+    numa_nodes_.clear();
+    core_to_node_.clear();
+#ifdef _WIN32
+    NumaNode single;
+    single.id = 0;
+    for (int i = 0; i < num_total_threads_; i++) single.cores.push_back(i);
+    numa_nodes_.push_back(single);
+    for (int i = 0; i < num_total_threads_; i++) core_to_node_[i] = 0;
+    return;
+#else
+    DIR* dir = opendir("/sys/devices/system/node");
+    if (dir == nullptr) {
+      NumaNode single;
+      single.id = 0;
+      for (int i = 0; i < num_total_threads_; i++) single.cores.push_back(i);
+      numa_nodes_.push_back(single);
+      for (int i = 0; i < num_total_threads_; i++) core_to_node_[i] = 0;
+      return;
+    }
+    struct dirent* ent;
+    while ((ent = readdir(dir)) != nullptr) {
+      if (strncmp(ent->d_name, "node", 4) != 0) continue;
+      if (!std::isdigit(ent->d_name[4])) continue;
+      int node_id = std::atoi(ent->d_name + 4);
+      NumaNode node;
+      node.id = node_id;
+      {
+        std::ifstream cpulist_file(std::string("/sys/devices/system/node/") + ent->d_name + "/cpulist");
+        std::string cpulist;
+        if (cpulist_file.is_open()) std::getline(cpulist_file, cpulist);
+        node.cores = parse_cpulist(cpulist);
+      }
+      {
+        std::ifstream meminfo_file(std::string("/sys/devices/system/node/") + ent->d_name + "/meminfo");
+        std::string line;
+        while (std::getline(meminfo_file, line)) {
+          if (line.rfind("MemAvailable:", 0) == 0) {
+            std::istringstream iss(line.substr(13));
+            long long kb = 0;
+            iss >> kb;
+            node.free_bytes = static_cast<size_t>(kb) * 1024ULL;
+            break;
+          }
+        }
+      }
+      numa_nodes_.push_back(node);
+    }
+    closedir(dir);
+    std::sort(numa_nodes_.begin(), numa_nodes_.end(), [](const NumaNode& a, const NumaNode& b) { return a.id < b.id; });
+    for (size_t i = 0; i < numa_nodes_.size(); i++)
+      for (int core : numa_nodes_[i].cores) core_to_node_[core] = static_cast<int>(i);
+    if (numa_nodes_.empty()) {
+      NumaNode single;
+      single.id = 0;
+      for (int i = 0; i < num_total_threads_; i++) single.cores.push_back(i);
+      numa_nodes_.push_back(single);
+      for (int i = 0; i < num_total_threads_; i++) core_to_node_[i] = 0;
+    }
+#endif
+  }
 };
 
 #define GetCPUDevice() auto _cd = bestla::device::CpuDevice::getInstance();
