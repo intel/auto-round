@@ -1757,8 +1757,7 @@ class _ModelFreeCompressorCore:
         if is_mx_fp(data_type) or _layer_config_has_mxfp(self.layer_config):
             if not self.disable_opt_rtn:
                 logger.info(
-                    "MXFP optimized RTN is enabled: evaluating the baseline E8M0 scale, "
-                    "2x scale, and 0.5x scale independently for each group. "
+                    "MXFP optimized RTN is configured. Scale search runs only for weights that need quantization. "
                     "Pass --disable_opt_rtn to use plain RTN."
                 )
         elif not supports_opt_rtn:
@@ -1772,7 +1771,7 @@ class _ModelFreeCompressorCore:
             f"  Scheme: {self.scheme_obj}\n"
             f"  NVFP4 source layers only: {self.nvfp_source_only}\n"
             f"  Packing format: {packing_format}\n"
-            f"  Optimized RTN: {'enabled' if opt_rtn_enabled else 'disabled'}\n"
+            f"  Optimized RTN (configured): {'enabled' if opt_rtn_enabled else 'disabled'}\n"
             f"  Output: {self.output_dir}\n"
             f"  Shards: {len(self.shard_names)}\n"
             f"  Shard parallelism: {self.shard_parallelism} ({shard_parallelism_source}, "
