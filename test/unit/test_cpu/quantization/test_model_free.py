@@ -223,9 +223,16 @@ def test_explicit_model_free_rejects_unsupported_export_without_fallback():
 
 
 @pytest.mark.parametrize(
-    ("init_format", "expected_format"), [(None, "auto_round"), ("llm_compressor", "llm_compressor")]
+    ("init_format", "save_kwargs", "expected_format"),
+    [
+        (None, {}, "auto_round"),
+        (None, {"format": None}, "auto_round"),
+        ("llm_compressor", {}, "llm_compressor"),
+        ("llm_compressor", {"format": None}, "llm_compressor"),
+        ("llm_compressor", {"format": "auto_round"}, "auto_round"),
+    ],
 )
-def test_model_free_resolves_none_save_format(monkeypatch, init_format, expected_format):
+def test_model_free_resolves_save_format(monkeypatch, init_format, save_kwargs, expected_format):
     from auto_round.compressors.model_free import ModelFreeCompressor
 
     compressor = ModelFreeCompressor("unused-model-path", scheme="MXFP4", format=init_format)
@@ -236,7 +243,7 @@ def test_model_free_resolves_none_save_format(monkeypatch, init_format, expected
 
     monkeypatch.setattr(compressor, "run", save)
 
-    assert compressor.quantize_and_save("test-output", format=None) == (None, "test-output")
+    assert compressor.quantize_and_save("test-output", **save_kwargs) == (None, "test-output")
     assert compressor._fallback_compressor is None
 
 

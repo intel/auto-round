@@ -2171,7 +2171,7 @@ class ModelFreeCompressor(_ModelFreeCompressorCore):
     def quantize_and_save(
         self,
         output_dir: str = "tmp_autoround",
-        format: str | None = "auto_round",
+        format: str | None = None,
         inplace: bool = True,
         **kwargs,
     ) -> Any:
