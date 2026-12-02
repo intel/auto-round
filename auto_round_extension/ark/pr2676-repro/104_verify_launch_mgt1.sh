@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
 # 104_verify_launch_mgt1.sh — Confirm the actually-launched kernel for M>1 split4
 # (ARK_VERBOSE=1). The route label printed by the test is a prediction; the
 # [ARK_WOQ_S4_DPAS] launch line is authoritative.

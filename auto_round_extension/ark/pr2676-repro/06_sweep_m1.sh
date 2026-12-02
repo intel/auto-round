@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
 # 06_sweep_m1.sh — Run the M=1 W4A16 K x N performance sweep.
 #
 # Runs every shape in K x N (grid: K in {2048,4096,4608,8192,12288,14336,16384},

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
 # 102_test_split4_mgt1.sh — M=2..8 split-K4 correctness.
 # Run INSIDE the container (after 100 + 101):
 #   bash .../auto-round-m/auto_round_extension/ark/pr2676-repro/102_test_split4_mgt1.sh

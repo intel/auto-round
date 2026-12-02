@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
 # 04_bench_m1.sh — M=1 W4A16 GEMV vs split-K4 benchmark (flag 0 then 1).
 # Run INSIDE the container (after 01 + 02):
 #   bash .../pr2676-repro/04_bench_m1.sh

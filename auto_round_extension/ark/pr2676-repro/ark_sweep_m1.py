@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
 """M=1 W4A16 sweep for PR #2676 (ARK_WOQ_S4_DPAS_SPLIT_K4_M1).
 
 For every shape in a K x N grid plus the real model shapes, builds the packed
@@ -41,9 +44,8 @@ import argparse
 import os
 import time
 
-import torch
-
 import test_woq_s4 as bench
+import torch
 
 # K x N grid (cartesian). Eligibility is structural + a minimum K*N floor:
 # N<=65536, N%128==0, K%(4*max(64,blocksize))==0, and K*N > 16*1024*1024.
@@ -54,7 +56,7 @@ N_GRID = [2048, 4096, 4160, 8192, 12288, 14336, 16384]
 # Real Qwen3.6-27B linear shapes that fall outside the grid.
 MODEL_SHAPES = [
     (5120, 14336),
-    (5120, 34816),   # gate_up: N=34816, eligible (N<=65536, %128==0, K*N well above floor)
+    (5120, 34816),  # gate_up: N=34816, eligible (N<=65536, %128==0, K*N well above floor)
     (6144, 5120),
     (17408, 5120),
     (14336, 8192),
@@ -99,10 +101,7 @@ def eligible(k, n, blocksize):
 
 
 def weight_bytes(k, n, blocksize, dtype=torch.float16):
-    return (
-        n * k // 2
-        + (k // blocksize) * n * torch.empty((), dtype=dtype).element_size()
-    )
+    return n * k // 2 + (k // blocksize) * n * torch.empty((), dtype=dtype).element_size()
 
 
 def shape_list(args):
@@ -118,16 +117,24 @@ def shape_list(args):
     return sorted(shapes)
 
 
-def time_arm(n, k, blocksize, batch, runs, warmup, flag, bias,
-             act_set, pack_set, out_set):
+def time_arm(n, k, blocksize, batch, runs, warmup, flag, bias, act_set, pack_set, out_set):
     os.environ[bench.M1_SPLIT4_SWITCH] = str(int(flag))
 
     def call(i):
         idx = i % batch
         return bench.ark.woqgemm(
-            act_set[idx], pack_set[idx], bias, n, k, blocksize,
-            bench.COMPUTE_TYPE, bench.WEIGHT_TYPE, bench.SCALE_TYPE,
-            bench.ASYM, out=out_set[idx])
+            act_set[idx],
+            pack_set[idx],
+            bias,
+            n,
+            k,
+            blocksize,
+            bench.COMPUTE_TYPE,
+            bench.WEIGHT_TYPE,
+            bench.SCALE_TYPE,
+            bench.ASYM,
+            out=out_set[idx],
+        )
 
     for i in range(warmup):
         call(i)
@@ -140,9 +147,11 @@ def time_arm(n, k, blocksize, batch, runs, warmup, flag, bias,
 
 
 def sweep_blocksize(blocksize, shapes, args, device):
-    print(f"\n########## blocksize={blocksize}  "
-          f"bias={'on' if args.with_bias else 'NONE (timing)'}  "
-          f"warmup={args.warmup} runs={args.runs} batch={args.batch} ##########")
+    print(
+        f"\n########## blocksize={blocksize}  "
+        f"bias={'on' if args.with_bias else 'NONE (timing)'}  "
+        f"warmup={args.warmup} runs={args.runs} batch={args.batch} ##########"
+    )
     print(LEGEND)
     rows = []
     for k, n in shapes:
@@ -153,27 +162,31 @@ def sweep_blocksize(blocksize, shapes, args, device):
         if k % blocksize or n % blocksize:
             print(f"  skip {k}x{n}: not divisible by blocksize {blocksize}")
             continue
-        activation, packw, bias_real, ref_c = bench._ark_case(
-            1, n=n, k=k, blocksize=blocksize)
+        activation, packw, bias_real, ref_c = bench._ark_case(1, n=n, k=k, blocksize=blocksize)
         # timing bias: null (torch.empty(0) -> data_ptr 0) unless --with-bias
-        bias = bias_real if args.with_bias else torch.empty(
-            0, dtype=activation.dtype, device=activation.device)
+        bias = bias_real if args.with_bias else torch.empty(0, dtype=activation.dtype, device=activation.device)
         act_set = bench._repeat_activation(activation, args.batch)
         pack_set = bench._repeat_ark_blob(packw, args.batch)
-        out_set = torch.empty(
-            args.batch, 1, n, dtype=activation.dtype,
-            device=activation.device)
+        out_set = torch.empty(args.batch, 1, n, dtype=activation.dtype, device=activation.device)
 
-        dur_off = time_arm(n, k, blocksize, args.batch, args.runs,
-                           args.warmup, 0, bias, act_set, pack_set, out_set)
-        dur_on = time_arm(n, k, blocksize, args.batch, args.runs,
-                          args.warmup, 1, bias, act_set, pack_set, out_set)
+        dur_off = time_arm(n, k, blocksize, args.batch, args.runs, args.warmup, 0, bias, act_set, pack_set, out_set)
+        dur_on = time_arm(n, k, blocksize, args.batch, args.runs, args.warmup, 1, bias, act_set, pack_set, out_set)
 
         # one accuracy check per shape (always with the real bias tensor)
         os.environ[bench.M1_SPLIT4_SWITCH] = "0"
-        bench.ark.woqgemm(act_set[0], pack_set[0], bias_real, n, k, blocksize,
-                          bench.COMPUTE_TYPE, bench.WEIGHT_TYPE,
-                          bench.SCALE_TYPE, bench.ASYM, out=out_set[0])
+        bench.ark.woqgemm(
+            act_set[0],
+            pack_set[0],
+            bias_real,
+            n,
+            k,
+            blocksize,
+            bench.COMPUTE_TYPE,
+            bench.WEIGHT_TYPE,
+            bench.SCALE_TYPE,
+            bench.ASYM,
+            out=out_set[0],
+        )
         torch.xpu.synchronize()
         out0 = out_set[0].cpu()
         ref0 = ref_c.cpu()
@@ -182,15 +195,19 @@ def sweep_blocksize(blocksize, shapes, args, device):
 
         elig = eligible(k, n, blocksize)
         flops = 2.0 * n * k
-        print(f"  {k:6d}x{n:<6d} {'ELIG' if elig else '----'}  "
-              f"off {dur_off * 1e3:7.4f}ms  on {dur_on * 1e3:7.4f}ms  "
-              f"spd {dur_off / dur_on:5.3f}x  GFLOPS_on {flops / dur_on / 1e9:7.2f}  "
-              f"maxdiff {maxdiff:7.4f}" + ("" if finite else "  NON-FINITE!"))
+        print(
+            f"  {k:6d}x{n:<6d} {'ELIG' if elig else '----'}  "
+            f"off {dur_off * 1e3:7.4f}ms  on {dur_on * 1e3:7.4f}ms  "
+            f"spd {dur_off / dur_on:5.3f}x  GFLOPS_on {flops / dur_on / 1e9:7.2f}  "
+            f"maxdiff {maxdiff:7.4f}" + ("" if finite else "  NON-FINITE!")
+        )
         rows.append((k, n, elig, dur_off, dur_on, maxdiff, finite))
 
     print(f"\n{'=' * 92}")
-    print(f"{'shape':>13}  {'elig':>5}  {'off ms':>8}  {'on ms':>8}  "
-          f"{'speedup':>8}  {'gflops_on':>9}  {'maxdiff':>8}  {'note'}")
+    print(
+        f"{'shape':>13}  {'elig':>5}  {'off ms':>8}  {'on ms':>8}  "
+        f"{'speedup':>8}  {'gflops_on':>9}  {'maxdiff':>8}  {'note'}"
+    )
     print(f"{'-' * 92}")
     for k, n, elig, dur_off, dur_on, maxdiff, finite in rows:
         sp = dur_off / dur_on
@@ -200,9 +217,11 @@ def sweep_blocksize(blocksize, shapes, args, device):
             note = "eligible, no measurable gain"
         else:
             note = ""
-        print(f"{k:6d}x{n:<6d}  {str(elig):>5}  {dur_off * 1e3:8.4f}  "
-              f"{dur_on * 1e3:8.4f}  {sp:8.3f}x  {2.0 * n * k / dur_on / 1e9:9.2f}  "
-              f"{maxdiff:8.4f}  {note}")
+        print(
+            f"{k:6d}x{n:<6d}  {elig!s:>5}  {dur_off * 1e3:8.4f}  "
+            f"{dur_on * 1e3:8.4f}  {sp:8.3f}x  {2.0 * n * k / dur_on / 1e9:9.2f}  "
+            f"{maxdiff:8.4f}  {note}"
+        )
     print(f"{'=' * 92}")
     return rows
 
@@ -212,15 +231,13 @@ def main():
         print("No XPU device; nothing to do.")
         return
     p = argparse.ArgumentParser()
-    p.add_argument("--blocksize", default="32,64,128",
-                   help="comma-separated group sizes, e.g. 32,64,128")
+    p.add_argument("--blocksize", default="32,64,128", help="comma-separated group sizes, e.g. 32,64,128")
     p.add_argument("--runs", type=int, default=512)
     p.add_argument("--warmup", type=int, default=128)
     p.add_argument("--batch", type=int, default=8)
     p.add_argument("--only", default="")
     p.add_argument("--no-model-shapes", action="store_true")
-    p.add_argument("--with-bias", action="store_true",
-                   help="time the production bias path (default: no-bias timing)")
+    p.add_argument("--with-bias", action="store_true", help="time the production bias path (default: no-bias timing)")
     args = p.parse_args()
     args.blocksizes = [int(x) for x in args.blocksize.split(",") if x]
     for bs in args.blocksizes:
@@ -229,9 +246,11 @@ def main():
 
     shapes = shape_list(args)
     dev = torch.xpu.current_device()
-    print(f"sweep: {len(shapes)} shapes, blocksizes={args.blocksizes}, "
-          f"device={torch.xpu.get_device_name(dev)} "
-          f"({hex(torch.xpu.get_device_properties(dev).device_id)})")
+    print(
+        f"sweep: {len(shapes)} shapes, blocksizes={args.blocksizes}, "
+        f"device={torch.xpu.get_device_name(dev)} "
+        f"({hex(torch.xpu.get_device_properties(dev).device_id)})"
+    )
 
     for bs in args.blocksizes:
         sweep_blocksize(bs, shapes, args, dev)

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
 # 101_install_ark_mgt1.sh — Install the freshly built M>1 split-K4 .so into the
 # venv. Run INSIDE the container after 100_build_ark_mgt1.sh:
 #   bash .../auto-round-m/auto_round_extension/ark/pr2676-repro/101_install_ark_mgt1.sh

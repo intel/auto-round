@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
 # 02_install_ark_xpu.sh — Install the freshly built .so into the venv.
 # Run INSIDE the container after 01_build_ark_xpu.sh:
 #   bash .../pr2676-repro/02_install_ark_xpu.sh

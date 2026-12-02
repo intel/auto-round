@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
 # 103_sweep_mgt1.sh — Run the M=2..8 W4A16 K x N performance sweep.
 #
 # For every M in {2,3,4,5,6,7,8} and every shape in the K x N grid plus the real

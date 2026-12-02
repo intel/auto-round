@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
 # 01_build_ark_xpu.sh — Compile the PR #2676 XPU ARK extension (offline).
 #
 # Run INSIDE the vllm-zhenzhong-moe container:

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
 """M=2..8 W4A16 split-K4 correctness for the PR #2676 extension.
 
 For each M in {2,3,4,5,6,7,8} and each group size in {32,64,128}, build a
@@ -10,12 +13,12 @@ route. The output-guards (tile_m - m leading rows) are asserted untouched.
 Usage (inside the container):
     python ark_test_mgt1.py [--m 2,3,4,5,6,7,8] [--n 4096] [--k 4096]
 """
+
 import argparse
 import os
 
-import torch
-
 import test_woq_s4 as bench
+import torch
 
 M1_SWITCH = "ARK_WOQ_S4_DPAS_SPLIT_K4_M1"
 MGT1_SWITCH = "ARK_WOQ_S4_DPAS_MGT1"

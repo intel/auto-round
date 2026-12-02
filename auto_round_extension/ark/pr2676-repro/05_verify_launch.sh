@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
 # 05_verify_launch.sh — Show the kernel that ACTUALLY launches (ARK_VERBOSE=1).
 # The timing script's route label is a prediction; this is the ground truth.
 # Run INSIDE the container (after 01 + 02):

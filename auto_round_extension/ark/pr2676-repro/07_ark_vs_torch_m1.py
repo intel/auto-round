@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
 """M=1 W4A16: ARK (split-K4 DPAS / GEMV per dispatch) vs torch oneDNN
 int4_gemm_w4a16, across the same K x N grid as the GEMV A/B sweep.
 
@@ -26,10 +29,9 @@ ARK column lines up with the sweep's GEMV numbers. M=1, FP16, bias on.
 import argparse
 import time
 
-import torch
-
 import test_woq_s4 as bench
-from ark_sweep_m1 import K_GRID, N_GRID, MODEL_SHAPES, ELIGIBLE_MAX_N, ELIGIBLE_TILE_N, ELIGIBLE_MIN_KN
+import torch
+from ark_sweep_m1 import ELIGIBLE_MAX_N, ELIGIBLE_MIN_KN, ELIGIBLE_TILE_N, K_GRID, MODEL_SHAPES, N_GRID
 
 
 def ark_eligible(k, n, blocksize):
@@ -51,9 +53,18 @@ def time_ark(n, k, blocksize, batch, runs, warmup):
     def call(i):
         idx = i % batch
         return bench.ark.woqgemm(
-            act_set[idx], pack_set[idx], bias, n, k, blocksize,
-            bench.COMPUTE_TYPE, bench.WEIGHT_TYPE, bench.SCALE_TYPE, bench.ASYM,
-            out=out_set[idx])
+            act_set[idx],
+            pack_set[idx],
+            bias,
+            n,
+            k,
+            blocksize,
+            bench.COMPUTE_TYPE,
+            bench.WEIGHT_TYPE,
+            bench.SCALE_TYPE,
+            bench.ASYM,
+            out=out_set[idx],
+        )
 
     out, dur = bench._benchmark_loop(call, runs, warmup)
     maxdiff = float((out.cpu() - ref_c).abs().max())
@@ -69,7 +80,8 @@ def time_torch(n, k, blocksize, batch, runs, warmup):
     def call(i):
         idx = i % batch
         return torch.ops._xpu_C.int4_gemm_w4a16(
-            act_set[idx], weight_set[idx], bias, scales, zero_points, blocksize, None)
+            act_set[idx], weight_set[idx], bias, scales, zero_points, blocksize, None
+        )
 
     _, dur = bench._benchmark_loop(call, runs, warmup)
     return dur
@@ -80,8 +92,7 @@ def main():
         print("No XPU device; nothing to do.")
         return
     p = argparse.ArgumentParser()
-    p.add_argument("--blocksize", default="32,64,128",
-                   help="comma-separated group sizes, e.g. 32,64,128")
+    p.add_argument("--blocksize", default="32,64,128", help="comma-separated group sizes, e.g. 32,64,128")
     p.add_argument("--runs", type=int, default=512)
     p.add_argument("--warmup", type=int, default=128)
     p.add_argument("--batch", type=int, default=8)
@@ -104,17 +115,23 @@ def main():
     shapes = sorted(shapes)
 
     dev = torch.xpu.current_device()
-    print(f"ark vs torch oneDNN: {len(shapes)} shapes, blocksizes={args.blocksizes}, "
-          f"device={torch.xpu.get_device_name(dev)} "
-          f"({hex(torch.xpu.get_device_properties(dev).device_id)})")
-    print("columns: shape=KxN (M=1) | ark_route=predicted dispatch (ELIG=>split-K4 else GEMV) | "
-          "ark_ms / torch_ms = wall-clock ms/call (same weight per route, bias on) | "
-          "spd=ark/torch (>1 ARK faster) | gflops=2*N*K/dur | maxdiff=ARK max|out-ref| "
-          "(one-shot, not timed)")
+    print(
+        f"ark vs torch oneDNN: {len(shapes)} shapes, blocksizes={args.blocksizes}, "
+        f"device={torch.xpu.get_device_name(dev)} "
+        f"({hex(torch.xpu.get_device_properties(dev).device_id)})"
+    )
+    print(
+        "columns: shape=KxN (M=1) | ark_route=predicted dispatch (ELIG=>split-K4 else GEMV) | "
+        "ark_ms / torch_ms = wall-clock ms/call (same weight per route, bias on) | "
+        "spd=ark/torch (>1 ARK faster) | gflops=2*N*K/dur | maxdiff=ARK max|out-ref| "
+        "(one-shot, not timed)"
+    )
 
     for bs in args.blocksizes:
-        print(f"\n########## blocksize={bs}  bias=ON  warmup={args.warmup} "
-              f"runs={args.runs} batch={args.batch} ##########")
+        print(
+            f"\n########## blocksize={bs}  bias=ON  warmup={args.warmup} "
+            f"runs={args.runs} batch={args.batch} ##########"
+        )
         for k, n in shapes:
             if k % bs or n % bs:
                 print(f"  skip {k}x{n}: not divisible by blocksize {bs}")
@@ -123,13 +140,17 @@ def main():
             if torch_ok:
                 torch_dur = time_torch(n, k, bs, args.batch, args.runs, args.warmup)
                 spd = ark_dur / torch_dur
-                row = (f"  {k:6d}x{n:<6d} {'ELIG' if ark_eligible(k, n, bs) else '----'}  "
-                       f"ark {ark_dur * 1e3:7.4f}ms  torch {torch_dur * 1e3:7.4f}ms  "
-                       f"spd {spd:5.3f}x  GFLOPS ark {2.0 * n * k / ark_dur / 1e9:7.2f} / "
-                       f"torch {2.0 * n * k / torch_dur / 1e9:7.2f}  maxdiff {maxdiff:7.4f}")
+                row = (
+                    f"  {k:6d}x{n:<6d} {'ELIG' if ark_eligible(k, n, bs) else '----'}  "
+                    f"ark {ark_dur * 1e3:7.4f}ms  torch {torch_dur * 1e3:7.4f}ms  "
+                    f"spd {spd:5.3f}x  GFLOPS ark {2.0 * n * k / ark_dur / 1e9:7.2f} / "
+                    f"torch {2.0 * n * k / torch_dur / 1e9:7.2f}  maxdiff {maxdiff:7.4f}"
+                )
             else:
-                row = (f"  {k:6d}x{n:<6d} {'ELIG' if ark_eligible(k, n, bs) else '----'}  "
-                       f"ark {ark_dur * 1e3:7.4f}ms  torch      n/a  maxdiff {maxdiff:7.4f}")
+                row = (
+                    f"  {k:6d}x{n:<6d} {'ELIG' if ark_eligible(k, n, bs) else '----'}  "
+                    f"ark {ark_dur * 1e3:7.4f}ms  torch      n/a  maxdiff {maxdiff:7.4f}"
+                )
             print(row)
     print("\ndone.")
 

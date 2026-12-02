@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
 # 100_build_ark_mgt1.sh — Compile the M>1 split-K4 extension of the XPU ARK .so.
 #
 # Run INSIDE the vllm-zhenzhong-moe container:
