@@ -29,10 +29,10 @@ void @DENSE_WOQ_S4_FUNCTION_NAME@(sycl::queue* q, const void* activations, const
 
 #else
 template <int GroupSize>
-class DenseWoqS4SplitK4;
-class DenseWoqS4ReduceK4;
+class @DENSE_WOQ_S4_KERNEL_NAME@;
+class DenseWoqS4ReduceK4M;
 
-void run_m4_n128_k64_split4(sycl::queue* queue, const void* activations, const void* weights, const void* scales,
+void @DENSE_WOQ_S4_FUNCTION_NAME@(sycl::queue* queue, const void* activations, const void* weights, const void* scales,
                            const void* bias, void* outputs, float* partials, int gemm_m, int gemm_n, int gemm_k,
                            int group_size) {
   using ElementA = cute_scalar_t<sycl::half>;
@@ -50,13 +50,14 @@ void run_m4_n128_k64_split4(sycl::queue* queue, const void* activations, const v
   const auto* output_bias = static_cast<const ElementA*>(bias);
   auto* output = static_cast<ElementA*>(outputs);
   const sycl::range<3> local(1, 1, size(mma));
-  const sycl::range<3> groups(gemm_n / 128, 1, splits);
+  constexpr int tile_n = static_cast<int>(get<1>(typename Policy::WGTile{}));
+  const sycl::range<3> groups(gemm_n / tile_n, 1, splits);
   const sycl::ext::oneapi::experimental::properties props{
       sycl::ext::oneapi::experimental::sub_group_size<16>, sycl::ext::intel::experimental::grf_size<256>};
   const auto submit_partials = [&](auto group) {
     constexpr int group_k = decltype(group)::value;
     queue->submit([&](sycl::handler& handler) {
-      handler.parallel_for<DenseWoqS4SplitK4<group_k>>(
+      handler.parallel_for<@DENSE_WOQ_S4_KERNEL_NAME@<group_k>>(
           sycl::nd_range<3>{groups * local, local}, props, [=](sycl::nd_item<3> item) {
             const int split = item.get_group(2);
             const int offset = split * slice_k;
@@ -83,7 +84,7 @@ void run_m4_n128_k64_split4(sycl::queue* queue, const void* activations, const v
     case 4096: submit_partials(Int<4096>{}); break;
     default: throw std::invalid_argument("dense_woq_s4_dpas: unsupported split-K4 group size");
   }
-  queue->parallel_for<DenseWoqS4ReduceK4>(sycl::range<1>(output_size), [=](sycl::id<1> item) {
+  queue->parallel_for<DenseWoqS4ReduceK4M>(sycl::range<1>(output_size), [=](sycl::id<1> item) {
     const size_t index = item[0];
     float sum = partials[index];
     for (int split = 1; split < splits; ++split) {

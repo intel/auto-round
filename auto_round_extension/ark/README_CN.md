@@ -52,6 +52,10 @@ split-K4 路由支持 `32` 到 `4096` 范围内为 2 的幂的 group size，与 
 
 不满足这些条件的单行调用回退到 GEMV。权重打包和 dtype 转换不变。split-K4 调度检查的是内核 dtype，因此已转为 FP16 的 BF16 输入也可能命中。8 MiB 打包权重门槛让小规模调用继续走 GEMV，避免内核启动与临时空间开销抵消 split-K4 的收益。
 
+**XPU 上的稠密 W4A16（SYCL TLA），`M=2..8`**
+
+同样的 K64 split-K4 路由也支持小批量 `M=2..8`。**默认关闭**；设置 `ARK_WOQ_S4_DPAS_MGT1=split4` 启用。结构规则与 `M=1` 相同（`N <= 65536`、`N % 128 == 0`、`K % (4*max(64, blocksize)) == 0`、打包权重 > 8 MiB、对称 INT4、FP16 输入输出、group-major FP16 scale、2 的幂 group size、未处于图录制状态的有序队列）。`M<=4` 复用 m4 tile（多余行被谓词屏蔽）；`M=5..8` 用 m8 tile。临时空间按 `4 * M * N` 个 FP32 float 分配（`M<=4` 时 2 MiB，`M=5..8` 时 `N=65536` 下 4 MiB）。关闭（默认）时，`M>1` 维持现有的 K32 不切分 dense S4 DPAS 路由。在单张 `0x674f`（Xe3）GPU 上，group size 128 时 split-K4 相对 K32 不切分基线的中位加速比为 1.32–1.37x（`M=2..8`），峰值 ~3.1x（16384x2048）。完整 sweep 见 [`pr2676-repro/PERFORMANCE.md`](pr2676-repro/PERFORMANCE.md)。
+
 ### 支持的数据类型
 
 #### CPU

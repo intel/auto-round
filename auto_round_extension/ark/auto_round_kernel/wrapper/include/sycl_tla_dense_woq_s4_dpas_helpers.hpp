@@ -43,9 +43,12 @@ ARK_DECLARE_DENSE_WOQ_S4_DPAS_ROUTE(run_m128);
 
 #undef ARK_DECLARE_DENSE_WOQ_S4_DPAS_ROUTE
 
-void run_m4_n128_k64_split4(sycl::queue* queue, const void* activations, const void* weights, const void* scales,
-                           const void* bias, void* outputs, float* partials, int gemm_m, int gemm_n, int gemm_k,
-                           int group_size);
+void run_m4_n128_k64_group_n(sycl::queue* queue, const void* activations, const void* weights, const void* scales,
+                            const void* bias, void* outputs, float* partials, int gemm_m, int gemm_n, int gemm_k,
+                            int group_size);
+void run_m8_n128_k64_group_n(sycl::queue* queue, const void* activations, const void* weights, const void* scales,
+                            const void* bias, void* outputs, float* partials, int gemm_m, int gemm_n, int gemm_k,
+                            int group_size);
 
 }  // namespace detail
 }  // namespace dense_woq_s4_dpas

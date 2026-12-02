@@ -1,0 +1,7 @@
+# raw benchmark artifacts (keep only scripts + docs + PERFORMANCE.md)
+*.log
+all_result*
+vstoch*
+vstorch*
+sweep-mask5-q1UPTX/
+__pycache__/
