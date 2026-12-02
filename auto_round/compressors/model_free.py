@@ -2171,12 +2171,15 @@ class ModelFreeCompressor(_ModelFreeCompressorCore):
     def quantize_and_save(
         self,
         output_dir: str = "tmp_autoround",
-        format: str = "auto_round",
+        format: str | None = "auto_round",
         inplace: bool = True,
         **kwargs,
     ) -> Any:
         """Quantize and save — AutoRound compressor entry point."""
         from auto_round.schemes import parse_scheme
+
+        if format is None:
+            format = self.format
 
         # Re-check the 8-bit asym policy with the final format (construction is
         # conservative when the format is not yet known). parse_scheme owns the

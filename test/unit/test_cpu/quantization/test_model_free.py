@@ -222,6 +222,24 @@ def test_explicit_model_free_rejects_unsupported_export_without_fallback():
         compressor.quantize_and_save("unused-output", format="gguf:q4_k_m")
 
 
+@pytest.mark.parametrize(
+    ("init_format", "expected_format"), [(None, "auto_round"), ("llm_compressor", "llm_compressor")]
+)
+def test_model_free_resolves_none_save_format(monkeypatch, init_format, expected_format):
+    from auto_round.compressors.model_free import ModelFreeCompressor
+
+    compressor = ModelFreeCompressor("unused-model-path", scheme="MXFP4", format=init_format)
+
+    def save():
+        assert compressor.format == expected_format
+        return compressor.output_dir
+
+    monkeypatch.setattr(compressor, "run", save)
+
+    assert compressor.quantize_and_save("test-output", format=None) == (None, "test-output")
+    assert compressor._fallback_compressor is None
+
+
 def test_fallback_construction_sees_save_format_when_no_construction_format(monkeypatch):
     """The fallback exists to serve a quantize_and_save(format=...) call.
 
