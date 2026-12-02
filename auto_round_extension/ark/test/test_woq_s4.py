@@ -363,13 +363,18 @@ def test_dense_s4_dpas_non_tile_aligned_m_accuracy_and_output_bounds():
         _assert_ark_woqgemm_matches_reference_with_output_bounds(m)
 
 
-@pytest.mark.parametrize("group_size", [32, 64, 128])
+@pytest.mark.parametrize("group_size", [32, 64, 128, 256, 512, 1024, 2048, 4096])
 def test_dense_s4_dpas_split4_group_scales_and_bias(monkeypatch, group_size):
     if not hasattr(torch, "xpu") or not torch.xpu.is_available():
         raise unittest.SkipTest("No XPU Device")
 
     monkeypatch.setenv(M1_SPLIT4_SWITCH, "1")
-    inner, columns = 4096, 8192
+    # inner scales with group_size so each K-slice (inner//4) covers a whole
+    # number of scale groups AND stays strictly larger than group_size: at
+    # inner = 8*group_size, slice_k = 2*group_size, so the five probe indices
+    # (0, group_size, slice_k, 2*slice_k, 3*slice_k) never collide. inner=4096
+    # is kept for group_size <= 512 (slice_k=1024 already >> group_size).
+    inner, columns = max(4096, 8 * group_size), 8192
     slice_k = inner // 4
     indices = [0, group_size, slice_k, 2 * slice_k, 3 * slice_k]
     weights = torch.zeros(inner, columns, dtype=torch.int8)

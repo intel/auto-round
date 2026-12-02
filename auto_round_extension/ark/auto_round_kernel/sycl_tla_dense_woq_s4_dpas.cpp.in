@@ -76,6 +76,11 @@ void run_m4_n128_k64_split4(sycl::queue* queue, const void* activations, const v
     case 32: submit_partials(Int<32>{}); break;
     case 64: submit_partials(Int<64>{}); break;
     case 128: submit_partials(Int<128>{}); break;
+    case 256: submit_partials(Int<256>{}); break;
+    case 512: submit_partials(Int<512>{}); break;
+    case 1024: submit_partials(Int<1024>{}); break;
+    case 2048: submit_partials(Int<2048>{}); break;
+    case 4096: submit_partials(Int<4096>{}); break;
     default: throw std::invalid_argument("dense_woq_s4_dpas: unsupported split-K4 group size");
   }
   queue->parallel_for<DenseWoqS4ReduceK4>(sycl::range<1>(output_size), [=](sycl::id<1> item) {
