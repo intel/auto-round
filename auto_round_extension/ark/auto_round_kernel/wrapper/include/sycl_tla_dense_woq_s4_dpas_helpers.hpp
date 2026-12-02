@@ -49,6 +49,18 @@ void run_m4_n128_k64_group_n(sycl::queue* queue, const void* activations, const 
 void run_m8_n128_k64_group_n(sycl::queue* queue, const void* activations, const void* weights, const void* scales,
                             const void* bias, void* outputs, float* partials, int gemm_m, int gemm_n, int gemm_k,
                             int group_size);
+void run_m16_n128_k64_group_n(sycl::queue* queue, const void* activations, const void* weights, const void* scales,
+                            const void* bias, void* outputs, float* partials, int gemm_m, int gemm_n, int gemm_k,
+                            int group_size);
+void run_m32_n128_k64_group_n(sycl::queue* queue, const void* activations, const void* weights, const void* scales,
+                            const void* bias, void* outputs, float* partials, int gemm_m, int gemm_n, int gemm_k,
+                            int group_size);
+void run_m64_n256_k64_group_n(sycl::queue* queue, const void* activations, const void* weights, const void* scales,
+                            const void* bias, void* outputs, float* partials, int gemm_m, int gemm_n, int gemm_k,
+                            int group_size);
+void run_m128_n256_k64_group_n(sycl::queue* queue, const void* activations, const void* weights, const void* scales,
+                            const void* bias, void* outputs, float* partials, int gemm_m, int gemm_n, int gemm_k,
+                            int group_size);
 
 }  // namespace detail
 }  // namespace dense_woq_s4_dpas

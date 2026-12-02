@@ -619,20 +619,26 @@ class XpuWrapper {
     return true;
   }
 
-  // M>1 (2..8) K64 split-K4 DPAS, off by default (ARK_WOQ_S4_DPAS_MGT1=split4).
-  // Reuses the M=1 structural rule (N<=65536, N%128, K%(4*max(64,gs))==0,
+  // M>1 (2..128) K64 split-K4 DPAS, off by default (ARK_WOQ_S4_DPAS_MGT1=split4).
+  // Reuses the M=1 structural rule (N<=65536, N%tile_n, K%(4*max(64,gs))==0,
   // K*N>16MiB) but drops the GEMV amortization rationale -- for M>1 the
-  // baseline is the K32-unsplit DPAS, not GEMV. M<=4 rides the m4 tile
-  // (extra rows predicated off); M<=8 the m8 tile. Scratch is sized 4*m*n
-  // floats (m4: <=2MiB, m8: <=4MiB for N<=65536).
+  // baseline is the K32-unsplit DPAS, not GEMV. Each M range rides the
+  // corresponding unsplit tile at K=64 instead of K=32. Scratch is sized
+  // 4*m*n floats (up to 128 MiB for m=128, n=65536).
   static bool woq_try_s4_dpas_split4_mgt1(sycl::queue* queue, size_t m, QuantParam* params, const void* matA,
                                           const void* blobB, void* matC, const void* bias, BTLA_DTYPE outt,
                                           size_t blob_count) {
     using namespace dense_woq_s4_dpas;
-    if (m < 2 || m > 8) return false;
+    // K64 split-K4 helps up to M=32 (median 1.2-1.4x). At M=64 the K32-unsplit
+    // baseline already fills the GPU so the 4-way K parallelism becomes a net
+    // cost (median 0.80x, 30/46 losses). At M=128 it loses badly (0.68x).
+    if (m < 2 || m > 32) return false;
     const char* setting = std::getenv("ARK_WOQ_S4_DPAS_MGT1");
     const bool split4 = setting && std::strcmp(setting, "split4") == 0;
-    if (!split4 || params->n > kWoqS4SplitK4MaxN ||
+    // m=32 with blocksize==k is the single-group N=256 path; the K64 route has
+    // no N=256 m32 tile, so fall back to the unsplit route for that case.
+    const bool m32_n256 = (m == 32) && (params->blocksize == params->k);
+    if (!split4 || m32_n256 || params->n > kWoqS4SplitK4MaxN ||
         params->n % woq_s4_dpas_tile_n(m, params) != 0 ||
         outt != BTLA_DTYPE::F16 || !has_dpas_scale_layout(params, blob_count) ||
         params->k % (kSplitK4Parts * std::max(64, params->blocksize)) != 0 ||
@@ -647,18 +653,35 @@ class XpuWrapper {
         DeviceMemoryPool::Instance()->get_scratch_mem(scratch_bytes, kWoqS4SplitK4ScratchLoc, queue));
     if (!partials) return false;
     const auto* scales = reinterpret_cast<const int8_t*>(blobB) + get_dpas_scale_offset(params);
+    const int im = static_cast<int>(m);
     if (env_params::Instance()->verbose <= 1) {
-      const char* name = (m <= 4) ? "dpas_w4a16_dense_policy_m_4_n128_k64_split4"
-                                  : "dpas_w4a16_dense_policy_m_8_n128_k64_split4";
+      const char* name = (m <= 4)   ? "dpas_w4a16_dense_policy_m_4_n128_k64_split4"
+                      : (m <= 8)    ? "dpas_w4a16_dense_policy_m_8_n128_k64_split4"
+                      : (m <= 16)   ? "dpas_w4a16_dense_policy_m_16_n128_k64_split4"
+                      : (m <= 32)   ? "dpas_w4a16_dense_policy_m_32_n128_k64_split4"
+                      : (m <= 64)   ? "dpas_w4a16_dense_policy_m_64_n256_k64_split4"
+                                    : "dpas_w4a16_dense_policy_m_128_n256_k64_split4";
       std::fprintf(stdout, "[ARK_WOQ_S4_DPAS] launch:%s m=%zu n=%d k=%d blocksize=%d scale_layout=group_n\n",
                    name, m, params->n, params->k, params->blocksize);
     }
     if (m <= 4) {
       dense_woq_s4_dpas::detail::run_m4_n128_k64_group_n(queue, matA, blobB, scales, bias, matC, partials,
-                                                         static_cast<int>(m), params->n, params->k, params->blocksize);
-    } else {
+                                                         im, params->n, params->k, params->blocksize);
+    } else if (m <= 8) {
       dense_woq_s4_dpas::detail::run_m8_n128_k64_group_n(queue, matA, blobB, scales, bias, matC, partials,
-                                                         static_cast<int>(m), params->n, params->k, params->blocksize);
+                                                         im, params->n, params->k, params->blocksize);
+    } else if (m <= 16) {
+      dense_woq_s4_dpas::detail::run_m16_n128_k64_group_n(queue, matA, blobB, scales, bias, matC, partials,
+                                                          im, params->n, params->k, params->blocksize);
+    } else if (m <= 32) {
+      dense_woq_s4_dpas::detail::run_m32_n128_k64_group_n(queue, matA, blobB, scales, bias, matC, partials,
+                                                          im, params->n, params->k, params->blocksize);
+    } else if (m <= 64) {
+      dense_woq_s4_dpas::detail::run_m64_n256_k64_group_n(queue, matA, blobB, scales, bias, matC, partials,
+                                                          im, params->n, params->k, params->blocksize);
+    } else {
+      dense_woq_s4_dpas::detail::run_m128_n256_k64_group_n(queue, matA, blobB, scales, bias, matC, partials,
+                                                           im, params->n, params->k, params->blocksize);
     }
     return true;
   }

@@ -123,10 +123,20 @@ class dpas_w4a16_dense_policy_m_16 : public dpas_policy_base {
   using SGLayout = Layout<Shape<_1, _8, _1>, Stride<_8, _1, _0>>;
 };
 
+class dpas_w4a16_dense_policy_m_16_n128_k64 : public dpas_w4a16_dense_policy_m_16 {
+ public:
+  using WGTile = Shape<_16, _128, _64>;
+};
+
 class dpas_w4a16_dense_policy_m_32 : public dpas_policy_base {
  public:
   using WGTile = Shape<_32, _128, _32>;
   using SGLayout = Layout<Shape<_1, _8, _1>, Stride<_8, _1, _0>>;
+};
+
+class dpas_w4a16_dense_policy_m_32_n128_k64 : public dpas_w4a16_dense_policy_m_32 {
+ public:
+  using WGTile = Shape<_32, _128, _64>;
 };
 
 class dpas_w4a16_dense_policy_m_32_n256 : public dpas_policy_base {
@@ -141,10 +151,20 @@ class dpas_w4a16_dense_policy_m_64_n256 : public dpas_policy_base {
   using SGLayout = Layout<Shape<_2, _8, _1>, Stride<_8, _1, _0>>;
 };
 
+class dpas_w4a16_dense_policy_m_64_n256_k64 : public dpas_w4a16_dense_policy_m_64_n256 {
+ public:
+  using WGTile = Shape<_64, _256, _64>;
+};
+
 class dpas_w4a16_dense_policy_m_128 : public dpas_policy_base {
  public:
   using WGTile = Shape<_128, _256, _32>;
   using SGLayout = Layout<Shape<_4, _8, _1>, Stride<_8, _1, _0>>;
+};
+
+class dpas_w4a16_dense_policy_m_128_n256_k64 : public dpas_w4a16_dense_policy_m_128 {
+ public:
+  using WGTile = Shape<_128, _256, _64>;
 };
 
 template <typename ElementA, typename ElementB, typename ElementS,
