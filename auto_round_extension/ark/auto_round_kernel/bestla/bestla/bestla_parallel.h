@@ -69,8 +69,11 @@ class IThreading {
   virtual int is_support_PE() const { return isSupportPE; };
   virtual void set_threads(int nthreads, bool _hyper = false) = 0;
   virtual std::pair<float, float> get_PEtime() const { return {0.0f, 0.0f}; };
-  // NUMA node index that thread tidx is bound to. Returns 0 for single-node or
-  // implementations that do not track per-thread NUMA placement.
+  // NUMA node (OS id) that thread tidx is bound to. Returns 0 for single-node or
+  // implementations that do not track per-thread NUMA placement. A nonzero return
+  // is only meaningful when the backend actually confines each worker to a node
+  // (bestla pinning, or confined OMP binding); otherwise it must stay 0 so
+  // set_numa keeps the safe single-node path.
   virtual int get_thread_numa_node(int tidx) const { (void)(tidx); return 0; };
 
  protected:
@@ -145,6 +148,39 @@ class OMPThreading : public IThreading {
     (void)(idx);
 #pragma omp barrier
     (void)(0);  // make msvc happy with c++20
+  }
+
+  // Topology-aware node reporting for the OpenMP backend. libgomp confines each
+  // worker via its affinity mask (OMP_PLACES / OMP_PROC_BIND), so the affinity of
+  // the CALLING thread is the reliable source: report the OS NUMA node when every
+  // core in the mask belongs to ONE node (the caller is genuinely confined, e.g.
+  // a numactl --cpunodebind process); when the mask spans several nodes the true
+  // per-worker placement inside the region is decided by libgomp at entry time and
+  // cannot be recovered here — mislabeling would silently break first-touch
+  // locality, so report 0 instead and let set_numa keep the safe single-node path.
+  // NUMA-aware (TP) callers that need exact per-thread placement route through
+  // StdThreading, which bestla pins itself (core_bond) and maps exactly.
+  int get_thread_numa_node(int tidx) const override {
+    (void)(tidx);
+#ifdef _WIN32
+    return 0;
+#else
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (sched_getaffinity(0, sizeof(mask), &mask) != 0) return 0;
+    auto* cd = device::CpuDevice::getInstance();
+    int node = -1;
+    for (int core = 0; core < CPU_SETSIZE; core++) {
+      if (!CPU_ISSET(core, &mask)) continue;
+      int cn = cd->numa_node_of_core(core);  // OS node id of that core
+      if (node == -1) {
+        node = cn;
+      } else if (node != cn) {
+        return 0;  // mask spans multiple nodes -> unconfined -> single-node fallback
+      }
+    }
+    return node < 0 ? 0 : node;
+#endif
   }
 };
 
@@ -775,12 +811,18 @@ class SchedulerBase : public Scheduler2D {
   // (column-parallel / TP): the N columns are split, so each node owns its B
   // shard, C columns and reads the shared A. Either way, when all threads are on
   // one node this is a no-op and the base single-node scheduler is unchanged.
-  void set_numa(const std::vector<int>& thread_nodes, bool split_m = true) {
+  // The per-node scheduler mode is activated ONLY when `resolved` is true, i.e. the
+  // caller has built a fully-resolved per-node operand layout (node_params) whose
+  // segmentation equals the one computed here. When resolved==false the base
+  // single-node scheduler stays in place, so a multi-node pool that has NOT wired
+  // per-node Params keeps using the shared operands against the full problem (no
+  // duplicated / missing global rows). Single-node is always a no-op.
+  void set_numa(const std::vector<int>& thread_nodes, bool split_m = true, bool resolved = false) {
     numa_node_count_ = 1;
     node_schedulers_.clear();
-    thread_node_.clear();
-    if (thread_nodes.empty()) return;
-    thread_node_ = thread_nodes;
+    thread_seg_.clear();
+    thread_ordinal_.clear();
+    if (thread_nodes.empty() || !resolved) return;
     // Shared segmentation (identical to the memory allocator's). Split the M rows
     // (step=MTILE) or the N columns (step=NTILE).
     int total = split_m ? mSize[0] : mSize[1];
@@ -793,6 +835,14 @@ class SchedulerBase : public Scheduler2D {
     node_seg_size_ = seg.size;
     node_thread_start_ = seg.thread_start;
     node_thread_count_ = seg.thread_count;
+    // Per-thread compressed placement: thread_seg_[tid] is the segment index (position
+    // in node_ids) that thread tid belongs to, thread_ordinal_[tid] its ordinal within
+    // that segment. Indexed by segment, NOT by OS node id, so node_schedulers_ /
+    // node_thread_count_ lookups are correct even when the first active node id is not
+    // 0 or ids are out of order; the ordinal avoids assuming a node's threads are
+    // contiguous (they may be interleaved across nodes).
+    thread_seg_ = seg.thread_seg;
+    thread_ordinal_ = seg.thread_ordinal;
     // Per-node sub-scheduler: the split dim is this node's slice; the other dim is
     // full. Offsets are {0,0} because the launcher resolves the split-dim operand
     // (A or B) and C to per-node bases — loc is local within the node's segment,
@@ -816,18 +866,23 @@ class SchedulerBase : public Scheduler2D {
     problem.block[1] = mBlock[1];
     problem.block[2] = mBlock[2];
     if (numa_node_count_ > 1) {
-      int node = thread_node_[problem.tid];
-      int local_tid = problem.tid - node_thread_start_[node];
+      // Indexed by compressed segment position (thread_seg_), never by the OS node id,
+      // so the lookups below stay in range. thread_ordinal_ is the per-thread ordinal, so
+      // no contiguity of a node's threads is assumed (they may be interleaved).
+      int node = thread_seg_[problem.tid];
+      int local_tid = thread_ordinal_[problem.tid];
       if (local_tid >= node_thread_count_[node]) {
         problem.valid = false;
         problem.size[0] = 0;
         problem.size[1] = 0;
         return;
       }
+      int global_tid = problem.tid;  // save the real tid; under interleaving it is NOT
+                                     // start+local, so we must restore it exactly
       problem.node = node;
       problem.tid = local_tid;
       node_schedulers_[node]->getIndex(problem);
-      problem.tid = node_thread_start_[node] + local_tid;  // restore global tid
+      problem.tid = global_tid;  // restore the exact global tid
       return;
     }
     Scheduler2D::getIndex(problem);
@@ -988,7 +1043,9 @@ class SchedulerBase : public Scheduler2D {
   // NUMA-aware segmentation state (populated by set_numa).
   int numa_node_count_ = 1;
   bool split_m_ = true;  // true: M split (row-parallel) ; false: N split (column-parallel/TP)
-  std::vector<int> thread_node_;
+  // Compressed per-thread placement (segment index + within-segment ordinal), not
+  // the OS node id and not derived by subtracting a contiguous thread_start.
+  std::vector<int> thread_seg_, thread_ordinal_;
   std::vector<int> node_seg_offset_, node_seg_size_, node_thread_start_, node_thread_count_;
   std::vector<utils::GemmProblem> node_problems_;  // declared first: outlives node_schedulers_
   std::vector<std::unique_ptr<SchedulerBase>> node_schedulers_;
@@ -1087,17 +1144,24 @@ class SchedulerDispatcher {
     if (needDispatch && int(PEtime.first) > 0 && int(PEtime.second) > 0)
       cr->adjustPE(Scheduler::gemm_ISA(), PEtime.second / PEtime.first);
   }
-  SchedulerDispatcher(const IThreading* th, const utils::GemmProblem& problem, bool split_m = true) {
+  // numa_resolved=true only when the caller built a fully-resolved per-node operand
+  // layout (GemmRun resolved args.node_params), so the per-node scheduler mode is
+  // activated. When false the base single-node scheduler stays, keeping an unwired
+  // multi-node pool correct (no duplicated/missing global rows against shared args).
+  SchedulerDispatcher(const IThreading* th, const utils::GemmProblem& problem, bool split_m = true,
+                      bool numa_resolved = false) {
     th_ = th;
     cr = &device::CpuRuntime::getInstance(th->num_threads());
     needDispatch = cr->mHybrid && th->is_support_PE();
     if (!needDispatch) {
       Scheduler_P = std::move(Scheduler({th->num_threads(), problem, {0, 0}, cr->mL2Cache, cr->mL1Cache}));
       // NUMA-aware segmentation: map each thread to its node and split M (row-parallel)
-      // or N (column-parallel / TP).
-      std::vector<int> thread_nodes(th->num_threads());
-      for (int t = 0; t < th->num_threads(); t++) thread_nodes[t] = th->get_thread_numa_node(t);
-      Scheduler_P.set_numa(thread_nodes, split_m);
+      // or N (column-parallel / TP). Only active when the layout is resolved.
+      if (numa_resolved) {
+        std::vector<int> thread_nodes(th->num_threads());
+        for (int t = 0; t < th->num_threads(); t++) thread_nodes[t] = th->get_thread_numa_node(t);
+        Scheduler_P.set_numa(thread_nodes, split_m, true);
+      }
     } else {
       Pcore_num = cr->P_core_num;
       Ecore_num = cr->E_core_num;
@@ -1261,7 +1325,10 @@ class GroupScheduler {
 
 template <class Parallel_T, class Launch_T>
 void GemmRun(const typename Launch_T::Param& args, parallel::IThreading* th, bool split_m = true) {
-  gemm::SchedulerDispatcher<Parallel_T> para(th, args.problem, split_m);
+  // A fully-resolved per-node layout exists iff the launcher Params carry node_params;
+  // that is the only condition under which the per-node (TP) scheduler mode is enabled.
+  bool numa_resolved = (args.node_params != nullptr);
+  gemm::SchedulerDispatcher<Parallel_T> para(th, args.problem, split_m, numa_resolved);
   static bool flag = false;
   if (flag) {
     printf("%s\n", __FUNCTION__);
@@ -1278,8 +1345,12 @@ void GemmRun(const typename Launch_T::Param& args, parallel::IThreading* th, boo
 }
 
 template <class Parallel_T, class Launch_T>
-void GemmRunWithA(const typename Launch_T::Param& args, parallel::IThreading* th) {
-  gemm::SchedulerDispatcher<Parallel_T> para(th, args.problem);
+void GemmRunWithA(const typename Launch_T::Param& args, parallel::IThreading* th, bool split_m = true) {
+  // Same gating as GemmRun: TP is enabled only when the launcher Params carry a
+  // fully-resolved node_params array. split_m selects M-split (true) vs N-split/TP
+  // (false) for the int4 kblock wrapper path that goes through GemmRunWithA.
+  bool numa_resolved = (args.node_params != nullptr);
+  gemm::SchedulerDispatcher<Parallel_T> para(th, args.problem, split_m, numa_resolved);
   using AParall = typename Launch_T::PrologueA::Parallel;
   AParall apara = Launch_T::PrologueA::createParallel(th->num_threads(), args.problem);
   static bool flag = false;

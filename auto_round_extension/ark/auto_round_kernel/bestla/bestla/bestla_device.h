@@ -248,17 +248,29 @@ struct NumaNode {
 // global offset and width of each node's segment (M rows or N columns).
 struct NumaSegments {
   int numa_node_count = 1;
-  std::vector<int> node_ids;    // distinct node ids, in first-seen order
-  std::vector<int> offset;      // global offset of node i's segment (M row / N col)
-  std::vector<int> size;        // width of node i's segment (M rows / N columns)
-  std::vector<int> thread_start;  // thread_start[i] = first global thread id on node i
+  std::vector<int> node_ids;      // distinct OS node ids, in first-seen order
+  std::vector<int> offset;        // global offset of node i's segment (M row / N col)
+  std::vector<int> size;          // width of node i's segment (M rows / N columns)
+  std::vector<int> thread_start;  // thread_start[i] = first global thread id seen on node i
   std::vector<int> thread_count;  // thread_count[i] = number of threads on node i
+  // Per-thread compressed placement: thread_seg[tid] is the segment index (position
+  // in node_ids) the thread belongs to, and thread_ordinal[tid] is the thread's
+  // ordinal within that segment. These are safe even when threads are interleaved
+  // across nodes (no contiguity is assumed), unlike deriving a local id by
+  // subtracting thread_start.
+  std::vector<int> thread_seg;       // thread_seg[tid] = segment index of thread tid
+  std::vector<int> thread_ordinal;   // thread_ordinal[tid] = ordinal of tid within its segment
 };
 
 // Split a dimension (total size, aligned to `step`) across the nodes the given
 // threads are bound to, proportional to each node's thread count. Reused for both
 // M-split (step=MTILE) and N-split/TP (step=NTILE). Returns numa_node_count==1 when
-// all threads are on a single node (no segmentation needed).
+// all threads are on a single node (no segmentation needed). `thread_nodes[tid]` are
+// OS NUMA node ids (not dense indices); node_ids keeps the distinct OS ids in
+// first-seen order, so the allocator can pass them straight to numa_alloc_onnode.
+// thread_seg/thread_ordinal give each thread a compressed segment index (position in
+// node_ids) and its ordinal within that segment, which is safe even when threads are
+// interleaved across nodes (no contiguity assumed).
 static NumaSegments compute_numa_segments(int total, int step, const std::vector<int>& thread_nodes) {
   NumaSegments seg;
   if (thread_nodes.empty()) return seg;
@@ -274,9 +286,13 @@ static NumaSegments compute_numa_segments(int total, int step, const std::vector
   seg.thread_start.assign(n, 0);
   seg.thread_count.assign(n, 0);
   int total_threads = static_cast<int>(thread_nodes.size());
+  seg.thread_seg.assign(total_threads, 0);
+  seg.thread_ordinal.assign(total_threads, 0);
   for (int tid = 0; tid < total_threads; tid++) {
     int idx = static_cast<int>(std::find(node_ids.begin(), node_ids.end(), thread_nodes[tid]) - node_ids.begin());
     if (seg.thread_count[idx] == 0) seg.thread_start[idx] = tid;
+    seg.thread_seg[tid] = idx;
+    seg.thread_ordinal[tid] = seg.thread_count[idx];  // ordinal within this segment
     seg.thread_count[idx]++;
   }
   int loc = 0;
@@ -366,10 +382,14 @@ class CpuDevice {
   inline int numa_node_count() const { return static_cast<int>(numa_nodes_.size()); }
   inline const NumaNode& numa_node(int i) const { return numa_nodes_[i]; }
   inline const std::vector<NumaNode>& numa_nodes() const { return numa_nodes_; }
-  // Map a logical core id to its NUMA node index; returns 0 if unknown.
+  // Map a logical core id to its OS NUMA node id (NumaNode::id), NOT the dense
+  // sorted index. This is what gets fed into compute_numa_segments as thread_nodes,
+  // so the resulting node_ids are real OS ids that numa_alloc_onnode accepts even on
+  // systems with sparse or non-zero node ids. Returns 0 (node 0) if the core is unknown.
   inline int numa_node_of_core(int core) const {
     auto it = core_to_node_.find(core);
-    return it == core_to_node_.end() ? 0 : it->second;
+    if (it == core_to_node_.end()) return 0;
+    return numa_nodes_[it->second].id;
   }
 #define ADD_FLAG(isa) mHas##isa = _cpu.has(_cpu.t##isa)
   CpuDevice() {
