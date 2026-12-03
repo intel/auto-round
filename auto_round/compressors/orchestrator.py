@@ -807,22 +807,26 @@ class CompressionOrchestrator(BaseOrchestrator):
 
                 # ── Infrastructure: shard write / device cleanup ──────────
                 if self.compress_context.is_immediate_saving:
-                    # Save non-quantized leaf modules (e.g. norms, embeddings in block).
-                    for _n, m in block.named_modules():
-                        if (
-                            not any(m.children())
-                            and len(m.state_dict()) > 0
-                            and hasattr(m, "global_name")
-                            and m.global_name not in tied_weights_layers
-                            and not check_to_quantized(m)
-                        ):
-                            set_module(self.model, m.global_name, copy.deepcopy(m))
-                            self.shard_writer.write(name=m.global_name)
-                            get_module(self.model, m.global_name).to("meta")
-                            m.to("meta")
-                    # Write at block scope for any remaining params/buffers.
-                    self.shard_writer.write(name=block_name)
-                    block.to("meta")
+                    if self.compress_context.is_immediate_packing:
+                        # Save non-quantized leaf modules (e.g. norms, embeddings in block).
+                        for _n, m in block.named_modules():
+                            if (
+                                not any(m.children())
+                                and len(m.state_dict()) > 0
+                                and hasattr(m, "global_name")
+                                and m.global_name not in tied_weights_layers
+                                and not check_to_quantized(m)
+                            ):
+                                set_module(self.model, m.global_name, copy.deepcopy(m))
+                                self.shard_writer.write(name=m.global_name)
+                                get_module(self.model, m.global_name).to("meta")
+                                m.to("meta")
+                        # Write at block scope for any remaining params/buffers.
+                        self.shard_writer.write(name=block_name)
+                        block.to("meta")
+                    else:
+                        self.parallel_execution.offload_block(block)
+                        self.shard_writer.write(block, name=block_name)
                 else:
                     self.parallel_execution.offload_block(block)
                     if self.compress_context.low_cpu_mem_usage:
@@ -1106,35 +1110,37 @@ class CompressionOrchestrator(BaseOrchestrator):
         if envs.AR_RESUME_DIR:
             if not self.compress_context.is_immediate_saving and not self.compress_context.low_cpu_mem_usage:
                 logger.warning(
-                    "AR_RESUME_DIR is set but neither immediate saving nor low_cpu_mem_usage is active. "
-                    "Pass low_cpu_mem_usage=True (or a format= to quantize_and_save) for resumability."
+                    "AR_RESUME_DIR is set but neither immediate saving nor low_cpu_mem_usage is active; "
+                    "ignoring AR_RESUME_DIR for this run. "
+                    "Pass low_cpu_mem_usage=True (or export via quantize_and_save) for resumability."
                 )
-            from auto_round.utils.resume import ResumeState, compute_run_signature, layer_config_fingerprint
+            else:
+                from auto_round.utils.resume import ResumeState, compute_run_signature, layer_config_fingerprint
 
-            model_dir = getattr(self.model_context, "disk_stream_model_dir", None) or getattr(
-                getattr(self.model_context.model, "config", None), "_name_or_path", None
-            )
-            dataset_desc = str(getattr(self, "dataset", None))
-            # Include resolved per-layer bits: str(self.scheme) is bits-blind
-            # for AutoScheme runs with different allocations.
-            scheme_desc = (
-                str(self.scheme)
-                + "|"
-                + layer_config_fingerprint(getattr(getattr(self, "quantizer", None), "layer_config", None))
-            )
-            resume_states = []
-            for group_idx, block_names in enumerate(all_blocks):
-                sig = compute_run_signature(
-                    model_dir,
-                    scheme_desc,
-                    dataset_desc,
-                    self.calibration_context.nsamples,
-                    self.calibration_context.seqlen,
-                    block_names,
+                model_dir = getattr(self.model_context, "disk_stream_model_dir", None) or getattr(
+                    getattr(self.model_context.model, "config", None), "_name_or_path", None
                 )
-                resume_states.append(
-                    ResumeState(os.path.join(envs.AR_RESUME_DIR, f"group_{group_idx}"), sig, block_names)
+                dataset_desc = str(getattr(self, "dataset", None))
+                # Include resolved per-layer bits: str(self.scheme) is bits-blind
+                # for AutoScheme runs with different allocations.
+                scheme_desc = (
+                    str(self.scheme)
+                    + "|"
+                    + layer_config_fingerprint(getattr(getattr(self, "quantizer", None), "layer_config", None))
                 )
+                resume_states = []
+                for group_idx, block_names in enumerate(all_blocks):
+                    sig = compute_run_signature(
+                        model_dir,
+                        scheme_desc,
+                        dataset_desc,
+                        self.calibration_context.nsamples,
+                        self.calibration_context.seqlen,
+                        block_names,
+                    )
+                    resume_states.append(
+                        ResumeState(os.path.join(envs.AR_RESUME_DIR, f"group_{group_idx}"), sig, block_names)
+                    )
 
         for group_idx, block_names in enumerate(all_blocks):
             inputs = all_inputs.pop(block_names[0])
@@ -1148,11 +1154,12 @@ class CompressionOrchestrator(BaseOrchestrator):
                     logger.warning("AR_RESUME_DIR is set but nblocks != 1; restarting this group from block 0.")
                     resume_state = None
                 else:
-                    resume_name = block_names[resume_state.resume_index]
-                    # Re-source position/mask metadata, but load the exact chained
-                    # hidden states rather than deriving them from this cache.
-                    if resume_name in all_inputs:
-                        inputs = all_inputs.pop(resume_name)
+                    if resume_state.resume_index < len(block_names):
+                        resume_name = block_names[resume_state.resume_index]
+                        # Re-source position/mask metadata, but load the exact chained
+                        # hidden states rather than deriving them from this cache.
+                        if resume_name in all_inputs:
+                            inputs = all_inputs.pop(resume_name)
                     q_inputs = resume_state.load_q_input()
                     resume_input_ids = resume_state.load_input_ids()
                     if resume_input_ids is None:
@@ -1163,6 +1170,8 @@ class CompressionOrchestrator(BaseOrchestrator):
                         resume_state = None
                     else:
                         pbar.update(resume_state.resume_index)
+                        if resume_state.resume_index >= len(block_names) and getattr(self, "_tail_fed_layers", None):
+                            self._lm_head_chain_tail = (q_inputs, resume_input_ids)
             self._quantize_blocks(
                 self.model_context.model,
                 inputs,

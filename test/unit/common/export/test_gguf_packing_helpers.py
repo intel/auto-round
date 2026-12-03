@@ -122,6 +122,59 @@ class TestGgmlQuantChunking:
         np.testing.assert_array_equal(out, ref)
         assert clear_mock.call_count == 16
 
+    def test_split_path_never_transfers_full_tensor_at_once(self, weight):
+        bf16_weight = weight.to(torch.bfloat16)
+        orig_to = torch.Tensor.to
+        moved_numels = []
+
+        def tracking_to(tensor, *args, **kwargs):
+            # Record sizes of calls that explicitly pass a target device
+            target_dev = kwargs.get("device")
+            if target_dev is None and args and isinstance(args[0], (str, torch.device)):
+                target_dev = args[0]
+            if target_dev is not None and str(target_dev) == "cuda:0":
+                moved_numels.append(tensor.numel())
+                # Redirect to cpu so this unit test runs without requiring a GPU
+                new_args = tuple("cpu" if i == 0 and a == target_dev else a for i, a in enumerate(args))
+                if "device" in kwargs:
+                    kwargs = {**kwargs, "device": "cpu"}
+                return orig_to(tensor, *new_args, **kwargs)
+            return orig_to(tensor, *args, **kwargs)
+
+        ref = ggml_quant(bf16_weight.clone(), "q2_k", device="cpu", original=True)
+        with (
+            patch.object(packing, "_LARGE_TENSOR_BYTES_THRESHOLD", 1),
+            patch.object(packing, "clear_memory"),
+            patch.object(torch.Tensor, "to", new=tracking_to),
+        ):
+            out = ggml_quant(bf16_weight.clone(), "q2_k", device="cuda:0", original=True)
+
+        np.testing.assert_array_equal(out, ref)
+        assert moved_numels, "expected chunk transfers to target device"
+        assert max(moved_numels) < bf16_weight.numel()
+
+    def test_ggml_quant_falls_back_to_cpu_when_device_transfer_ooms(self, weight):
+        bf16_weight = weight.to(torch.bfloat16)
+        orig_to = torch.Tensor.to
+
+        def oom_on_accelerator(tensor, *args, **kwargs):
+            target_dev = kwargs.get("device")
+            if target_dev is None and args and isinstance(args[0], (str, torch.device)):
+                target_dev = args[0]
+            if target_dev is not None and not str(target_dev).startswith("cpu"):
+                raise torch.OutOfMemoryError("XPU out of memory. Tried to allocate 4.74 GiB")
+            return orig_to(tensor, *args, **kwargs)
+
+        ref = ggml_quant(bf16_weight.clone(), "q2_k", imatrix=torch.ones(512), device="cpu", original=True)
+        with (
+            patch.object(packing, "clear_memory") as clear_mock,
+            patch.object(torch.Tensor, "to", new=oom_on_accelerator),
+        ):
+            out = ggml_quant(bf16_weight.clone(), "q2_k", imatrix=torch.ones(512), device="xpu:0", original=True)
+
+        np.testing.assert_array_equal(out, ref)
+        assert clear_mock.called
+
     def test_core_falls_back_to_cpu_on_oom(self):
         calls = []
 

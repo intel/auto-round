@@ -108,12 +108,31 @@ def _maybe_split_fused_expert_keys(state_dict: dict, module: torch.nn.Module) ->
     return state_dict
 
 
+_EXTRA_QUANT_TENSOR_ATTRS = (
+    "scale",
+    "zp",
+    "w_d_scale",
+    "w_d_wmin",
+    "w_wmin",
+    "imatrix",
+    "weight_global_scale",
+    "input_global_scale",
+    "act_max",
+)
+_EXTRA_ATTR_KEY_PREFIX = "__ar_extra_attr__."
+
+
 def _load_state_dict_into_module(state_dict: dict, module: torch.nn.Module) -> None:
     """Assign every key in *state_dict* to the corresponding sub-module.
 
     Handles cleared parameters (empty tensors) and wrapper objects that store
     the original layer in an ``orig_layer`` attribute.
     """
+    extra_attrs = {
+        key[len(_EXTRA_ATTR_KEY_PREFIX) :]: state_dict.pop(key)
+        for key in list(state_dict.keys())
+        if key.startswith(_EXTRA_ATTR_KEY_PREFIX)
+    }
     state_dict = _maybe_split_fused_expert_keys(state_dict, module)
     for name, param in state_dict.items():
         parts = name.split(".")
@@ -140,7 +159,18 @@ def _load_state_dict_into_module(state_dict: dict, module: torch.nn.Module) -> N
                 setattr(target, param_name, torch.nn.Parameter(param, requires_grad=old_param.requires_grad))
             else:
                 setattr(target, param_name, param)
-    del state_dict
+    for rel_name, tensor in extra_attrs.items():
+        parts = rel_name.split(".")
+        target = module
+        try:
+            for part in parts[:-1]:
+                target = getattr(target, part)
+        except AttributeError:
+            continue
+        if hasattr(target, "orig_layer"):
+            target = target.orig_layer
+        setattr(target, parts[-1], tensor)
+    del state_dict, extra_attrs
 
 
 def _clear_module_weights(
@@ -183,6 +213,12 @@ def _clear_module_weights(
             if restorable_params is not None and name not in restorable_params:
                 continue
             module.register_buffer(name, torch.empty(0, dtype=buf.dtype, device="cpu"))
+        if restorable_params is None:
+            for attr in _EXTRA_QUANT_TENSOR_ATTRS:
+                if attr in module._parameters or attr in module._buffers:
+                    continue
+                if isinstance(getattr(module, attr, None), torch.Tensor):
+                    setattr(module, attr, None)
 
 
 # =====================================================================
@@ -385,6 +421,7 @@ class OffloadManager:
         cache_numel: bool = False,
         retain_saved_entries: bool = False,
         model_revision: str | None = None,
+        offload_dir: str | None = None,
     ):
         from auto_round import envs
 
@@ -398,6 +435,7 @@ class OffloadManager:
         self.cache_numel = cache_numel
         self._prefix = offload_dir_prefix
         self.retain_saved_entries = retain_saved_entries
+        self._explicit_offload_dir = offload_dir
 
         # Disk state (offload mode)
         self._tempdir: str | None = None
@@ -428,7 +466,7 @@ class OffloadManager:
 
     def __del__(self):
         try:
-            self.cleanup(_skip_reload=True)
+            self.cleanup(_skip_reload=True, _from_del=True)
         except Exception:
             pass
 
@@ -797,7 +835,7 @@ class OffloadManager:
         self._current_loaded = None
         self._last_loaded = None
 
-    def cleanup(self, _skip_reload: bool = False) -> None:
+    def cleanup(self, _skip_reload: bool = False, _from_del: bool = False) -> None:
         """Reload remaining modules and remove temp files.
 
         Normally this is called automatically -- ``reload`` deletes each
@@ -805,6 +843,8 @@ class OffloadManager:
         Explicit calls are usually unnecessary; the context-manager exit
         and ``__del__`` use this as a fallback.
         """
+        from auto_round import envs
+
         self._remove_hooks()
         # Auto-reload offloaded modules if we still have a model reference
         if not _skip_reload and self._model_ref is not None and self._saved:
@@ -812,7 +852,10 @@ class OffloadManager:
                 self.reload(self._model_ref)
             except Exception as e:
                 logger.warning(f"OffloadManager: auto-reload during cleanup failed: {e}")
-        self._cleanup_tempdir()
+        # Under AR_RESUME_DIR, process exit / GC after a crash must leave the
+        # deterministic resume directory intact for the next process to adopt.
+        if not (_from_del and envs.AR_RESUME_DIR):
+            self._cleanup_tempdir()
         self._saved = {}
         self._current_loaded = None
         self._module_names = []
@@ -858,25 +901,29 @@ class OffloadManager:
         if self._tempdir is None:
             from auto_round import envs
 
-            base_dir = os.path.join(envs.AR_WORK_SPACE, "offload")
-            os.makedirs(base_dir, exist_ok=True)
-            if envs.AR_RESUME_DIR:
-                # A fresh tempfile.mkdtemp()
-                # directory is unique to this process and can never be found
-                # again by a resumed run in a new process -- that's the whole
-                # reason bare in-memory .quantize() (no format=) resumability
-                # didn't actually work: ResumeState correctly skipped
-                # re-tuning already-done blocks, but their quantized weights,
-                # offloaded here, were unreachable from the resumed process,
-                # leaving those blocks on meta in the returned model. Use a
-                # stable, deterministic path instead whenever AR_RESUME_DIR is
-                # set, so a resumed process's OffloadManager can find (see
-                # _reload()'s discovery check below) and reuse what a prior
-                # crashed process already saved here.
-                self._tempdir = os.path.join(base_dir, f"{self._prefix}_resume")
-                os.makedirs(self._tempdir, exist_ok=True)
+            if self._explicit_offload_dir is not None:
+                os.makedirs(self._explicit_offload_dir, exist_ok=True)
+                self._tempdir = self._explicit_offload_dir
             else:
-                self._tempdir = tempfile.mkdtemp(prefix=f"{self._prefix}_", dir=base_dir)
+                base_dir = os.path.join(envs.AR_WORK_SPACE, "offload")
+                os.makedirs(base_dir, exist_ok=True)
+                if envs.AR_RESUME_DIR:
+                    # A fresh tempfile.mkdtemp()
+                    # directory is unique to this process and can never be found
+                    # again by a resumed run in a new process -- that's the whole
+                    # reason bare in-memory .quantize() (no format=) resumability
+                    # didn't actually work: ResumeState correctly skipped
+                    # re-tuning already-done blocks, but their quantized weights,
+                    # offloaded here, were unreachable from the resumed process,
+                    # leaving those blocks on meta in the returned model. Use a
+                    # stable, deterministic path instead whenever AR_RESUME_DIR is
+                    # set, so a resumed process's OffloadManager can find (see
+                    # _reload()'s discovery check below) and reuse what a prior
+                    # crashed process already saved here.
+                    self._tempdir = os.path.join(base_dir, f"{self._prefix}_resume")
+                    os.makedirs(self._tempdir, exist_ok=True)
+                else:
+                    self._tempdir = tempfile.mkdtemp(prefix=f"{self._prefix}_", dir=base_dir)
             logger.info(f"OffloadManager ({self._prefix}): tempdir = {self._tempdir}")
         return self._tempdir
 
@@ -884,6 +931,7 @@ class OffloadManager:
         tmpdir = self._ensure_dir()
         safe_name = name.replace(".", "_")
         save_path = os.path.join(tmpdir, f"{safe_name}.safetensors")
+        tmp_path = None
         try:
             from safetensors.torch import save_file as safe_save_file
 
@@ -894,6 +942,19 @@ class OffloadManager:
                 for k, v in module.state_dict().items()
                 if isinstance(v, torch.Tensor) and v.device.type != "meta"
             }
+            for sub_name, sub_mod in module.named_modules():
+                target = sub_mod.orig_layer if hasattr(sub_mod, "orig_layer") else sub_mod
+                for attr in _EXTRA_QUANT_TENSOR_ATTRS:
+                    if attr in target._parameters or attr in target._buffers:
+                        continue
+                    val = getattr(target, attr, None)
+                    if isinstance(val, torch.Tensor) and val.device.type != "meta" and val.numel() > 0:
+                        key = (
+                            f"{_EXTRA_ATTR_KEY_PREFIX}{sub_name}.{attr}"
+                            if sub_name
+                            else f"{_EXTRA_ATTR_KEY_PREFIX}{attr}"
+                        )
+                        state_dict[key] = val.detach().cpu().contiguous()
             if not state_dict:
                 # Nothing real to save -- the
                 # module was still on meta (e.g. the model started as a meta
@@ -903,10 +964,19 @@ class OffloadManager:
                 # the original checkpoint (see _reload), not silently load an
                 # empty file and leave the block on meta.
                 return
-            safe_save_file(state_dict, save_path)
+            fd, tmp_path = tempfile.mkstemp(dir=tmpdir, prefix=f".tmp_{safe_name}_", suffix=".safetensors")
+            os.close(fd)
+            safe_save_file(state_dict, tmp_path)
+            os.replace(tmp_path, save_path)
+            tmp_path = None
             self._saved[name] = {"save_path": save_path}
             del state_dict
         except Exception as e:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
             # Keeping the module resident in memory after a failed save (e.g. disk
             # quota exceeded) silently increases memory pressure and can lead to a
             # confusing OOM later on, so fail fast instead.

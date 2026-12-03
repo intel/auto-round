@@ -405,3 +405,86 @@ class TestBuildWeightMap:
         index_path.write_text(json.dumps({"weight_map": weight_map}))
 
         assert _build_weight_map(str(tmp_path)) == weight_map
+
+
+class TestOffloadQuantExtraAttrsAndCustomDir:
+    def test_offload_and_reload_preserves_extra_quant_tensor_attrs(self, tmp_path):
+        from auto_round.utils.offload import OffloadManager
+
+        class TinyBlock(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.q_proj = nn.Linear(8, 8, bias=False)
+
+        class TinyModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed_tokens = nn.Embedding(16, 8)
+                self.layers = nn.ModuleList([TinyBlock()])
+
+        model = TinyModel()
+        orig_q_weight = model.layers[0].q_proj.weight.detach().clone()
+        orig_emb_weight = model.embed_tokens.weight.detach().clone()
+
+        # Attach GGUF / quantization attributes via plain setattr (not buffers)
+        q_proj = model.layers[0].q_proj
+        q_proj.scale = torch.linspace(0.1, 0.8, 8, dtype=torch.float32).reshape(8, 1)
+        q_proj.zp = torch.zeros(8, 1, dtype=torch.float32)
+        q_proj.w_d_scale = torch.tensor([[0.5]], dtype=torch.float32)
+        q_proj.w_d_wmin = torch.tensor([[0.25]], dtype=torch.float32)
+        q_proj.w_wmin = torch.full((8, 1), -0.1, dtype=torch.float32)
+        q_proj.imatrix = torch.arange(8, dtype=torch.float32)
+        model.embed_tokens.scale = torch.ones(16, 1, dtype=torch.float32) * 0.2
+
+        staging_dir = tmp_path / "custom_staging"
+        mgr = OffloadManager(mode="offload", offload_dir=str(staging_dir))
+        mgr.offload(model, "layers.0")
+        mgr.offload(model, "embed_tokens")
+
+        assert (staging_dir / "layers_0.safetensors").is_file()
+        assert (staging_dir / "embed_tokens.safetensors").is_file()
+        assert q_proj.weight.numel() == 0
+        assert q_proj.scale is None
+        assert q_proj.w_d_scale is None
+        assert q_proj.imatrix is None
+        assert model.embed_tokens.scale is None
+
+        mgr.reload(model, "layers.0")
+        mgr.reload(model, "embed_tokens")
+
+        torch.testing.assert_close(q_proj.weight, orig_q_weight)
+        torch.testing.assert_close(model.embed_tokens.weight, orig_emb_weight)
+        torch.testing.assert_close(q_proj.scale, torch.linspace(0.1, 0.8, 8).reshape(8, 1))
+        torch.testing.assert_close(q_proj.zp, torch.zeros(8, 1))
+        torch.testing.assert_close(q_proj.w_d_scale, torch.tensor([[0.5]]))
+        torch.testing.assert_close(q_proj.w_d_wmin, torch.tensor([[0.25]]))
+        torch.testing.assert_close(q_proj.w_wmin, torch.full((8, 1), -0.1))
+        torch.testing.assert_close(q_proj.imatrix, torch.arange(8, dtype=torch.float32))
+        torch.testing.assert_close(model.embed_tokens.scale, torch.ones(16, 1) * 0.2)
+
+    def test_gc_does_not_delete_resume_offload_files(self, tmp_path, monkeypatch):
+        import gc
+
+        from auto_round import envs
+        from auto_round.utils.offload import OffloadManager
+
+        monkeypatch.setattr(envs, "AR_WORK_SPACE", str(tmp_path / "ws"))
+        monkeypatch.setattr(envs, "AR_RESUME_DIR", str(tmp_path / "resume"))
+
+        model = nn.Sequential(nn.Linear(4, 4))
+        mgr = OffloadManager(mode="offload", offload_dir_prefix="compressor")
+        mgr.offload(model, "0")
+        saved_file = tmp_path / "ws" / "offload" / "compressor_resume" / "0.safetensors"
+        assert saved_file.is_file()
+
+        # Simulate crash unwind / GC of the first process's OffloadManager
+        del mgr
+        gc.collect()
+        assert saved_file.is_file(), "__del__ must not wipe resume offload files needed by the next process"
+
+        # A fresh process's OffloadManager can discover, reload, and explicitly clean up
+        mgr2 = OffloadManager(mode="offload", offload_dir_prefix="compressor")
+        mgr2.reload(model, "0")
+        assert model[0].weight.numel() == 16
+        mgr2.cleanup()
+        assert not saved_file.exists()

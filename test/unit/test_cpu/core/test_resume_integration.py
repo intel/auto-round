@@ -23,6 +23,7 @@ import os
 from unittest import mock
 
 import pytest
+import torch
 
 from auto_round import AutoRound
 from auto_round.utils.resume import ResumeState
@@ -89,3 +90,105 @@ class TestResumeIntegration:
         quantized_layers = {name for name, cfg in layer_config.items() if "bits" in cfg}
         assert any(name.startswith("model.decoder.layers.0.") for name in quantized_layers)
         assert any(name.startswith("model.decoder.layers.1.") for name in quantized_layers)
+
+    def test_resume_after_all_blocks_completed_crashed_in_export(self, tiny_opt_model_path, dataloader, tmp_path):
+        from transformers import AutoTokenizer, Qwen2Config, Qwen2ForCausalLM
+
+        # Build a 3 MB untied 2-layer Qwen2 in tmp_path so quant_lm_head=True
+        # also exercises restoring _lm_head_chain_tail when all blocks skip.
+        untied_model_dir = str(tmp_path / "tiny_untied_qwen2")
+        cfg = Qwen2Config(
+            vocab_size=512,
+            hidden_size=256,
+            intermediate_size=512,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            tie_word_embeddings=False,
+        )
+        Qwen2ForCausalLM(cfg).to(torch.bfloat16).save_pretrained(untied_model_dir)
+        AutoTokenizer.from_pretrained(tiny_opt_model_path).save_pretrained(untied_model_dir)
+
+        resume_dir = str(tmp_path / "resume_export_crash")
+        out_dir = str(tmp_path / "out")
+        os.environ["AR_RESUME_DIR"] = resume_dir
+
+        ar1 = AutoRound(
+            model=untied_model_dir,
+            scheme="W4A16",
+            iters=1,
+            nsamples=2,
+            seqlen=10,
+            dataset=dataloader,
+            quant_lm_head=True,
+        )
+        with (
+            mock.patch.object(ar1, "save_quantized", side_effect=RuntimeError("simulated export crash")),
+            pytest.raises(RuntimeError, match="simulated export crash"),
+        ):
+            ar1.quantize_and_save(output_dir=out_dir, format="auto_round")
+
+        manifest = tmp_path / "resume_export_crash" / "group_0" / "resume_manifest.json"
+        assert manifest.is_file(), "manifest must remain until save_quantized succeeds"
+
+        original_mark_block_done = ResumeState.mark_block_done
+        retuned_blocks = []
+
+        def track_block(self, block_name, q_input, input_ids):
+            original_mark_block_done(self, block_name, q_input, input_ids)
+            retuned_blocks.append(block_name)
+
+        with mock.patch.object(ResumeState, "mark_block_done", track_block):
+            ar2 = AutoRound(
+                model=untied_model_dir,
+                scheme="W4A16",
+                iters=1,
+                nsamples=2,
+                seqlen=10,
+                dataset=dataloader,
+                quant_lm_head=True,
+            )
+            _, folders = ar2.quantize_and_save(output_dir=out_dir, format="auto_round")
+
+        assert retuned_blocks == []
+        assert os.path.isdir(folders)
+        assert not manifest.exists(), "manifest must be cleared once save_quantized succeeds"
+
+    def test_resume_dir_warns_and_skips_manifest_when_persistence_inactive(
+        self, tiny_opt_model_path, dataloader, tmp_path
+    ):
+        import auto_round.compressors.orchestrator as orch_mod
+
+        resume_dir = tmp_path / "resume_inactive"
+        os.environ["AR_RESUME_DIR"] = str(resume_dir)
+
+        ar = AutoRound(
+            model=tiny_opt_model_path,
+            scheme="W4A16",
+            iters=1,
+            nsamples=2,
+            seqlen=10,
+            dataset=dataloader,
+            low_cpu_mem_usage=False,
+        )
+        ar.post_init()
+        orig_compress_block = ar.alg_composer.compress_block
+        seen_blocks = []
+
+        def abort_on_second_block(*args, **kwargs):
+            seen_blocks.append(1)
+            if len(seen_blocks) == 2:
+                raise RuntimeError("abort after first block completed")
+            return orig_compress_block(*args, **kwargs)
+
+        with (
+            mock.patch.object(orch_mod.logger, "warning", wraps=orch_mod.logger.warning) as warn_spy,
+            mock.patch.object(ar.alg_composer, "compress_block", side_effect=abort_on_second_block),
+            pytest.raises(RuntimeError, match="abort after first block completed"),
+        ):
+            ar.quantize()
+
+        warn_msgs = " ".join(str(call.args[0]) for call in warn_spy.call_args_list if call.args)
+        assert "neither immediate saving nor low_cpu_mem_usage is active" in warn_msgs
+        assert not (resume_dir / "group_0" / "resume_manifest.json").exists()
+        assert not resume_dir.exists()
