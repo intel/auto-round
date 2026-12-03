@@ -44,6 +44,18 @@ Low-bit weight-only linear for LLM inference. Both CPU and XPU are supported.
 
 > **W4A8 / W2A8 Rescale (QQQ-style)** — On XPU, ARK supports \~[QQQ](https://github.com/HandH1998/QQQ)-style compute: low-bit weights (INT2/INT4) are re-scaled to INT8 and computed via INT8 GEMM, avoiding FP16 dequantization for better throughput. Enabled automatically via environment variable `ARK_AUTO_S8`; see [xpu_wrapper.hpp](auto_round_kernel/wrapper/include/xpu_wrapper.hpp).
 
+**Dense W4A16 on XPU (SYCL TLA)**
+
+K64 split-K4 for `M=1` is **enabled by default**. A call takes the split-K4 route when all of these hold: `N <= 65536` and `N % 128 == 0`, `K` splits into four equal slices aligned to group boundaries (`K % (4*max(64, blocksize)) == 0`), and the packed weight exceeds 8 MiB (`K*N > 16 * 1024 * 1024` INT4 elements). Set `ARK_WOQ_S4_DPAS_SPLIT_K4_M1=0` to explicitly fall back to GEMV.
+
+The split-K4 route supports power-of-two group sizes from `32` through `4096`, the same range as the `M>1` dense S4 DPAS route. It also requires symmetric INT4 weights, FP16 kernel I/O, group-major FP16 scales, and an in-order queue outside graph recording. It reuses 1 MiB of FP32 scratch per queue (`4 x 65536` floats), adds optional bias once after summing the four FP32 partials, and then converts to FP16. Split-K changes the accumulation order, so results need not match unsplit DPAS bitwise.
+
+Single-row calls that do not meet these requirements fall back to GEMV. Weight packing and dtype conversion are unchanged. The split-K4 selector checks the kernel dtype, so BF16 inputs already converted to FP16 can also select split-K4. The 8 MiB packed-weight threshold keeps small calls on GEMV, where kernel launch and scratch overhead can outweigh the split-K4 benefit.
+
+**Dense W4A16 on XPU (SYCL TLA), `M=2..8`**
+
+The same K64 split-K4 route is available for small batch sizes `M=2..8`. It is **off by default**; set `ARK_WOQ_S4_DPAS_MGT1=split4` to enable it. The structural rule is the same as the `M=1` route (`N <= 65536`, `N % 128 == 0`, `K % (4*max(64, blocksize)) == 0`, packed weight > 8 MiB, symmetric INT4, FP16 I/O, group-major FP16 scales, power-of-two group size, in-order queue outside graph recording). `M<=4` rides the m4 tile (extra rows predicated off); `M=5..8` the m8 tile. Scratch is sized `4 * M * N` FP32 floats (2 MiB for `M<=4`, 4 MiB for `M=5..8` at `N=65536`). When disabled (the default), `M>1` keeps the existing K32-unsplit dense S4 DPAS route. On a single `0x674f` (Xe3) GPU, split-K4 measured a 1.32–1.37x median speedup over the K32-unsplit baseline at group size 128 across `M=2..8`, peaking at ~3.1x on 16384x2048. See [`pr2676-repro/PERFORMANCE.md`](pr2676-repro/PERFORMANCE.md) for the full sweep.
+
 ### Supported Data Types
 
 #### CPU
