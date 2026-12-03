@@ -308,7 +308,7 @@ ar.quantize_and_save(output_dir="./qmodel", format="auto_round")
 --dataset 'HuggingFaceH4/ultrachat_200k:apply_chat_template=true:ratio=0.75,nvidia/OpenCodeInstruct:ratio=0.25'
 ```
 
-每个数据集都必须指定 `ratio`，取值在 0 到 1 之间且总和为 1，不能与 `num` 混用。
+每个数据集都必须指定 `ratio`，取值在 0 到 1 之间，总和与 1 的绝对误差须小于 `1e-3`，不能与 `num` 混用。通过校验的比例会先归一化，再用于分配样本。
 样本数随 `nsamples` 缩放：128 个样本对应 96/32。数量不能整除时，采用最大余数法分配，保持总数不变。
 比例针对有效校准序列数，而非 token 数；过滤后样本不足会报错。
 Python 的 `dataset` 参数同样支持上述字符串，或使用设置了 `ratio` 的 `CalibDataset` 对象列表。
@@ -382,7 +382,7 @@ ar.quantize_and_save()
 
 **该功能仍在实验阶段**
 
-默认情况下，AutoRound 只会量化 VLM 的文本模块，并默认采用 `NeelNanda/pile-10k`​ 作为标定数据集。若需量化整个模型，可设置 `quant_nontext_module = True` （但目前为止该功能的适用范围仍较为有限）。更多信息请参考 [readme](auto_round/compressors/mllm/README.md)
+默认情况下，AutoRound 只量化 VLM 的文本模块。权重量化精度为 4 bit 及以上、未指定 `dataset` 且 `quant_nontext_module=False` 时，默认使用 75% UltraChat（应用模型的 chat template）+ 25% OpenCode；若 tokenizer 没有可用的 chat template，则回退到 `NeelNanda/pile-10k`。W2/W3 和完整多模态量化保留原默认方案。若要量化整个模型，可设置 `quant_nontext_module=True`，但目前该功能的适用范围仍较有限。更多信息请参考 [readme](auto_round/compressors/mllm/README.md)。
 
 ```python
 from auto_round import AutoRound

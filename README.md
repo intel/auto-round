@@ -293,7 +293,7 @@ Proportional sampling supports two or more calibration datasets. For example:
 --dataset 'HuggingFaceH4/ultrachat_200k:apply_chat_template=true:ratio=0.75,nvidia/OpenCodeInstruct:ratio=0.25'
 ```
 
-Specify `ratio` for every dataset, with values between 0 and 1 summing to 1; do not mix `ratio` and `num`.
+Specify `ratio` for every dataset, with values between 0 and 1 and a total differing from 1 by less than `1e-3`; do not mix `ratio` and `num`. Accepted ratios are normalized before allocating samples.
 Counts scale with `nsamples`: 128 samples use 96/32. Fractional counts use largest-remainder rounding to preserve the total.
 Ratios apply to usable calibration sequences, not token counts; insufficient samples after filtering raise an error.
 The Python `dataset` parameter accepts the same string, or a list of `CalibDataset` objects with `ratio` set.
@@ -365,9 +365,7 @@ ar.quantize_and_save()
 
 **This feature is experimental and may be subject to changes**.
 
-By default, AutoRound only quantize the text module of VLMs and uses `NeelNanda/pile-10k` for calibration. To
-quantize the entire model, you can enable `quant_nontext_module` by setting it to True, though support for this feature
-is limited. For more information, please refer to the AutoRound [readme](auto_round/compressors/mllm/README.md).
+By default, AutoRound quantizes only the text modules of VLMs. For weight quantization at 4 bits and above, when `dataset` is omitted and `quant_nontext_module=False`, it uses 75% UltraChat with the model's chat template and 25% OpenCode. If the tokenizer has no usable chat template, it falls back to `NeelNanda/pile-10k`. W2/W3 and full multimodal quantization retain their previous defaults. To quantize the entire model, enable `quant_nontext_module=True`; support for this feature is limited. For more information, please refer to the AutoRound [readme](auto_round/compressors/mllm/README.md).
 
 ```python
 from auto_round import AutoRound

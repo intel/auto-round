@@ -151,7 +151,7 @@ def get_default_calibration_dataset(tokenizer):
         if not isinstance(rendered, str) or not rendered.strip():
             raise ValueError("The tokenizer did not render a chat conversation.")
     except Exception:
-        logger.info("Tokenizer has no usable chat template; using NeelNanda/pile-10k for calibration.")
+        logger.info("Using NeelNanda/pile-10k for calibration because the tokenizer has no usable chat template.")
         return "NeelNanda/pile-10k"
     return "HuggingFaceH4/ultrachat_200k:apply_chat_template=true:ratio=0.75," "nvidia/OpenCodeInstruct:ratio=0.25"
 
@@ -1881,11 +1881,12 @@ def _get_dataset_impl(
         if any("ratio" not in spec or spec["num"] is not None for spec in specs):
             raise ValueError("Specify ratio for every dataset, without mixing ratio and num.")
         ratios = [Fraction(str(spec["ratio"])) for spec in specs]
-        if any(ratio < 0 or ratio > 1 for ratio in ratios) or sum(ratios) != 1:
-            raise ValueError("Dataset ratios must be between 0 and 1 and sum to 1.")
+        ratio_sum = sum(ratios)
+        if any(ratio < 0 or ratio > 1 for ratio in ratios) or abs(ratio_sum - 1) >= Fraction("0.001"):
+            raise ValueError("Dataset ratios must be between 0 and 1 and sum to 1 within a tolerance of 1e-3.")
         if nsamples <= 0:
             raise ValueError("nsamples must be positive when using dataset ratios.")
-        quotas = [nsamples * ratio for ratio in ratios]
+        quotas = [nsamples * ratio / ratio_sum for ratio in ratios]
         counts = [int(quota) for quota in quotas]
         order = sorted(range(len(counts)), key=lambda index: (-(quotas[index] - counts[index]), index))
         for index in order[: nsamples - sum(counts)]:
