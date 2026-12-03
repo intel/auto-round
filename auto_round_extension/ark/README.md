@@ -208,7 +208,104 @@ The patching logic (in [`auto_round_kernel/torch_sdpa_patch.py`](auto_round_kern
 | quant_block_size | N/A | 1 (per-token) or ≥32 |
 
 ---
+## 4. NUMA-aware TP / GEMV (CPU)
 
+Multi-socket CPUs (SNC / multi-socket servers) can run large GEMM/GEMV kernels
+tensor-parallel across NUMA nodes: every weight byte is read from node-local
+DRAM, so aggregate bandwidth scales with the number of sockets instead of
+being capped by one node's memory-controller bandwidth. This is the same
+pattern as classical LLM tensor parallelism (TP) in an inference server, but
+executed by a single CPU process.
+
+Two split modes, driven by one `split_m` flag:
+
+| Mode | Split dim | Shared operand | `split_m` |
+|------|:---------:|:--------------:|:---------:|
+| Row-parallel | M (A rows, C rows) | B (weights), node 0 | `true` |
+| Column-parallel / TP | N (B columns, C columns) | A (activations), node 0 | `false` |
+
+With **N-split** (`split_m=false`) each node owns a slice of weight columns and
+the corresponding C columns and never reads B across NUMA; the small activation
+is the only shared read. An optional **cloneA** variant replicates A locally on
+every node, giving zero cross-node traffic for A/B/C. The `int4 kblock WOQ`
+GEMV path (`bench_gemv_dram_tp.cpp`) is fully N-split: per-node B shards +
+per-node C + per-node cloned & quantized A → zero UPI, DRAM-cold steady state.
+
+### API (C++)
+
+The NUMA segmentation / allocation / dispatch lives in `bestla`:
+
+| Symbol | File | Role |
+|--------|------|------|
+| `device::NumaSegments` / `compute_numa_segments(total, step, thread_nodes)` | `bestla_device.h` | Split M (step=MTILE) or N (step=NTILE) across the nodes the pooled threads run on; first-see order of OS node ids |
+| `device::NumaAllocator<SplitT, SharedT, CType>::allocate(...)` | `bestla_numa.h` | NUMA-local buffers for the split operand + C + shared operand (`numa_alloc_onnode` via dlopen'd `libnuma.so.1`) |
+| `SchedulerBase::set_numa(thread_nodes, split_m, resolved)` | `bestla_parallel.h` | Per-node sub-schedulers (ThreadProblem::node / thread_seg_ / thread_ordinal_), compressed-indexed so node ids need not be 0/1/2 |
+| `parallel::GemmRun<Parallel, Launcher>(args, th, split_m)` | `bestla_parallel.h` | Dispatch; activates TP only when `args.node_params != nullptr` |
+| `parallel::GemmRunWithA<Parallel, Launcher>(args, th, split_m)` | `bestla_parallel.h` | Prologue-A quantize + dispatch; `split_m=false` is the int4 kblock WOQ path |
+| `IThreading::get_thread_numa_node(t)` | `bestla_parallel.h` | Per-thread OS NUMA node (StdThreading pins workers and maps exactly; OMP reads affinity) |
+
+The per-node operand layout (the `node_params` array) is what enables the TP
+scheduler; when the array is null the plain single-node scheduler is unchanged.
+
+### Reference driver & Python wrapper
+
+The committed C++ driver is [`bestla/ut/bench_numa_integrated.cpp`] (GEMM M/N/N+cloneA)
+and [`bestla/ut/bench_gemv_dram_tp.cpp`] (int4 kblock WOQ N-split); both verify
+against a single-thread full M×N reference. The Python wrapper builds each from
+the committed source (no prebuilt binary needed) and parses correctness + perf:
+
+| Example | Driver | Split | Verified |
+|---------|--------|-------|:--------:|
+| [`examples/example_tp_gemm.py`](examples/example_tp_gemm.py) | `bench_numa_integrated.cpp` | M / N / N+cloneA | AMX BF16 32×32, AMX INT8 64×16 |
+| [`examples/example_tp_woq.py`](examples/example_tp_woq.py) | `bench_gemv_dram_tp.cpp` | N-split (column-parallel TP) | int4 kblock, m=1/2/4, `S4_CLIP`, `bs=128` |
+
+```bash
+cd /path/to/auto_round_extension/ark
+python examples/example_tp_gemm.py        # bf16/int8 GEMM M/N/N+cloneA
+python examples/example_tp_woq.py         # int4 kblock WOQ N-split TP GEMV
+```
+
+### Measured results
+
+Xeon Platinum 8570 (EMR) VM, 3 sockets × 22 cores (node0=0-21, node1=22-43,
+node2=44-65), L3=300 MB, StdThreading pool = 66 threads (one per core). All
+correctness lines read `PASS (max_err=0)`.
+
+GEMM (M=8192, N=4096, K=4096, iters=5):
+
+| Family | Mode | GFLOPS | per-core | ms |
+|--------|------|-------:|---------:|----:|
+| AMX-BF16 | M | ~49600 | ~751 | 5.54 |
+| AMX-BF16 | N | ~25000 | ~379 | 11.00 |
+| AMX-BF16 | N+cloneA | ~49984 | ~757 | 5.50 |
+| AMX-INT8 | M | ~104400 | ~1583 | 2.63 |
+| AMX-INT8 | N | ~127150 | ~1927 | 2.16 |
+| AMX-INT8 | N+cloneA | ~123600 | ~1873 | 2.22 |
+
+N+cloneA (activation replicated to every node, zero UPI) is fastest at BF16 and
+competes with N for INT8. INT8 M-split is highest because the int8 AMX tile does
+16x the FLOPs of bf16 at the same occupancy; the N-split int8 slowdown comes
+from each node's sub-scheduler re-reading the shared A per sub-problem.
+
+INT4 kblock WOQ GEMV (n=4096, k=4096, bs=128, L=64 → 512 MB > L3; DRAM-cold):
+
+| m | ms/iter | weight-band GB/s | per-core GB/s | GFLOPS |
+|:-:|--------:|-----------------:|-------------:|-------:|
+| 1 | 1.263 | 425.16 | 6.44 | 1700.7 |
+| 2 | 1.323 | 405.73 | 6.15 | 3245.8 |
+| 4 | 1.520 | 353.28 | 5.35 | 5652.5 |
+
+The weight-band bandwidth at m=1 is **~425 GB/s** across all 3 sockets — i.e.
+each node's DRAM controller contributes its own share of bytes, no UPI on the
+critical path. This is the deployed int4 decode GEMV path (m≤MaxGemvM) executed
+true tensor-parallel across NUMA nodes.
+
+```bash
+# AR_TPW_OQ_THREADS / AR_TPW_OQ_L let the example pick pool size and L.
+AR_TPW_OQ_THREADS=44 AR_TPW_OQ_L=32 python examples/example_tp_woq.py
+```
+
+---
 ## Installation
 
 ### Install via pip
