@@ -629,16 +629,22 @@ class XpuWrapper {
                                           const void* blobB, void* matC, const void* bias, BTLA_DTYPE outt,
                                           size_t blob_count) {
     using namespace dense_woq_s4_dpas;
-    // K64 split-K4 helps up to M=32 (median 1.2-1.4x). At M=64 the K32-unsplit
-    // baseline already fills the GPU so the 4-way K parallelism becomes a net
-    // cost (median 0.80x, 30/46 losses). At M=128 it loses badly (0.68x).
-    if (m < 2 || m > 32) return false;
+    if (m < 2) return false;
     const char* setting = std::getenv("ARK_WOQ_S4_DPAS_MGT1");
     const bool split4 = setting && std::strcmp(setting, "split4") == 0;
     // m=32 with blocksize==k is the single-group N=256 path; the K64 route has
     // no N=256 m32 tile, so fall back to the unsplit route for that case.
     const bool m32_n256 = (m == 32) && (params->blocksize == params->k);
-    if (!split4 || m32_n256 || params->n > kWoqS4SplitK4MaxN ||
+    // K64 split-K4 always wins for M<=32 (median 1.2-1.4x). At M=64/128 the
+    // boundary is N, not K: with N<=2048 the unsplit K32 tile is too small to
+    // fill the GPU, so the 4-way K parallelism pays off (1.68-2.07x at N=2048
+    // with large K; N=4096 is a modest win for M=64 and flat for M=128). At
+    // N>=8192 the unsplit tile already fills the GPU, so the 4*M*N partial
+    // buffer and the reduce pass are pure overhead and split4 loses at every K
+    // (0.30-0.98x). So only let M>32 run split4 at N<=2048.
+    const bool use_split = (m > 32) && (params->n <= 2048);
+    if (!split4 || m32_n256 || !(use_split || m <= 32) ||
+        params->n > kWoqS4SplitK4MaxN ||
         params->n % woq_s4_dpas_tile_n(m, params) != 0 ||
         outt != BTLA_DTYPE::F16 || !has_dpas_scale_layout(params, blob_count) ||
         params->k % (kSplitK4Parts * std::max(64, params->blocksize)) != 0 ||
