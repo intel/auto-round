@@ -75,7 +75,7 @@ def _read_gguf_tensors(folder: str) -> dict[str, tuple[int, tuple[int, ...], byt
 @pytest.fixture(scope="module")
 def fixed_calib_loader():
     torch.manual_seed(123)
-    samples = [{"input_ids": torch.randint(1, 200, (1, 10))} for _ in range(2)]
+    samples = [{"input_ids": torch.randint(1, 200, (1, 10))} for _ in range(6)]
     return torch.utils.data.DataLoader(samples, batch_size=None)
 
 
@@ -85,8 +85,9 @@ def eager_q2k_reference_tensors(tiny_gguf_qwen2_dir, fixed_calib_loader, tmp_pat
     ar_eager = AutoRound(
         model=tiny_gguf_qwen2_dir,
         scheme="gguf:q2_k_s",
-        iters=1,
-        nsamples=2,
+        iters=3,
+        nsamples=6,
+        batch_size=2,
         seqlen=10,
         dataset=fixed_calib_loader,
         seed=42,
@@ -105,8 +106,9 @@ class TestGGUFImmediateSavingAndResume:
         ar_stream = AutoRound(
             model=tiny_gguf_qwen2_dir,
             scheme="gguf:q2_k_s",
-            iters=1,
-            nsamples=2,
+            iters=3,
+            nsamples=6,
+            batch_size=2,
             seqlen=10,
             dataset=fixed_calib_loader,
             seed=42,
@@ -173,8 +175,9 @@ class TestGGUFImmediateSavingAndResume:
             ar1 = AutoRound(
                 model=tiny_gguf_qwen2_dir,
                 scheme="gguf:q2_k_s",
-                iters=1,
-                nsamples=2,
+                iters=3,
+                nsamples=6,
+                batch_size=2,
                 seqlen=10,
                 dataset=fixed_calib_loader,
                 seed=42,
@@ -193,8 +196,9 @@ class TestGGUFImmediateSavingAndResume:
             ar2 = AutoRound(
                 model=tiny_gguf_qwen2_dir,
                 scheme="gguf:q2_k_s",
-                iters=1,
-                nsamples=2,
+                iters=3,
+                nsamples=6,
+                batch_size=2,
                 seqlen=10,
                 dataset=fixed_calib_loader,
                 seed=42,
@@ -207,6 +211,56 @@ class TestGGUFImmediateSavingAndResume:
         tensors = _read_gguf_tensors(folder)
         for name in eager_q2k_reference_tensors:
             assert tensors[name] == eager_q2k_reference_tensors[name], f"Mismatch after mid-tuning resume on {name}"
+
+    def test_gguf_staging_discards_stale_blocks_when_scheme_changes(
+        self, tiny_gguf_qwen2_dir, fixed_calib_loader, eager_q2k_reference_tensors, tmp_path
+    ):
+        resume_dir = str(tmp_path / "resume_stale")
+        out_dir = str(tmp_path / "out_stale")
+        os.environ["AR_RESUME_DIR"] = resume_dir
+
+        original_mark_block_done = ResumeState.mark_block_done
+        crashed_after = []
+
+        def crash_after_block_0(self, block_name, q_input, input_ids):
+            original_mark_block_done(self, block_name, q_input, input_ids)
+            crashed_after.append(block_name)
+            if len(crashed_after) == 1:
+                raise RuntimeError("crash during q4_k_m run")
+
+        # First run stages blocks under scheme=gguf:q4_k_m into <out>/...-gguf/.gguf_staging
+        with (
+            mock.patch.object(ResumeState, "mark_block_done", crash_after_block_0),
+            pytest.raises(RuntimeError, match="crash during q4_k_m run"),
+        ):
+            ar_old = AutoRound(
+                model=tiny_gguf_qwen2_dir,
+                scheme="gguf:q4_k_m",
+                iters=2,
+                nsamples=6,
+                batch_size=2,
+                seqlen=10,
+                dataset=fixed_calib_loader,
+                seed=42,
+            )
+            ar_old.quantize_and_save(output_dir=out_dir, format="gguf:q4_k_m")
+
+        # Second run reuses the same resume_dir and out_dir with a DIFFERENT scheme (gguf:q2_k_s).
+        # Stale q4_k_m staged files must be discarded rather than adopted or prematurely clearing blocks.
+        ar_new = AutoRound(
+            model=tiny_gguf_qwen2_dir,
+            scheme="gguf:q2_k_s",
+            iters=3,
+            nsamples=6,
+            batch_size=2,
+            seqlen=10,
+            dataset=fixed_calib_loader,
+            seed=42,
+        )
+        _, folder = ar_new.quantize_and_save(output_dir=out_dir, format="gguf:q2_k_s")
+        tensors = _read_gguf_tensors(folder)
+        for name in eager_q2k_reference_tensors:
+            assert tensors[name] == eager_q2k_reference_tensors[name], f"Stale staging leaked into {name}"
 
     def test_gguf_resume_after_all_blocks_done_crash_during_export(
         self, tiny_gguf_qwen2_dir, fixed_calib_loader, eager_q2k_reference_tensors, tmp_path
@@ -224,8 +278,9 @@ class TestGGUFImmediateSavingAndResume:
             ar1 = AutoRound(
                 model=tiny_gguf_qwen2_dir,
                 scheme="gguf:q2_k_s",
-                iters=1,
-                nsamples=2,
+                iters=3,
+                nsamples=6,
+                batch_size=2,
                 seqlen=10,
                 dataset=fixed_calib_loader,
                 seed=42,
@@ -246,8 +301,9 @@ class TestGGUFImmediateSavingAndResume:
             ar2 = AutoRound(
                 model=tiny_gguf_qwen2_dir,
                 scheme="gguf:q2_k_s",
-                iters=1,
-                nsamples=2,
+                iters=3,
+                nsamples=6,
+                batch_size=2,
                 seqlen=10,
                 dataset=fixed_calib_loader,
                 seed=42,

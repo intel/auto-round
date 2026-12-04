@@ -616,10 +616,11 @@ class CompressionOrchestrator(BaseOrchestrator):
                     # order-assert valid (worker N+1 only starts after N appended),
                     # and the manifest only claims a block after its tensors are
                     # durable -- identical crash semantics to the inline call.
-                    from auto_round.utils.resume import snapshot_pool_refs
+                    from auto_round.utils.resume import capture_rng_state, snapshot_pool_refs
 
                     _resume_q = snapshot_pool_refs(q_input)
                     _resume_i = snapshot_pool_refs(input_ids)
+                    resume_state.stage_rng_state(n, capture_rng_state())
                     _bg_resume.dispatch(
                         lambda _n=n, _q=_resume_q, _i=_resume_i: resume_state.mark_block_done(_n, _q, _i)
                     )
@@ -1141,6 +1142,23 @@ class CompressionOrchestrator(BaseOrchestrator):
                     resume_states.append(
                         ResumeState(os.path.join(envs.AR_RESUME_DIR, f"group_{group_idx}"), sig, block_names)
                     )
+                if self.compress_context.is_immediate_saving and hasattr(self.shard_writer, "bind_resume_state"):
+                    combined_sig = "|".join(rs.signature for rs in resume_states)
+                    valid_completed: set[str] = set()
+                    if self.nblocks == 1:
+                        for rs in resume_states:
+                            if rs.completed_blocks and rs.input_ids_path.is_file():
+                                valid_completed.update(rs.completed_blocks)
+                    adopted = self.shard_writer.bind_resume_state(combined_sig, valid_completed)
+                    for rs in resume_states:
+                        if rs.completed_blocks and not set(rs.completed_blocks).issubset(adopted):
+                            logger.warning(
+                                "AR_RESUME_DIR manifest had %d completed blocks without matching staged weights; "
+                                "restarting group from block 0.",
+                                len(rs.completed_blocks),
+                            )
+                            rs.clear()
+                            rs.completed_blocks = []
 
         for group_idx, block_names in enumerate(all_blocks):
             inputs = all_inputs.pop(block_names[0])
@@ -1169,6 +1187,7 @@ class CompressionOrchestrator(BaseOrchestrator):
                         )
                         resume_state = None
                     else:
+                        resume_state.restore_rng_state()
                         pbar.update(resume_state.resume_index)
                         if resume_state.resume_index >= len(block_names) and getattr(self, "_tail_fed_layers", None):
                             self._lm_head_chain_tail = (q_inputs, resume_input_ids)

@@ -26,19 +26,103 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import tempfile
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 
 from auto_round.logger import logger
 
-__all__ = ["ResumeState"]
+__all__ = ["ResumeState", "capture_rng_state"]
 
 _MANIFEST_NAME = "resume_manifest.json"
 _Q_INPUT_NAME = "resume_q_input.pt"
 _INPUT_IDS_NAME = "resume_input_ids.pt"
+_RNG_STATE_NAME = "resume_rng_state.pt"
+
+
+def capture_rng_state() -> dict[str, Any]:
+    """Capture global Python, NumPy, Torch CPU, and accelerator RNG states on the caller thread.
+
+    Must be called synchronously on the main tuning thread right after a block
+    completes (before advancing to the next block, which immediately consumes
+    RNG in ``IndexSampler`` when ``nsamples > batch_size``).
+
+    All values are stored as plain Python primitives or CPU ``torch.Tensor``
+    objects so ``torch.load(..., map_location="cpu")`` works with
+    ``weights_only=True`` (PyTorch 2.6+ default).
+    """
+    np_state = np.random.get_state()
+    np_serializable = (
+        str(np_state[0]),
+        np_state[1].tolist(),
+        int(np_state[2]),
+        int(np_state[3]),
+        float(np_state[4]),
+    )
+    snap: dict[str, Any] = {
+        "python": random.getstate(),
+        "numpy": np_serializable,
+        "torch_cpu": torch.get_rng_state().detach().to("cpu"),
+    }
+    for backend in ("cuda", "xpu", "hpu"):
+        mod = getattr(torch, backend, None)
+        if mod is None or not hasattr(mod, "is_available") or not hasattr(mod, "get_rng_state_all"):
+            continue
+        try:
+            if mod.is_available():
+                snap[f"torch_{backend}"] = [s.detach().to("cpu") for s in mod.get_rng_state_all()]
+        except Exception as e:
+            logger.debug(f"ResumeState: skipping {backend} RNG capture ({e})")
+    return snap
+
+
+def _restore_captured_rng_state(state: dict[str, Any]) -> None:
+    py_state = state.get("python")
+    if py_state is not None:
+        # JSON/pickle tuple normalization: random.setstate requires nested tuples
+        if isinstance(py_state, (list, tuple)) and len(py_state) == 3:
+            py_state = (py_state[0], tuple(py_state[1]), py_state[2])
+        random.setstate(py_state)
+
+    np_saved = state.get("numpy")
+    if np_saved is not None:
+        if isinstance(np_saved, (list, tuple)) and len(np_saved) == 5 and isinstance(np_saved[1], (list, tuple)):
+            np_saved = (
+                np_saved[0],
+                np.array(np_saved[1], dtype=np.uint32),
+                np_saved[2],
+                np_saved[3],
+                np_saved[4],
+            )
+        np.random.set_state(np_saved)
+
+    cpu_state = state.get("torch_cpu")
+    if isinstance(cpu_state, torch.Tensor):
+        torch.set_rng_state(cpu_state.to(device="cpu", dtype=torch.uint8))
+
+    for backend in ("cuda", "xpu", "hpu"):
+        saved_states = state.get(f"torch_{backend}")
+        if not saved_states:
+            continue
+        mod = getattr(torch, backend, None)
+        if mod is None or not hasattr(mod, "is_available"):
+            continue
+        try:
+            if not mod.is_available():
+                continue
+            cpu_states = [s.to(device="cpu", dtype=torch.uint8) for s in saved_states]
+            if hasattr(mod, "device_count") and hasattr(mod, "set_rng_state"):
+                n_dev = min(len(cpu_states), int(mod.device_count()))
+                for idx in range(n_dev):
+                    mod.set_rng_state(cpu_states[idx], idx)
+            elif hasattr(mod, "set_rng_state_all"):
+                mod.set_rng_state_all(cpu_states)
+        except Exception as e:
+            logger.warning(f"ResumeState: failed to restore {backend} RNG state ({e}); continuing.")
 
 
 def snapshot_pool_refs(obj: Any) -> Any:
@@ -106,7 +190,9 @@ class ResumeState:
         self.manifest_path = self.dir / _MANIFEST_NAME
         self.q_input_path = self.dir / _Q_INPUT_NAME
         self.input_ids_path = self.dir / _INPUT_IDS_NAME
+        self.rng_state_path = self.dir / _RNG_STATE_NAME
         self.completed_blocks: list[str] = []
+        self._staged_rng_states: dict[str, dict[str, Any]] = {}
         self._load()
 
     def _load(self) -> None:
@@ -148,6 +234,38 @@ class ResumeState:
     def load_input_ids(self):
         return self._load_tensor(self.input_ids_path)
 
+    def stage_rng_state(self, block_name: str, rng_state: dict[str, Any]) -> None:
+        """Stage a main-thread RNG snapshot for ``block_name`` to be persisted in ``mark_block_done``."""
+        self._staged_rng_states[block_name] = rng_state
+
+    def save_rng_state(self, rng_state: dict[str, Any]) -> None:
+        """Atomically persist a captured RNG state dict alongside the resume checkpoint."""
+        fd, tmp_path = tempfile.mkstemp(dir=str(self.dir), prefix="tmp_rng_", suffix=".pt")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                torch.save(rng_state, f)
+            os.replace(tmp_path, self.rng_state_path)
+        except Exception:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+
+    def restore_rng_state(self) -> bool:
+        """Restore the persisted RNG snapshot if available; returns True when restored."""
+        if not self.completed_blocks or not self.rng_state_path.exists():
+            return False
+        try:
+            state = torch.load(self.rng_state_path, map_location="cpu")
+            if not isinstance(state, dict):
+                return False
+            _restore_captured_rng_state(state)
+            return True
+        except Exception as e:
+            logger.warning(f"ResumeState: failed to restore RNG state from {self.rng_state_path.name} ({e}).")
+            return False
+
     def _load_tensor(self, path: Path):
         if not self.completed_blocks or not path.exists():
             return None
@@ -170,6 +288,9 @@ class ResumeState:
         # when enable_quanted_input=False) -- the FP reference chain always
         # exists.
         torch.save(_to_cpu_recursive(input_ids), self.input_ids_path)
+        staged_rng = self._staged_rng_states.pop(block_name, None)
+        if staged_rng is not None:
+            self.save_rng_state(staged_rng)
         self.completed_blocks.append(block_name)
         _atomic_write_json(
             self.manifest_path,
@@ -181,7 +302,8 @@ class ResumeState:
         successfully, so a later unrelated run doesn't mistake stale state for
         an in-progress one (only possible if reusing the exact same
         model/scheme/dataset/block list, but still worth cleaning up)."""
-        for p in (self.manifest_path, self.q_input_path, self.input_ids_path):
+        self._staged_rng_states.clear()
+        for p in (self.manifest_path, self.q_input_path, self.input_ids_path, self.rng_state_path):
             if p.exists():
                 try:
                     p.unlink()

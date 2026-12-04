@@ -169,6 +169,11 @@ def _load_state_dict_into_module(state_dict: dict, module: torch.nn.Module) -> N
             continue
         if hasattr(target, "orig_layer"):
             target = target.orig_layer
+        ref_tensor = next(target.parameters(recurse=False), None)
+        if ref_tensor is None:
+            ref_tensor = next(target.buffers(recurse=False), None)
+        if ref_tensor is not None and ref_tensor.device.type != "meta":
+            tensor = tensor.to(device=ref_tensor.device)
         setattr(target, parts[-1], tensor)
     del state_dict, extra_attrs
 
@@ -587,7 +592,7 @@ class OffloadManager:
         required_bytes = int(total_bytes * 1.2)
         from auto_round import envs
 
-        target_dir = os.path.join(envs.AR_WORK_SPACE, "offload")
+        target_dir = self._explicit_offload_dir or os.path.join(envs.AR_WORK_SPACE, "offload")
         os.makedirs(target_dir, exist_ok=True)
         free_bytes = shutil.disk_usage(target_dir).free
         if free_bytes < required_bytes:

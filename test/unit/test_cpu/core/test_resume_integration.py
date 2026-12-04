@@ -192,3 +192,79 @@ class TestResumeIntegration:
         assert "neither immediate saving nor low_cpu_mem_usage is active" in warn_msgs
         assert not (resume_dir / "group_0" / "resume_manifest.json").exists()
         assert not resume_dir.exists()
+
+    def test_resume_bit_exact_with_multibatch_shuffling(self, tiny_opt_model_path, tmp_path):
+        from safetensors import safe_open
+
+        torch.manual_seed(777)
+        samples = [{"input_ids": torch.randint(1, 200, (1, 10))} for _ in range(6)]
+        loader = torch.utils.data.DataLoader(samples, batch_size=None)
+
+        ref_out = str(tmp_path / "ref_out")
+        ar_ref = AutoRound(
+            model=tiny_opt_model_path,
+            scheme="W4A16",
+            iters=4,
+            nsamples=6,
+            batch_size=2,
+            seqlen=10,
+            dataset=loader,
+            seed=42,
+        )
+        _, ref_folder = ar_ref.quantize_and_save(output_dir=ref_out, format="auto_round")
+
+        resume_dir = str(tmp_path / "resume_rng")
+        resumed_out = str(tmp_path / "resumed_out")
+        os.environ["AR_RESUME_DIR"] = resume_dir
+
+        original_mark = ResumeState.mark_block_done
+        crashed = []
+
+        def crash_after_block_0(self, block_name, q_input, input_ids):
+            original_mark(self, block_name, q_input, input_ids)
+            crashed.append(block_name)
+            if len(crashed) == 1:
+                raise RuntimeError("crash after block 0")
+
+        with (
+            mock.patch.object(ResumeState, "mark_block_done", crash_after_block_0),
+            pytest.raises(RuntimeError, match="crash after block 0"),
+        ):
+            ar1 = AutoRound(
+                model=tiny_opt_model_path,
+                scheme="W4A16",
+                iters=4,
+                nsamples=6,
+                batch_size=2,
+                seqlen=10,
+                dataset=loader,
+                seed=42,
+            )
+            ar1.quantize_and_save(output_dir=resumed_out, format="auto_round")
+
+        ar2 = AutoRound(
+            model=tiny_opt_model_path,
+            scheme="W4A16",
+            iters=4,
+            nsamples=6,
+            batch_size=2,
+            seqlen=10,
+            dataset=loader,
+            seed=42,
+        )
+        _, resumed_folder = ar2.quantize_and_save(output_dir=resumed_out, format="auto_round")
+
+        def _load_all_safetensors(folder):
+            tensors = {}
+            for fn in sorted(os.listdir(folder)):
+                if fn.endswith(".safetensors"):
+                    with safe_open(os.path.join(folder, fn), framework="pt", device="cpu") as f:
+                        for k in f.keys():
+                            tensors[k] = f.get_tensor(k)
+            return tensors
+
+        ref_tensors = _load_all_safetensors(ref_folder)
+        resumed_tensors = _load_all_safetensors(resumed_folder)
+        assert set(ref_tensors) == set(resumed_tensors)
+        for k in ref_tensors:
+            assert torch.equal(ref_tensors[k], resumed_tensors[k]), f"RNG resume mismatch on {k}"

@@ -468,8 +468,8 @@ class TestOffloadQuantExtraAttrsAndCustomDir:
         from auto_round import envs
         from auto_round.utils.offload import OffloadManager
 
-        monkeypatch.setattr(envs, "AR_WORK_SPACE", str(tmp_path / "ws"))
-        monkeypatch.setattr(envs, "AR_RESUME_DIR", str(tmp_path / "resume"))
+        monkeypatch.setenv("AR_WORK_SPACE", str(tmp_path / "ws"))
+        monkeypatch.setenv("AR_RESUME_DIR", str(tmp_path / "resume"))
 
         model = nn.Sequential(nn.Linear(4, 4))
         mgr = OffloadManager(mode="offload", offload_dir_prefix="compressor")
@@ -488,3 +488,18 @@ class TestOffloadQuantExtraAttrsAndCustomDir:
         assert model[0].weight.numel() == 16
         mgr2.cleanup()
         assert not saved_file.exists()
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA device")
+    def test_load_state_dict_moves_extra_attrs_to_target_parameter_device(self):
+        from auto_round.utils.offload import _EXTRA_ATTR_KEY_PREFIX, _load_state_dict_into_module
+
+        layer = nn.Linear(4, 4, bias=False).to("cuda:0")
+        sd = {
+            "weight": torch.ones(4, 4, device="cpu"),
+            f"{_EXTRA_ATTR_KEY_PREFIX}scale": torch.full((4, 1), 0.5, device="cpu"),
+            f"{_EXTRA_ATTR_KEY_PREFIX}imatrix": torch.arange(4, dtype=torch.float32, device="cpu"),
+        }
+        _load_state_dict_into_module(sd, layer)
+        assert layer.weight.device.type == "cuda"
+        assert layer.scale.device == layer.weight.device
+        assert layer.imatrix.device == layer.weight.device

@@ -24,7 +24,6 @@ from pathlib import Path
 
 import torch
 
-from auto_round import envs
 from auto_round.compressors.utils import _get_save_folder_name
 from auto_round.context.compress import CompressContext
 from auto_round.logger import logger
@@ -65,6 +64,8 @@ class GGUFStagingWriter:
         self._offloader: OffloadManager | None = None
         self._staged_modules: set[str] = set()
         self._discovered = False
+        self._resume_bound = False
+        self._run_signature: str | None = None
         self._active_module: str | None = None
         model._gguf_staging_writer = self
 
@@ -98,7 +99,11 @@ class GGUFStagingWriter:
     def _index_path(self) -> Path:
         return Path(self.staging_dir) / _INDEX_FILENAME
 
-    def _ensure_offloader(self, exclude_clear: set[str] | None = None) -> OffloadManager:
+    def _ensure_offloader(self) -> OffloadManager:
+        if not self._discovered:
+            self._discovered = True
+            if not self._resume_bound and os.path.isdir(self.staging_dir):
+                shutil.rmtree(self.staging_dir, ignore_errors=True)
         if self._offloader is None or self._offloader._explicit_offload_dir != self.staging_dir:
             self._offloader = OffloadManager(
                 enabled=True,
@@ -106,46 +111,98 @@ class GGUFStagingWriter:
                 offload_dir=self.staging_dir,
                 retain_saved_entries=True,
             )
-        if envs.AR_RESUME_DIR and not self._discovered:
-            self._discover_existing_staged_modules(exclude_clear=exclude_clear)
-            self._discovered = True
         return self._offloader
 
-    def _discover_existing_staged_modules(self, exclude_clear: set[str] | None = None) -> None:
+    def bind_resume_state(self, run_signature: str, completed_blocks: set[str]) -> set[str]:
+        """Validate prior staged blocks against ``ResumeState``'s signature and completed block set.
+
+        Stale staging directories from a different model/scheme/dataset or incomplete
+        staged prefixes are discarded so incompatible tensors never leak into export.
+        """
+        self._resume_bound = True
+        self._discovered = True
+        self._run_signature = run_signature
+        sdir = self.staging_dir
         index_path = self._index_path
-        if not index_path.is_file():
-            return
+
+        def _reset_clean() -> set[str]:
+            if os.path.isdir(sdir):
+                shutil.rmtree(sdir, ignore_errors=True)
+            self._staged_modules.clear()
+            self._offloader = None
+            self._ensure_offloader()
+            return set()
+
+        if not completed_blocks or not index_path.is_file():
+            return _reset_clean()
+
         try:
             with open(index_path, encoding="utf-8") as f:
                 data = json.load(f)
         except Exception as exc:
-            logger.warning("GGUFStagingWriter: failed to read %s (%s); ignoring prior staged blocks.", index_path, exc)
-            return
+            logger.warning("GGUFStagingWriter: failed to read %s (%s); discarding staged blocks.", index_path, exc)
+            return _reset_clean()
 
-        exclude_clear = exclude_clear or set()
-        sdir = self._offloader._ensure_dir()
-        discovered = []
+        if data.get("run_signature") != run_signature:
+            logger.info(
+                "GGUFStagingWriter: staging index in %s belongs to a different run; discarding stale staged blocks.",
+                sdir,
+            )
+            return _reset_clean()
+
+        offloader = self._ensure_offloader()
+        offloader._ensure_dir()
+        valid_files: set[str] = {_INDEX_FILENAME}
         for mod_name in data.get("modules", []):
-            safe_name = mod_name.replace(".", "_")
-            save_path = os.path.join(sdir, f"{safe_name}.safetensors")
+            if mod_name not in completed_blocks:
+                continue
+            fname = f"{mod_name.replace('.', '_')}.safetensors"
+            save_path = os.path.join(sdir, fname)
             if not os.path.isfile(save_path):
                 continue
             self._staged_modules.add(mod_name)
-            self._offloader._saved[mod_name] = {"save_path": save_path}
-            if mod_name not in exclude_clear:
-                mod = get_module(self.model, mod_name)
-                if mod is not None:
-                    self._offloader._clear(mod, block_name=mod_name)
-            discovered.append(mod_name)
-        if discovered:
-            logger.info(
-                "GGUFStagingWriter: discovered %d staged module(s) in %s from a previous run.",
-                len(discovered),
+            offloader._saved[mod_name] = {"save_path": save_path}
+            valid_files.add(fname)
+
+        if not completed_blocks.issubset(self._staged_modules):
+            logger.warning(
+                "GGUFStagingWriter: staged files incomplete in %s (%d/%d completed blocks found); "
+                "restarting staging from scratch.",
                 sdir,
+                len(self._staged_modules),
+                len(completed_blocks),
             )
+            return _reset_clean()
+
+        for entry in os.listdir(sdir):
+            if entry not in valid_files:
+                entry_path = os.path.join(sdir, entry)
+                try:
+                    if os.path.isdir(entry_path):
+                        shutil.rmtree(entry_path, ignore_errors=True)
+                    else:
+                        os.remove(entry_path)
+                except OSError:
+                    pass
+
+        for mod_name in sorted(self._staged_modules):
+            mod = get_module(self.model, mod_name)
+            if mod is not None:
+                offloader._clear(mod, block_name=mod_name)
+
+        self._persist_index()
+        logger.info(
+            "GGUFStagingWriter: adopted %d verified staged block(s) in %s from previous run.",
+            len(self._staged_modules),
+            sdir,
+        )
+        return set(self._staged_modules)
 
     def _persist_index(self) -> None:
-        _atomic_write_json(self._index_path, {"modules": sorted(self._staged_modules)})
+        _atomic_write_json(
+            self._index_path,
+            {"run_signature": self._run_signature, "modules": sorted(self._staged_modules)},
+        )
 
     def _is_tied_or_nested(self, mod_name: str) -> bool:
         if any(
@@ -158,7 +215,7 @@ class GGUFStagingWriter:
     def _stage_module(self, mod_name: str) -> None:
         if not mod_name or self._is_tied_or_nested(mod_name):
             return
-        offloader = self._ensure_offloader(exclude_clear={mod_name})
+        offloader = self._ensure_offloader()
         offloader.offload(self.model, mod_name, overwrite=True)
         if offloader.has(mod_name):
             self._staged_modules.add(mod_name)
@@ -182,20 +239,7 @@ class GGUFStagingWriter:
                     if child_name is not None:
                         pending_names.add(child_name)
 
-        if is_finalize:
-            # Also exclude any already-quantized outside-block leaf module in this
-            # process (e.g. model.embed_tokens quantized upfront before block resume)
-            # from having its freshly quantized weights cleared during discovery.
-            for mod_path, mod in self.model.named_modules():
-                if not mod_path or any(mod.children()):
-                    continue
-                if any(
-                    isinstance(getattr(mod, attr, None), torch.Tensor)
-                    for attr in ("scale", "zp", "w_d_scale", "w_d_wmin", "w_wmin", "imatrix")
-                ):
-                    pending_names.add(mod_path)
-
-        self._ensure_offloader(exclude_clear=pending_names)
+        self._ensure_offloader()
 
         for target_name in sorted(pending_names):
             if m is not None or name is not None:

@@ -109,6 +109,44 @@ class TestResumeState:
         assert state.resume_index == len(block_names)
         assert state.completed_blocks == block_names
 
+    def test_rng_state_round_trip_and_clear(self, tmp_path):
+        import random
+
+        import numpy as np
+
+        from auto_round.utils.resume import capture_rng_state
+
+        random.seed(12345)
+        np.random.seed(12345)
+        torch.manual_seed(12345)
+        for _ in range(7):
+            random.random()
+            np.random.rand(3)
+            torch.randn(4)
+
+        state = ResumeState(str(tmp_path), "sig", ["b0", "b1"])
+        snap = capture_rng_state()
+        state.save_rng_state(snap)
+        state.mark_block_done("b0", q_input=None, input_ids=torch.zeros(2))
+
+        expected_py = [random.random() for _ in range(5)]
+        expected_np = np.random.rand(5)
+        expected_torch = torch.randn(5)
+
+        # Clobber all RNGs as a fresh process's set_seed(42) would
+        random.seed(42)
+        np.random.seed(42)
+        torch.manual_seed(42)
+
+        resumed = ResumeState(str(tmp_path), "sig", ["b0", "b1"])
+        assert resumed.restore_rng_state() is True
+        assert [random.random() for _ in range(5)] == expected_py
+        np.testing.assert_array_equal(np.random.rand(5), expected_np)
+        torch.testing.assert_close(torch.randn(5), expected_torch)
+
+        resumed.clear()
+        assert not resumed.rng_state_path.exists()
+
 
 class TestComputeRunSignature:
     def test_identical_inputs_produce_identical_signature(self):
