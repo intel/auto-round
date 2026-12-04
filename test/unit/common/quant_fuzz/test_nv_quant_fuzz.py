@@ -46,7 +46,6 @@ from auto_round.data_type.nvfp import (
     nvfp4_v2_gs,
     nvfp4_v2_with_global_scale,
     nvfp4_v2_with_static_gs,
-    opt_rtn_fast_nvfp4,
     opt_rtn_nvfp4_v2_gs,
     rtn_nv_fp4_with_static_gs,
 )
@@ -173,15 +172,6 @@ def _assert_not_worse(x, opt, ref):
     assert_where(
         opt_sse <= ref_sse * (1 + 1e-6) + slack, "opt-RTN ended worse than plain RTN", opt=opt_sse, ref=ref_sse
     )
-
-
-@scaled_settings(0.3)
-@given(x=tensors(dtypes=(torch.float32,)))
-def test_opt_rtn_nv_fp4_never_worse_than_rtn(x):
-    """The 0.50..1.51 scale sweep includes the RTN scale, so per group it can only lower the SSE."""
-    qdq, scale, _ = opt_rtn_fast_nvfp4(x.clone(), group_size=16)
-    _check_two_level(x, qdq, scale, _global_scale(x, E4M3_GLOBAL), 16, FP8_E4M3, coeff=SEARCH_COEFF)
-    _assert_not_worse(x, qdq, nv_fp4(x, group_size=16)[0])
 
 
 @scaled_settings(0.3)

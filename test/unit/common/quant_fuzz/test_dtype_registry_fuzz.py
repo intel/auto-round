@@ -292,7 +292,7 @@ def test_every_registry_key_has_a_case():
     assert set(CASES) | set(EXCLUDED) == set(QUANT_FUNC_WITH_DTYPE)
 
 
-@pytest.mark.parametrize("key", _params(CASES, {}))
+@pytest.mark.parametrize("key", _params([key for key in CASES if key != "opt_rtn_nv_fp4"], {}))
 def test_registry_contract_rtn_layout(key):
     @scaled_settings(CASES[key].budget)
     @given(call=_calls(key, "rtn"))

@@ -429,7 +429,7 @@ def _search_nvfp4_e4m3_multiplier(x, weight):
     current best, so skipping it does not change the result.
 
     Args:
-        x: float32 tensor of shape [G, group_width] (16, or fewer for rows narrower than the group size).
+        x: float32 tensor of shape [G, 16].
         weight: float32 importance weights broadcastable to ``x``.
 
     Returns:
@@ -470,9 +470,7 @@ def search_nvfp4_scale(tensor, bits=4, qw=None, quant_func=None, group_size=16):
     if quant_func is None:
         if qw is None:
             raise TypeError("search_nvfp4_scale requires `qw` (importance weights)")
-        # reshape_pad_tensor_by_group_size keeps rows narrower than group_size as one (short) group each
-        width = min(group_size, tensor.shape[-1])
-        x = tensor.float().reshape(-1, width)
+        x = tensor.float().reshape(-1, group_size)
         weight = torch.as_tensor(qw, dtype=torch.float32, device=x.device)
         weight = weight.reshape_as(x) if weight.numel() == x.numel() else weight.expand_as(x)
         return _search_nvfp4_e4m3_multiplier(x, weight).unsqueeze(-1)
