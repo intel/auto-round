@@ -1982,19 +1982,19 @@ class BaseOrchestrator:
                         logger.warning("reset low_cpu_mem_usage to False due to tied weights")
                     return
 
-        if self.compress_context.low_cpu_mem_usage and self.compress_context.is_immediate_packing:
+        can_stream_gguf = (
+            has_single_gguf_format
+            and not formats[0].is_fake()
+            and formats[0].is_supported_immediate_saving()
+            and self.inplace
+        )
+        if self.compress_context.low_cpu_mem_usage and (self.compress_context.is_immediate_packing or can_stream_gguf):
             self.compress_context.is_immediate_saving = True
 
         if self.compress_context.low_cpu_mem_usage and self.compress_context.is_immediate_packing:
-            if formats[0].is_gguf():
-                logger.warning(
-                    "`low_cpu_mem_usage` is not fully supported for gguf format. "
-                    "Setting `low_cpu_mem_usage` to False."
-                )
-                self.compress_context.low_cpu_mem_usage = False
-                self.compress_context.is_immediate_saving = False
-            elif (
-                self.has_qlayer_outside_block
+            if (
+                not formats[0].is_gguf()
+                and self.has_qlayer_outside_block
                 and getattr(self, "disable_opt_rtn", None)
                 and isinstance(self.quantize_config, RTNConfig)
             ):
@@ -2020,6 +2020,12 @@ class BaseOrchestrator:
         if self.output_dir is None:
             self.compress_context.is_immediate_saving = False
 
+        # When GGUF streams via GGUFStagingWriter, stage tuned QDQ blocks + scale/zp
+        # metadata on disk and run a single clean llama.cpp conversion pass at the end
+        # instead of multi-pass per-layer packing inside the tuning loop.
+        if self.compress_context.is_immediate_saving and has_single_gguf_format:
+            self.compress_context.is_immediate_packing = False
+
         # Create ShardWriter eagerly only when immediate saving is active
         # (it interleaves with the quantize loop).  Otherwise keep it deferred
         # until save_quantized() to avoid heap fragmentation during init.
@@ -2027,9 +2033,17 @@ class BaseOrchestrator:
             self._ensure_shard_writer()
 
     def _ensure_shard_writer(self):
-        """Lazily create ShardWriter if it hasn't been created yet."""
+        """Lazily create ShardWriter (or GGUFStagingWriter) if it hasn't been created yet."""
         if self.shard_writer is None and self.formats is not None:
-            self.shard_writer = ShardWriter(self.model, bits=8, max_shard_size=getattr(self, "max_shard_size", None))
+            if len(self.formats) == 1 and self.formats[0].is_gguf():
+                if self.compress_context.is_immediate_saving:
+                    from auto_round.export.formats.gguf.staging import GGUFStagingWriter
+
+                    self.shard_writer = GGUFStagingWriter(self.model)
+            else:
+                self.shard_writer = ShardWriter(
+                    self.model, bits=8, max_shard_size=getattr(self, "max_shard_size", None)
+                )
 
     def quantize(self) -> tuple[torch.nn.Module, dict[str, Any]]:
         """Quantize the model and return the quantized model along with layer configurations.The entry of AutoRound.
