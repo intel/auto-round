@@ -377,6 +377,23 @@ class TestSearchNvfp4Scale:
         torch.testing.assert_close(weighted_loss(fast), weighted_loss(ref), rtol=1e-5, atol=1e-6)
         assert (fast == ref).float().mean() > 0.95
 
+    @pytest.mark.parametrize("cols", [1, 5, 15])
+    def test_rows_narrower_than_group_size(self, cols):
+        """Rows shorter than group_size form one short group each, as in reshape_pad_tensor_by_group_size."""
+        torch.manual_seed(cols)
+        tensor = torch.randn(4, cols, dtype=torch.float32)
+        qw = torch.rand_like(tensor) + 0.1
+
+        fast = search_nvfp4_scale(tensor, qw=qw)
+        ref = search_nvfp4_scale(tensor, qw=qw, quant_func=nv_fp4_rtn)
+        assert fast.shape == ref.shape == (4, 1)
+
+        def weighted_loss(scale):
+            qdq, _, _ = nv_fp4_rtn(tensor, max_scale=scale.view(-1))
+            return ((qdq - tensor) ** 2 * qw).sum(dim=-1)
+
+        torch.testing.assert_close(weighted_loss(fast), weighted_loss(ref), rtol=1e-5, atol=1e-6)
+
 
 class TestSearchNvfp4V2Scale:
     def test_search_does_not_increase_weighted_mse(self):

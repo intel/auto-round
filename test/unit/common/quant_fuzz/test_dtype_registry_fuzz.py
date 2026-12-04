@@ -163,11 +163,13 @@ _FLOAT_ZP_RECIPROCAL_REASON = (
     "get_reciprocal(fp16 1e-5) ~ 99864 overflows fp16 to inf: zero weights become 0 * inf = NaN and tiny "
     "weights saturate to 0 or maxq * scale, where int_asym_float_zp rounds them to ~0"
 )
-_NVFP4_GS_DTYPE_REASON = (
-    "fuzz-found: nvfp4_v2_with_global_scale only recasts tensor_max to fp32 when numel() != 1; a "
-    "one-element bf16/fp16 tensor_max (WrapperLinear's weight_max for a single-group weight) yields a "
-    "low-precision global_scale and trips ref_fp4_quant's float32 assertion"
+_FP16_CODE_OVERFLOW_REASON = (
+    "fuzz-found: with small tuned min_scale/max_scale the group scale clamps to q_scale_thresh=1e-5, and for "
+    "fp16 weights tensor / scale exceeds 65504 for |w| > ~0.66; the -inf/inf code goes through round_ste, whose "
+    "(x.round() - x).detach() + x is inf - inf = NaN, so the QDQ output (and its gradient) becomes NaN"
 )
+# Tunable INT kernels that compute ``round_ste(tensor / scale + v)`` in the weight dtype.
+FP16_CODE_OVERFLOW = ("int_sym", "int_asym", "int_sym_gptq", "int_asym_float_zp")
 
 # Float-zp kernels round ``x / s`` *before* adding the fractional zero point, so interior values sit
 # on ``s * k`` while the clamped ends sit on ``m + s * q``: up to ``2**bits + 1`` levels per group.
@@ -184,15 +186,17 @@ def _float_zp_reciprocal_overflows(x, config, scale_dtype, mode):
     return bool((scale < 2 * Q_SCALE_THRESH).any())
 
 
-def _single_low_precision_group(x, config, scale_dtype, mode):
-    """See ``_NVFP4_GS_DTYPE_REASON``."""
-    return mode == "tune" and x.dtype != torch.float32 and _groups(x, config["group_size"]).shape[0] == 1
+def _fp16_codes_overflow(x, config, scale):
+    """Some fp16 ``x / scale`` code overflows to inf (see ``_FP16_CODE_OVERFLOW_REASON``)."""
+    if x.dtype != torch.float16 or not isinstance(scale, torch.Tensor):
+        return False
+    codes = _groups(to_f64(x).abs(), config["group_size"]) / to_f64(scale).abs().reshape(-1, 1)
+    return bool((codes > torch.finfo(torch.float16).max).any())
 
 
 # Inputs that trigger a known bug, excluded from the sweeps and pinned by a strict xfail below.
 KNOWN_PRECONDITIONS = {
     "opt_rtn_int_asym_float_zp": _float_zp_reciprocal_overflows,
-    "nvfp4_v2_with_global_scale": _single_low_precision_group,
 }
 
 
@@ -259,7 +263,10 @@ def _qdq(key, x, kwargs):
 def _check_contract(key, x, config, scale_dtype, make_kwargs, mode):
     precondition = KNOWN_PRECONDITIONS.get(key)
     assume(precondition is None or not precondition(x, config, scale_dtype, mode))
-    qdq = _qdq(key, x, make_kwargs())
+    out = QUANT_FUNC_WITH_DTYPE[key](x.clone(), **make_kwargs())
+    qdq = out[0] if isinstance(out, tuple) else out
+    if mode == "tune" and key in FP16_CODE_OVERFLOW:
+        assume(not _fp16_codes_overflow(x, config, out[1]))
     assert_shape_dtype_finite(qdq, x)
     xd, qd = to_f64(x), to_f64(qdq)
 
@@ -374,10 +381,22 @@ def test_opt_rtn_float_zp_degenerate_group_matches_reference(degenerate, dtype):
     )
 
 
-@pytest.mark.xfail(strict=True, reason=_NVFP4_GS_DTYPE_REASON)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=str)
 def test_nvfp4_v2_with_global_scale_single_group_tuning_layout(dtype):
     x = make_tensor((1, 16), dtype, "normal", 0, 1.0, device=FUZZ_DEVICE)
     config = dict(bits=4, group_size=16)
     kwargs = wrapper_quant_kwargs("nvfp4_v2_with_global_scale", x, config, torch.float16, "tune", 0)
     assert_shape_dtype_finite(_qdq("nvfp4_v2_with_global_scale", x, kwargs), x)
+
+
+@pytest.mark.xfail(strict=True, reason=_FP16_CODE_OVERFLOW_REASON)
+@pytest.mark.parametrize("key", FP16_CODE_OVERFLOW)
+def test_int_tuning_fp16_code_overflow_stays_finite(key):
+    x = torch.zeros(2, 32, dtype=torch.float16, device=FUZZ_DEVICE)
+    x[:, 0], x[:, 1] = -0.9, 0.9
+    config = dict(bits=8, group_size=16)
+    kwargs = wrapper_quant_kwargs(key, x, config, torch.float16, "tune", 0)
+    kwargs.update(
+        min_scale=torch.full_like(kwargs["min_scale"], 1e-3), max_scale=torch.full_like(kwargs["max_scale"], 1e-3)
+    )
+    assert_shape_dtype_finite(_qdq(key, x, kwargs), x)
