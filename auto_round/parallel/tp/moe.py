@@ -17,8 +17,57 @@
 from types import MethodType
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.distributed.tensor import DTensor, Shard
+
+
+class _AllReduceInputGrad(torch.autograd.Function):
+    """Identity forward; sum the partial input gradients of sharded experts."""
+
+    @staticmethod
+    def forward(ctx, value: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
+        ctx.group = group
+        return value.view_as(value)
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+        grad = grad.contiguous().clone()
+        dist.all_reduce(grad, group=ctx.group)
+        return grad, None
+
+
+class _AllReduceOutput(torch.autograd.Function):
+    """Sum the partial expert outputs; the gradient is already replicated."""
+
+    @staticmethod
+    def forward(ctx, value: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
+        value = value.contiguous().clone()
+        dist.all_reduce(value, group=group)
+        return value
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+        return grad, None
+
+
+def _install_tp_experts_forward(module: nn.Module, group: dist.ProcessGroup) -> None:
+    """Wrap an intermediate-sharded experts forward with its TP collectives."""
+    forward = module.forward
+
+    def tp_forward(hidden_states, *routing_args, **kwargs):
+        if isinstance(hidden_states, DTensor):
+            hidden_states = hidden_states.to_local()
+        hidden_states = _AllReduceInputGrad.apply(hidden_states, group)
+        if len(routing_args) >= 2:
+            top_k_index, top_k_weights, *extra = routing_args
+            if isinstance(top_k_weights, DTensor):
+                top_k_weights = top_k_weights.to_local()
+            routing_args = (top_k_index, _AllReduceInputGrad.apply(top_k_weights, group), *extra)
+        output = forward(hidden_states, *routing_args, **kwargs)
+        return None if output is None else _AllReduceOutput.apply(output, group)
+
+    module.forward = tp_forward
 
 
 def _local_linear_forward(self: nn.Linear, x: torch.Tensor) -> torch.Tensor:
@@ -31,7 +80,7 @@ def _local_linear_forward(self: nn.Linear, x: torch.Tensor) -> torch.Tensor:
     Returns:
         The shard-local linear projection output.
     """
-    # The parent MoeExpertsParallel owns input-gradient and output reductions.
+    # The parent experts forward owns input-gradient and output reductions.
     # Installing colwise/rowwise communication on these children would double it.
     weight = self.weight.to_local() if isinstance(self.weight, DTensor) else self.weight
     return torch.nn.functional.linear(x, weight, self.bias)
@@ -89,6 +138,46 @@ def _validate_experts(module: nn.Module) -> None:
         raise ValueError("TP MoE requires evenly sized, nonempty intermediate shards and matching expert shapes.")
 
 
+def _shard_unsharded_experts(model: nn.Module, candidates: list[tuple[str, nn.Module]]) -> None:
+    """Shard fused experts that Transformers left unsharded (e.g. no expert TP plan in >=5.26)."""
+    mesh = next((parameter.device_mesh for parameter in model.parameters() if isinstance(parameter, DTensor)), None)
+    if mesh is None:
+        raise NotImplementedError("Fused TP experts require DTensor gate_up_proj and down_proj weights.")
+    if mesh.ndim != 1:
+        raise NotImplementedError("TP MoE requires a one-dimensional tensor-parallel mesh.")
+
+    from transformers.distributed.tensor_parallel import PackedColwiseParallel, RowwiseParallel
+
+    for name, module in candidates:
+        gate_up, down = module.gate_up_proj, module.down_proj
+        if (
+            not getattr(module, "is_concatenated", False)
+            or getattr(module, "is_transposed", True)
+            or getattr(module, "has_bias", True)
+            or getattr(module, "has_post_expert_norm", False)
+            or getattr(module, "_is_expert_parallel", False)
+            or gate_up.ndim != 3
+            or down.ndim != 3
+        ):
+            raise NotImplementedError(f"Unsupported unsharded fused TP experts on {name!r}.")
+        experts, outputs, hidden = gate_up.shape
+        intermediate = outputs // 2
+        if (
+            outputs % 2
+            or down.shape != (experts, hidden, intermediate)
+            or intermediate == 0
+            or intermediate % mesh.size()
+        ):
+            raise ValueError("TP MoE requires evenly sized, nonempty intermediate shards and matching expert shapes.")
+
+    packed_colwise = PackedColwiseParallel()
+    rowwise = RowwiseParallel()
+    for _, module in candidates:
+        packed_colwise.shard_param(module, "gate_up_proj", mesh)
+        rowwise.shard_param(module, "down_proj", mesh)
+        _install_tp_experts_forward(module, mesh.get_group())
+
+
 def prepare_tp_moe(model: nn.Module) -> list[str]:
     """Expose local expert projections for QDQ; keep every native TP forward.
 
@@ -119,6 +208,7 @@ def prepare_tp_moe(model: nn.Module) -> list[str]:
     )
 
     candidates = []
+    unsharded_candidates = []
     for name, module in model.named_modules():
         if getattr(module, "_auto_round_tp_moe", False):
             continue
@@ -130,8 +220,20 @@ def prepare_tp_moe(model: nn.Module) -> list[str]:
             continue
         if set(parameters) != {"gate_up_proj", "down_proj"}:
             raise NotImplementedError(f"Unsupported fused TP expert projections on {name!r}.")
-        _validate_experts(module)
-        candidates.append((name, module))
+        if any(not isinstance(parameter, DTensor) for parameter in parameters.values()):
+            if any(isinstance(parameter, DTensor) for parameter in parameters.values()):
+                raise NotImplementedError(
+                    f"Fused TP expert projections on {name!r} must use a consistent DTensor layout."
+                )
+            unsharded_candidates.append((name, module))
+        else:
+            _validate_experts(module)
+            candidates.append((name, module))
+    if unsharded_candidates:
+        _shard_unsharded_experts(model, unsharded_candidates)
+        for name, module in unsharded_candidates:
+            _validate_experts(module)
+            candidates.append((name, module))
     if not candidates:
         return []
     if not register_linear_loop_experts():

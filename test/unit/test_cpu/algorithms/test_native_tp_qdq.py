@@ -394,6 +394,20 @@ def _check_tp_moe_numerics(rank, mesh, fp4=None):
     routes = torch.tensor([[0, 1], [1, 2], [2, 0], [1, 0]])  # expert 3 intentionally unused
     weights = torch.softmax(torch.randn(4, 2), dim=-1)
     expected = reference(x, routes, weights)
+
+    unsharded = copy.deepcopy(reference)
+    unsharded.mesh_source = torch.nn.Linear(width, width, bias=False)
+    RowwiseParallel().shard_param(unsharded.mesh_source, "weight", mesh)
+    assert prepare_tp_moe(unsharded) == [""]
+    tp_x, tp_weights = x.clone().requires_grad_(), weights.clone().requires_grad_()
+    ref_x, ref_weights = x.clone().requires_grad_(), weights.clone().requires_grad_()
+    tp_out = unsharded(tp_x, routes, tp_weights)
+    torch.testing.assert_close(tp_out, expected)
+    tp_out.square().sum().backward()
+    reference(ref_x, routes, ref_weights).square().sum().backward()
+    torch.testing.assert_close(tp_x.grad, ref_x.grad)
+    torch.testing.assert_close(tp_weights.grad, ref_weights.grad)
+
     torch.testing.assert_close(native(x, routes, weights), expected)
     with pytest.raises(NotImplementedError, match="DTensor"):
         prepare_model_for_moe_quantization(native)
