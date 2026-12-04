@@ -145,8 +145,11 @@ def quant_tensor_asym_float_zp(
     zp = -wmin / scale  # pylint: disable=E1130
     scale = scale.unsqueeze(dim=-1)
     zp = zp.unsqueeze(dim=-1)
-    int_w = round_ste(tensor / scale + v)
-    q = torch.clamp(int_w + zp, 0, maxq)
+    # GGUF q4_1/q5_1 store ``w = d * q + m`` with an integer ``q`` and ``m = -zp * d``,
+    # so the zero point has to be added *before* rounding. Rounding ``tensor / scale``
+    # first and adding the fractional ``zp`` afterwards puts the values on the grid
+    # ``k * scale``, which q4_1/q5_1 cannot store, so the export rounds them again.
+    q = torch.clamp(round_ste(tensor / scale + zp + v), 0, maxq)
     qdq_result = (scale * (q - zp)).to(tensor.dtype)
     qdq_result = revert_tensor_by_pad(qdq_result, orig_shape=orig_shape, pad_len=pad_len)
     return qdq_result, scale, zp
@@ -205,7 +208,9 @@ def quant_tensor_asym_float_zp_rtn(
     if tensor.dtype != torch.float32:
         tensor = tensor.float()
     inverse_scale = get_reciprocal(scale)
-    tensor.mul_(inverse_scale).round_().add_(zp).clamp_(0, maxq).sub_(zp).mul_(scale)
+    # Add the floating zero point before rounding so ``q`` is the integer GGUF stores
+    # (see ``quant_tensor_asym_float_zp``).
+    tensor.mul_(inverse_scale).add_(zp).round_().clamp_(0, maxq).sub_(zp).mul_(scale)
     tensor = tensor.to(orig_dtype)
     tensor = revert_tensor_by_pad(tensor, orig_shape=orig_shape, pad_len=pad_len)
     return tensor, scale, zp
