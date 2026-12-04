@@ -503,3 +503,38 @@ class TestOffloadQuantExtraAttrsAndCustomDir:
         assert layer.weight.device.type == "cuda"
         assert layer.scale.device == layer.weight.device
         assert layer.imatrix.device == layer.weight.device
+
+    def test_offload_handles_wrapped_orig_layer_and_shared_extra_tensors(self, tmp_path):
+        from auto_round.utils.offload import OffloadManager
+
+        class DummyWrapper(nn.Module):
+            def __init__(self, orig_layer: nn.Module):
+                super().__init__()
+                self.orig_layer = orig_layer
+
+        class WrappedBlock(nn.Module):
+            def __init__(self):
+                super().__init__()
+                q = nn.Linear(4, 4, bias=False)
+                k = nn.Linear(4, 4, bias=False)
+                shared_act_max = torch.tensor([1.25], dtype=torch.float32)
+                q.scale = torch.full((4, 1), 0.5, dtype=torch.float32)
+                k.scale = torch.full((4, 1), 0.25, dtype=torch.float32)
+                q.act_max = shared_act_max
+                k.act_max = shared_act_max
+                self.q_proj = DummyWrapper(q)
+                self.k_proj = DummyWrapper(k)
+
+        model = nn.ModuleDict({"block": WrappedBlock()})
+        mgr = OffloadManager(mode="offload", offload_dir=str(tmp_path / "wrapped_staging"))
+        mgr.offload(model, "block")
+
+        assert model["block"].q_proj.orig_layer.weight.numel() == 0
+        assert model["block"].q_proj.orig_layer.scale is None
+        assert model["block"].k_proj.orig_layer.act_max is None
+
+        mgr.reload(model, "block")
+        torch.testing.assert_close(model["block"].q_proj.orig_layer.scale, torch.full((4, 1), 0.5))
+        torch.testing.assert_close(model["block"].k_proj.orig_layer.scale, torch.full((4, 1), 0.25))
+        torch.testing.assert_close(model["block"].q_proj.orig_layer.act_max, torch.tensor([1.25]))
+        torch.testing.assert_close(model["block"].k_proj.orig_layer.act_max, torch.tensor([1.25]))

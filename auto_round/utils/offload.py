@@ -942,13 +942,34 @@ class OffloadManager:
 
             # Skip meta tensors: they contain no real data (e.g. quantized weights
             # already flushed to disk by an immediate-saving shard writer).
-            state_dict = {
-                k: v.cpu().contiguous()
-                for k, v in module.state_dict().items()
-                if isinstance(v, torch.Tensor) and v.device.type != "meta"
-            }
+            state_dict: dict[str, torch.Tensor] = {}
+            seen_storage_ptrs: set[int] = set()
+
+            def _put_unique_tensor(
+                key: str,
+                tensor: torch.Tensor,
+                out_dict: dict[str, torch.Tensor] = state_dict,
+                ptrs: set[int] = seen_storage_ptrs,
+            ) -> None:
+                cpu_t = tensor.detach().cpu().contiguous()
+                if cpu_t.numel() > 0:
+                    ptr = cpu_t.untyped_storage().data_ptr()
+                    if ptr in ptrs:
+                        cpu_t = cpu_t.clone()
+                    else:
+                        ptrs.add(ptr)
+                out_dict[key] = cpu_t
+
+            for k, v in module.state_dict().items():
+                if isinstance(v, torch.Tensor) and v.device.type != "meta":
+                    _put_unique_tensor(k, v)
+
+            seen_targets: set[int] = set()
             for sub_name, sub_mod in module.named_modules():
                 target = sub_mod.orig_layer if hasattr(sub_mod, "orig_layer") else sub_mod
+                if id(target) in seen_targets:
+                    continue
+                seen_targets.add(id(target))
                 for attr in _EXTRA_QUANT_TENSOR_ATTRS:
                     if attr in target._parameters or attr in target._buffers:
                         continue
@@ -959,7 +980,7 @@ class OffloadManager:
                             if sub_name
                             else f"{_EXTRA_ATTR_KEY_PREFIX}{attr}"
                         )
-                        state_dict[key] = val.detach().cpu().contiguous()
+                        _put_unique_tensor(key, val)
             if not state_dict:
                 # Nothing real to save -- the
                 # module was still on meta (e.g. the model started as a meta
@@ -975,7 +996,7 @@ class OffloadManager:
             os.replace(tmp_path, save_path)
             tmp_path = None
             self._saved[name] = {"save_path": save_path}
-            del state_dict
+            state_dict.clear()
         except Exception as e:
             if tmp_path and os.path.exists(tmp_path):
                 try:
