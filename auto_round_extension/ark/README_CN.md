@@ -180,6 +180,100 @@ ARK 在 XPU 上提供完整的缩放点积注意力内核族，从原生 FP16 SD
 
 ---
 
+## 4. NUMA 感知 TP / GEMV（CPU）
+
+多插槽 CPU（SNC / 多路服务器）可以跨 NUMA 节点张量并行（TP）运行大型 GEMM/GEMV
+内核：每个权重字节都从本节点 DRAM 读取，整体带宽随插槽数线性增加，而不是被
+单节点的内存控制器带宽封顶。这是经典 LLM 张量并行（TP）推理范式，区别只是它
+由单个 CPU 进程完成。
+
+两种切分模式，由 `split_m` 一个标志控制：
+
+| 模式 | 切分维 | 共享操作数 | `split_m` |
+|------|:------:|:----------:|:---------:|
+| 行并行 | M（A 行、C 行） | B（权重），node 0 | `true` |
+| 列并行 / TP | N（B 列、C 列） | A（激活），node 0 | `false` |
+
+**N-split**（`split_m=false`）下每个节点持有权重列的一个切片及对应的 C 列，
+不跨 NUMA 读 B；唯一共享读的是小型激活。可选的 **cloneA** 变体把 A 在每个节点
+各复制一份，A/B/C 三者完全无跨节点流量。`int4 kblock WOQ` GEMV 路径
+（`bench_gemv_dram_tp.cpp`）是全量 N-split：每节点 B 分片 + 每节点 C + 每节点
+克隆并量化的 A → 零 UPI，DRAM 冷态稳定态。
+
+### API（C++）
+
+NUMA 分段/分配/调度逻辑全部在 `bestla`：
+
+| 符号 | 文件 | 作用 |
+|------|------|------|
+| `device::NumaSegments` / `compute_numa_segments(total, step, thread_nodes)` | `bestla_device.h` | 在运行线程所属的节点间切 M（step=MTILE）或 N（step=NTILE）；节点 id 取首次出现顺序 |
+| `device::NumaAllocator<SplitT, SharedT, CType>::allocate(...)` | `bestla_numa.h` | 切分操作数 + C + 共享操作数的 NUMA 本地缓冲（`libnuma.so.1` 经 dlopen 加载） |
+| `SchedulerBase::set_numa(thread_nodes, split_m, resolved)` | `bestla_parallel.h` | 每节点子调度器（`ThreadProblem::node` / `thread_seg_` / `thread_ordinal_`），压缩索引，节点 id 无需是 0/1/2 |
+| `parallel::GemmRun<Parallel, Launcher>(args, th, split_m)` | `bestla_parallel.h` | 仅当 `args.node_params != nullptr` 时激活 TP |
+| `parallel::GemmRunWithA<Parallel, Launcher>(args, th, split_m)` | `bestla_parallel.h` | 前导 A 量化 + 调度；`split_m=false` 是 int4 kblock WOQ 路径 |
+| `IThreading::get_thread_numa_node(t)` | `bestla_parallel.h` | 每线程 OS NUMA 节点（StdThreading 固定 worker 并精确映射，OMP 读亲和） |
+
+每节点操作数布局（`node_params` 数组）就是激活 TP 调度器的开关；当它为 null
+时走原有的单节点调度器。
+
+### 参考驱动与 Python 包装
+
+已提交的 C++ 驱动是 [`bestla/ut/bench_numa_integrated.cpp`]（GEMM M/N/N+cloneA）
+和 [`bestla/ut/bench_gemv_dram_tp.cpp`]（int4 kblock WOQ N-split），二者都通过
+单线程全 M×N 参考逐元素校验。Python 包装从已提交源码构建（无需预编译二进制），
+解析正确性与性能：
+
+| 示例 | 驱动 | 切分 | 校验 |
+|------|------|------|:----:|
+| [`examples/example_tp_gemm.py`](examples/example_tp_gemm.py) | `bench_numa_integrated.cpp` | M / N / N+cloneA | AMX BF16 32×32, AMX INT8 64×16 |
+| [`examples/example_tp_woq.py`](examples/example_tp_woq.py) | `bench_gemv_dram_tp.cpp` | N-split（列并行 TP） | int4 kblock, m=1/2/4, `S4_CLIP`, `bs=128` |
+
+```bash
+cd /path/to/auto_round_extension/ark
+python examples/example_tp_gemm.py        # bf16/int8 GEMM M/N/N+cloneA
+python examples/example_tp_woq.py         # int4 kblock WOQ N-split TP GEMV
+```
+
+### 实测结果
+
+Xeon Platinum 8570（EMR）VM，3 插槽 × 22 核（node0=0-21, node1=22-43,
+node2=44-65），L3=300 MB，StdThreading 线程池 = 66 线程（一核一线程）。
+所有正确性行均输出 `PASS (max_err=0)`。
+
+GEMM（M=8192, N=4096, K=4096, iters=5）：
+
+| 族 | 模式 | GFLOPS | 每核 | ms |
+|----|------|-------:|-----:|----:|
+| AMX-BF16 | M | ~49600 | ~751 | 5.54 |
+| AMX-BF16 | N | ~25000 | ~379 | 11.00 |
+| AMX-BF16 | N+cloneA | ~49984 | ~757 | 5.50 |
+| AMX-INT8 | M | ~104400 | ~1583 | 2.63 |
+| AMX-INT8 | N | ~127150 | ~1927 | 2.16 |
+| AMX-INT8 | N+cloneA | ~123600 | ~1873 | 2.22 |
+
+BF16 上 N+cloneA（激活在每个节点各复制一份，零 UPI）最快，INT8 与 N 相当。
+INT8 M-split 最高是因为 int8 AMX tile 在相同占用率下做的是 bf16 两倍 FLOPs；
+N-split int8 的降速来自每节点子调度器对共享 A 的逐子问题重读。
+
+INT4 kblock WOQ GEMV（n=4096, k=4096, bs=128, L=64 → 512 MB > L3；DRAM 冷态）：
+
+| m | ms/iter | 权重带宽 GB/s | 每核 GB/s | GFLOPS |
+|:-:|--------:|--------------:|----------:|-------:|
+| 1 | 1.263 | 425.16 | 6.44 | 1700.7 |
+| 2 | 1.323 | 405.73 | 6.15 | 3245.8 |
+| 4 | 1.520 | 353.28 | 5.35 | 5652.5 |
+
+m=1 时权重带宽为 **~425 GB/s**（3 插槽）——即每个节点的 DRAM 控制器贡献自己
+的字节份额，关键路径上没有 UPI。这就是已部署的 int4 解码 GEMV 路径
+（m≤MaxGemvM）在 NUMA 节点间真实张量并行的结果。
+
+```bash
+# AR_TPW_OQ_THREADS / AR_TPW_OQ_L 可指定线程池大小与 L。
+AR_TPW_OQ_THREADS=44 AR_TPW_OQ_L=32 python examples/example_tp_woq.py
+```
+
+---
+
 ## 安装
 
 ### 通过 pip 安装

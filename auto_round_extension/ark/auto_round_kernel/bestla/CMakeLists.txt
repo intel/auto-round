@@ -36,6 +36,12 @@ FetchContent_MakeAvailable(xbyak)
 
 add_library(${PROJECT_NAME} INTERFACE)
 target_link_libraries(${PROJECT_NAME} INTERFACE xbyak)
+# bestla_numa.h resolves libnuma at runtime via dlopen; link only the portable
+# 'dl' (present in glibc / any host that has dlopen), never a hard NUMA dev dep,
+# so consumers without libnuma-dev still configure and link cleanly.
+if(NOT WIN32)
+  target_link_libraries(${PROJECT_NAME} INTERFACE ${CMAKE_DL_LIBS})
+endif()
 add_library(neural_speed::${PROJECT_NAME} ALIAS ${PROJECT_NAME})
 target_include_directories(
 	${PROJECT_NAME} INTERFACE
@@ -124,6 +130,13 @@ if(UT_BUILD)
     list(REMOVE_ITEM srcs ${sycl_srcs})
   endif()
   list(REMOVE_ITEM srcs ${benchmark_srcs})
+  # Standalone benchmark files each carry their own main() and are compiled
+  # manually (see their headers); keep every one of them out of the UT target so
+  # they cannot collide with the UT main(). Filter the globbed srcs directly for
+  # both the bench_*.cpp and *benchmark*.cpp naming forms, using the same path
+  # form as the glob above (the glob returns paths prefixed with ${PROJECT_NAME}/ut/).
+  list(FILTER srcs EXCLUDE REGEX "(^|.*/)bench_[^/]*\\.cpp$")
+  list(FILTER srcs EXCLUDE REGEX "(^|.*/)[^/]*benchmark[^/]*\\.cpp$")
 	file(GLOB ut_headers ${PROJECT_NAME}/ut/*.h)
   include_directories(${PROJECT_NAME})
 	add_executable(${PROJECT_NAME}_ut ${srcs} ${headers} ${sycl_headers} ${ut_headers})
