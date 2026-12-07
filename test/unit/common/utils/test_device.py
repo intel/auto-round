@@ -1400,6 +1400,91 @@ class TestMemoryMonitor:
         # peak_ram should always be > 0 once any process has memory.
         assert isinstance(m.peak_ram, float)
 
+    @staticmethod
+    def _spawn_tree(alloc_mb=0):
+        """Spawn child -> grandchild from a worker thread; return (child, grandchild pid).
+
+        Linux lists children per spawning thread (``/proc/<pid>/task/<tid>/children``),
+        so launching from a non-main thread checks that every task is walked. The
+        grandchild holds ``alloc_mb`` of resident memory.
+        """
+        import subprocess
+        import threading
+
+        grandchild = f"import time; buf = b'x' * ({alloc_mb} << 20); print(flush=True); time.sleep(120)"
+        child = (
+            "import subprocess, sys, time\n"
+            f"p = subprocess.Popen([sys.executable, '-c', {grandchild!r}], stdout=subprocess.PIPE)\n"
+            "p.stdout.readline()\n"
+            "print(p.pid, flush=True)\n"
+            "time.sleep(120)\n"
+        )
+        procs = []
+        t = threading.Thread(
+            target=lambda: procs.append(
+                subprocess.Popen([sys.executable, "-c", child], stdout=subprocess.PIPE, text=True)
+            )
+        )
+        t.start()
+        t.join()
+        proc = procs[0]
+        return proc, int(proc.stdout.readline())
+
+    @staticmethod
+    def _kill_tree(proc, grandchild_pid):
+        import psutil
+
+        for pid in (grandchild_pid, proc.pid):
+            try:
+                psutil.Process(pid).kill()
+            except psutil.Error:
+                pass
+        proc.wait(timeout=30)
+
+    @pytest.mark.skipif(
+        not os.path.exists(f"/proc/{os.getpid()}/task/{os.getpid()}/children"),
+        reason="needs Linux /proc/<pid>/task/<tid>/children",
+    )
+    def test_proc_descendants_nested_and_thread_spawned(self):
+        import psutil
+
+        from auto_round.utils.device import _proc_descendants
+
+        proc, grandchild_pid = self._spawn_tree()
+        try:
+            found = {p.pid for p in _proc_descendants(os.getpid())}
+            assert {proc.pid, grandchild_pid} <= found
+            assert found == {p.pid for p in psutil.Process().children(recursive=True)}
+        finally:
+            self._kill_tree(proc, grandchild_pid)
+
+    def test_proc_descendants_unavailable_returns_none(self):
+        from auto_round.utils import device
+
+        with patch.object(device.os.path, "exists", return_value=False):
+            assert device._proc_descendants(os.getpid()) is None
+
+    @pytest.mark.parametrize("use_proc", [True, False])
+    def test_process_tree_rss_counts_descendants(self, use_proc):
+        """Worker RSS must be included on both the /proc path and the psutil fallback."""
+        import psutil
+
+        from auto_round.utils import device
+
+        if use_proc and not os.path.exists(f"/proc/{os.getpid()}/task/{os.getpid()}/children"):
+            pytest.skip("needs Linux /proc/<pid>/task/<tid>/children")
+        proc, grandchild_pid = self._spawn_tree(alloc_mb=256)
+        try:
+            own = psutil.Process().memory_info().rss / 1024**3
+            if use_proc:
+                total = device.MemoryMonitor._process_tree_rss()
+            else:
+                with patch.object(device, "_proc_descendants", return_value=None):
+                    total = device.MemoryMonitor._process_tree_rss()
+            assert total - own > 0.2
+        finally:
+            self._kill_tree(proc, grandchild_pid)
+
     def test_update_cpu_disabled_noop(self):
         """When disabled, update_cpu() must not change peak_ram (MemoryMonitor is a
         module-level singleton, so this compares before/after rather than assuming
