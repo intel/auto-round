@@ -308,6 +308,42 @@ class TestAutoRound:
         inputs = tokenizer(text, return_tensors="pt").to(model.device)
         print(tokenizer.decode(model.generate(**inputs, max_new_tokens=50)[0]))
 
+    @pytest.mark.parametrize("scheme", ["W5A16", "W6A16", "W7A16"])
+    def test_autoround_5_6_7bit_sym_format(self, scheme, tmp_path):
+        # The symmetric W5/W6/W7 presets export through auto_round:auto_gptq with the
+        # generic bit-stream packing; the packed model must match the fake-quant one.
+        autoround = AutoRound(self.model_name, self.tokenizer, scheme=scheme, iters=0, disable_opt_rtn=True)
+        autoround.quantize_and_save(output_dir=str(tmp_path), format="fake,auto_round")
+        fake_dir = next(p for p in tmp_path.rglob("fake") if p.is_dir())
+        packed_dir = next(p.parent for p in tmp_path.rglob("config.json") if p.parent != fake_dir)
+
+        with open(packed_dir / "config.json") as f:
+            quant_config = json.load(f)["quantization_config"]
+        assert quant_config["bits"] == int(scheme[1])
+        assert quant_config["sym"] is True
+        assert quant_config["packing_format"] == "auto_round:auto_gptq"
+
+        inputs = self.tokenizer("There is a girl who likes adventure,", return_tensors="pt")
+        fake_model = AutoModelForCausalLM.from_pretrained(fake_dir, torch_dtype=torch.float32)
+        packed_model = AutoModelForCausalLM.from_pretrained(packed_dir, torch_dtype=torch.float32, device_map="cpu")
+        with torch.no_grad():
+            fake_logits = fake_model(**inputs).logits
+            packed_logits = packed_model(**inputs).logits
+        rel_err = ((packed_logits - fake_logits).norm() / fake_logits.norm()).item()
+        assert rel_err < 1e-2, rel_err
+
+    def test_5bit_sym_plain_gptq_format_still_rejected(self):
+        # Upstream GPTQ kernels cannot read the 5/6/7-bit bit-stream layout.
+        autoround = AutoRound(self.model_name, self.tokenizer, scheme="W5A16", iters=0)
+        autoround.post_init()
+        with pytest.raises(ValueError, match="auto_gptq format does not support bits=5"):
+            resolve_formats(
+                ResolvedScheme.from_scheme(autoround.scheme_context),
+                format="auto_gptq",
+                model=autoround.model_context.model,
+                scale_dtype=autoround.scale_dtype,
+            )
+
     @pytest.mark.parametrize("static_kv_dtype", ["fp8", "float16"])
     def test_static_afp8_export(self, static_kv_dtype):
         import os

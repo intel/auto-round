@@ -82,7 +82,11 @@ class AutoGPTQFormat(OutputFormat):
     @classmethod
     def check_scheme_args(cls, scheme: QuantizationScheme) -> bool:
         error_logs = []
-        if scheme.bits not in [2, 3, 4, 8, 16]:
+        # EXTENDED_BITS pass here: ``auto_round`` delegates symmetric int schemes to this
+        # class as ``auto_round:auto_gptq``, which packs 5/6/7 bits with the generic
+        # bit-stream layout. ``check_and_reset_format`` still rejects them for the plain
+        # ``auto_gptq``/``gptqmodel`` outputs, whose kernels cannot read that layout.
+        if scheme.bits not in [2, 3, 4, 8, 16, *cls.EXTENDED_BITS]:
             error_logs.append(f"bits={scheme.bits}")
         if not re.search("int", scheme.data_type):
             error_logs.append(f"data_type={scheme.data_type}")
