@@ -398,6 +398,15 @@ def _check_tp_moe_numerics(rank, mesh, fp4=None):
     unsharded = copy.deepcopy(reference)
     unsharded.mesh_source = torch.nn.Linear(width, width, bias=False)
     RowwiseParallel().shard_param(unsharded.mesh_source, "weight", mesh)
+    original_gate_up, original_down = unsharded.gate_up_proj, unsharded.down_proj
+    with (
+        patch("auto_round.parallel.tp.moe._validate_experts", side_effect=ValueError("injected validation failure")),
+        pytest.raises(ValueError, match="injected validation failure"),
+    ):
+        prepare_tp_moe(unsharded)
+    assert unsharded.gate_up_proj is original_gate_up
+    assert unsharded.down_proj is original_down
+    assert "forward" not in unsharded.__dict__
     assert prepare_tp_moe(unsharded) == [""]
     tp_x, tp_weights = x.clone().requires_grad_(), weights.clone().requires_grad_()
     ref_x, ref_weights = x.clone().requires_grad_(), weights.clone().requires_grad_()
