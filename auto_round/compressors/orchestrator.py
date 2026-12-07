@@ -394,6 +394,9 @@ class CompressionOrchestrator(BaseOrchestrator):
             pbar = tqdm(range(0, len(block_names), nblocks))
 
         start_index = resume_state.resume_index if resume_state is not None and nblocks == 1 else 0
+        # Objects alive now (model, tokenizer, framework state) outlive the block loop; freezing
+        # them keeps the per-block gc.collect() in clear_memory from rescanning them every time.
+        gc.freeze()
         try:
             for i in range(start_index, len(block_names), nblocks):
                 if input_others_extra_blocks and block_names[i] in input_others_extra_blocks:
@@ -656,6 +659,7 @@ class CompressionOrchestrator(BaseOrchestrator):
                         (_t_reload_mark - _t_reload_start) + sum(_perf.totals.values()),
                     )
         finally:
+            gc.unfreeze()
             # join the background writers even when a block raises: a daemon killed
             # mid torch.save would leave a truncated shard file behind. join()
             # re-raises the worker's captured exception, so each join is itself
