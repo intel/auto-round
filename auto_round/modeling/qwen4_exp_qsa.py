@@ -265,6 +265,22 @@ def qsa_indexer_forward(
     return _to_attention_mask(selected, attention_mask)
 
 
+def _needs_qsa_vectorize_patch(modeling_qwen4_exp) -> bool:
+    """Return True only for transformers versions (5.16..5.25) with the legacy per-token loop.
+
+    Starting in transformers 5.26, ``Qwen4ExpTextQSAIndexer.forward`` is natively
+    vectorized via ``prepare_compression_groups`` / ``select_compression_indices``
+    and returns selected top-k indices rather than a 4D causal attention mask, so
+    applying the legacy mask-returning patch is both unnecessary and incompatible.
+    """
+    cls = getattr(modeling_qwen4_exp, "Qwen4ExpTextQSAIndexer", None)
+    if cls is None:
+        return False
+    if hasattr(modeling_qwen4_exp, "select_compression_indices"):
+        return False
+    return hasattr(modeling_qwen4_exp, "create_causal_mask")
+
+
 def patch_qwen4_exp_indexer() -> bool:
     """Install the vectorized indexer on the ``transformers`` class.
 
@@ -288,6 +304,8 @@ def patch_qwen4_exp_indexer() -> bool:
         return False
     if getattr(cls.forward, "_auto_round_vectorized", False):
         return True
+    if not _needs_qsa_vectorize_patch(modeling_qwen4_exp):
+        return False
 
     original = cls.forward
 

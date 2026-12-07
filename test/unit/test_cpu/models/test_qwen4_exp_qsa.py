@@ -28,7 +28,11 @@ qwen4_exp = pytest.importorskip(
     reason="qwen4_exp requires transformers >= 5.16",
 )
 
-from auto_round.modeling.qwen4_exp_qsa import _upstream_forward, qsa_indexer_forward  # noqa: E402
+from auto_round.modeling.qwen4_exp_qsa import (  # noqa: E402
+    _needs_qsa_vectorize_patch,
+    _upstream_forward,
+    qsa_indexer_forward,
+)
 
 
 def _reference(indexer, hidden, embeds, mask):
@@ -126,6 +130,10 @@ def _block_scores(indexer, hidden, embeds, ratio, batch_idx, query_idx, n_blocks
         return torch.relu(torch.matmul(q[batch_idx, query_idx].float(), block_keys.float().T)).sum(0)
 
 
+@unittest.skipUnless(
+    _needs_qsa_vectorize_patch(qwen4_exp),
+    "transformers >= 5.26 natively vectorizes Qwen4ExpTextQSAIndexer",
+)
 class TestQSAIndexerEquivalence(unittest.TestCase):
     """The vectorized indexer must select the same keys as the upstream loop."""
 
@@ -183,6 +191,10 @@ class TestQSAIndexerEquivalence(unittest.TestCase):
         self._assert_equivalent(batch=2, seq_len=128, ratio=8, budget=64)
 
 
+@unittest.skipUnless(
+    _needs_qsa_vectorize_patch(qwen4_exp),
+    "transformers >= 5.26 natively vectorizes Qwen4ExpTextQSAIndexer",
+)
 class TestQSAIndexerMaskContract(unittest.TestCase):
     """Mask dtype and layout follow upstream, for the installed transformers version."""
 
@@ -231,12 +243,26 @@ class TestQSAIndexerPatch(unittest.TestCase):
         from auto_round.modeling.qwen4_exp_qsa import patch_qwen4_exp_indexer
 
         cls = qwen4_exp.Qwen4ExpTextQSAIndexer
-        self.assertTrue(patch_qwen4_exp_indexer())
-        patched = cls.forward
-        self.assertTrue(patch_qwen4_exp_indexer())
-        self.assertIs(patched, cls.forward)
-        self.assertTrue(getattr(cls.forward, "_auto_round_vectorized", False))
-        self.assertIsNotNone(getattr(cls.forward, "_auto_round_original", None))
+        if _needs_qsa_vectorize_patch(qwen4_exp):
+            self.assertTrue(patch_qwen4_exp_indexer())
+            patched = cls.forward
+            self.assertTrue(patch_qwen4_exp_indexer())
+            self.assertIs(patched, cls.forward)
+            self.assertTrue(getattr(cls.forward, "_auto_round_vectorized", False))
+            self.assertIsNotNone(getattr(cls.forward, "_auto_round_original", None))
+        else:
+            self.assertFalse(patch_qwen4_exp_indexer())
+            self.assertFalse(getattr(cls.forward, "_auto_round_vectorized", False))
+            cfg = _config(32, ratio=4, budget=16)
+            layer_idx = cfg.layer_types.index("indexed_attention")
+            indexer = cls(cfg, layer_idx)
+            hidden = torch.randn(2, 32, cfg.hidden_size)
+            position_ids = torch.arange(32)[None, :].expand(3, 2, -1)
+            embeds = qwen4_exp.Qwen4ExpTextRotaryEmbedding(cfg)(hidden, position_ids)
+            mask = qwen4_exp.create_compression_mask(config=cfg, inputs_embeds=hidden, attention_mask=None, cache=None)
+            with torch.no_grad():
+                selected = indexer(hidden, embeds, mask)
+            self.assertEqual(selected.shape[:2], (2, 32))
 
 
 if __name__ == "__main__":
