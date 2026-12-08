@@ -332,6 +332,27 @@ class TestAutoRound:
         rel_err = ((packed_logits - fake_logits).norm() / fake_logits.norm()).item()
         assert rel_err < 1e-2, rel_err
 
+    @pytest.mark.parametrize(
+        "scheme,warns", [("W5A16", True), ("W6A16", True), ("W7A16", True), ("W4A16", False), ("W8A16", False)]
+    )
+    def test_5_6_7bit_auto_round_export_warns_about_vllm(self, scheme, warns):
+        # vLLM's GPTQ/Marlin kernels only cover 4/8-bit, so 5/6/7-bit exports warn.
+        from unittest.mock import patch
+
+        from auto_round.logger import logger
+
+        autoround = AutoRound(self.model_name, self.tokenizer, scheme=scheme, iters=0)
+        autoround.post_init()
+        with patch.object(logger, "warning_once") as warning_once:
+            resolve_formats(
+                ResolvedScheme.from_scheme(autoround.scheme_context),
+                format="auto_round",
+                model=autoround.model_context.model,
+                scale_dtype=autoround.scale_dtype,
+            )
+        vllm_warnings = [c for c in warning_once.call_args_list if "vLLM" in str(c.args[0])]
+        assert bool(vllm_warnings) == warns
+
     def test_5bit_sym_plain_gptq_format_still_rejected(self):
         # Upstream GPTQ kernels cannot read the 5/6/7-bit bit-stream layout.
         autoround = AutoRound(self.model_name, self.tokenizer, scheme="W5A16", iters=0)

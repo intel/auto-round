@@ -68,6 +68,12 @@ class AutoGPTQFormat(OutputFormat):
                 f"{self.EXTENDED_BITS} bit packing is only defined for the `auto_round` format family, "
                 "please export to `auto_round` or `auto_round:auto_gptq`."
             )
+        if scheme.bits in self.EXTENDED_BITS:
+            logger.warning_once(
+                "bits=%d is not supported by vLLM's GPTQ/GPTQ-Marlin kernels (4/8-bit only). vLLM (>=0.30) loads "
+                "5/6/7-bit AutoRound checkpoints only on CUDA, via its humming kernel; CPU/XPU serving is unsupported.",
+                scheme.bits,
+            )
         if not scheme.sym:
             logger.warning(
                 "the asymmetrical kernel of the GPTQ format may result in a noticeable accuracy drop,"
