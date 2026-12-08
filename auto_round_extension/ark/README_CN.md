@@ -44,6 +44,18 @@ ARK 算子已集成到以下项目：
 
 > **W4A8 / W2A8 重缩放（QQQ 风格）**：XPU 上支持将低比特权重（INT2/INT4）重缩放为 INT8，并通过 INT8 GEMM 计算，避免 FP16 反量化。该功能通过环境变量 `ARK_AUTO_S8` 自动启用，详见 [xpu_wrapper.hpp](auto_round_kernel/wrapper/include/xpu_wrapper.hpp)。
 
+**XPU 上的稠密 W4A16（SYCL TLA）**
+
+K64 split-K4（`M=1`）**默认开启**。调用满足以下条件时走 split-K4：`N <= 65536` 且 `N % 128 == 0`，`K` 可均分为 4 段且每段与分组边界对齐（`K % (4*max(64, blocksize)) == 0`），打包权重大于 8 MiB（INT4 元素数 `K*N > 16 * 1024 * 1024`）。设置 `ARK_WOQ_S4_DPAS_SPLIT_K4_M1=0` 可显式回退到 GEMV。
+
+split-K4 路由支持 `32` 到 `4096` 范围内为 2 的幂的 group size，与 `M>1` dense S4 DPAS 路由一致。该路由还要求对称 INT4 权重、FP16 内核输入输出、group-major FP16 scale，以及未处于图录制状态的有序队列。每个队列复用 1 MiB 的 FP32 临时空间（`4 * 65536` 个 float）；四份 FP32 partial 求和后加一次可选 bias，再转为 FP16。Split-K 改变累加顺序，输出不保证与不切分 DPAS 逐位相等。
+
+不满足这些条件的单行调用回退到 GEMV。权重打包和 dtype 转换不变。split-K4 调度检查的是内核 dtype，因此已转为 FP16 的 BF16 输入也可能命中。8 MiB 打包权重门槛让小规模调用继续走 GEMV，避免内核启动与临时空间开销抵消 split-K4 的收益。
+
+**XPU 上的稠密 W4A16（SYCL TLA），`M=2..8`**
+
+同样的 K64 split-K4 路由也支持小批量 `M=2..8`。**默认关闭**；设置 `ARK_WOQ_S4_DPAS_MGT1=split4` 启用。结构规则与 `M=1` 相同（`N <= 65536`、`N % 128 == 0`、`K % (4*max(64, blocksize)) == 0`、打包权重 > 8 MiB、对称 INT4、FP16 输入输出、group-major FP16 scale、2 的幂 group size、未处于图录制状态的有序队列）。`M<=4` 复用 m4 tile（多余行被谓词屏蔽）；`M=5..8` 用 m8 tile。临时空间按 `4 * M * N` 个 FP32 float 分配（`M<=4` 时 2 MiB，`M=5..8` 时 `N=65536` 下 4 MiB）。关闭（默认）时，`M>1` 维持现有的 K32 不切分 dense S4 DPAS 路由。在单张 `0x674f`（Xe3）GPU 上，group size 128 时 split-K4 相对 K32 不切分基线的中位加速比为 1.32–1.37x（`M=2..8`），峰值 ~3.1x（16384x2048）。完整 sweep 见 [`pr2676-repro/PERFORMANCE.md`](pr2676-repro/PERFORMANCE.md)。
+
 ### 支持的数据类型
 
 #### CPU
