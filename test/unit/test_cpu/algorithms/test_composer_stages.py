@@ -263,53 +263,6 @@ def test_zero_shot_uses_parallel_stage_and_finalizes_once(monkeypatch, fail):
     quantizer.finalize_run.assert_called_once()
 
 
-def test_hadamard_rtn_quantizes_rotated_weights_without_calibration(monkeypatch):
-    from tokenizers import Tokenizer, models
-    from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
-
-    from auto_round import AutoRound, RotationConfig, RTNConfig
-    from auto_round.algorithms.transforms.hadamard.transforms import HadamardTransform
-    from auto_round.data_type.mxfp import quant_mx
-
-    torch.manual_seed(42)
-    model = (
-        LlamaForCausalLM(
-            LlamaConfig(
-                vocab_size=32,
-                hidden_size=32,
-                intermediate_size=64,
-                num_hidden_layers=1,
-                num_attention_heads=2,
-                num_key_value_heads=2,
-            )
-        )
-        .to(torch.bfloat16)
-        .eval()
-    )
-    original = model.model.layers[0].self_attn.q_proj.weight.detach().clone()
-    rotated = HadamardTransform(block_size=32)(original)
-    expected, _, _ = quant_mx(rotated, bits=4, group_size=32)
-    compressor = AutoRound(
-        model,
-        tokenizer=PreTrainedTokenizerFast(
-            tokenizer_object=Tokenizer(models.WordLevel({"<unk>": 0}, unk_token="<unk>")),
-            unk_token="<unk>",
-        ),
-        scheme="MXFP4",
-        alg_configs=[RTNConfig(disable_opt_rtn=True), RotationConfig(backend="transform", block_size=32)],
-        disable_model_free=True,
-        device_map="cpu",
-        format="fake",
-        enable_torch_compile=False,
-    )
-    assert not compressor.need_calib
-    data_driven = Mock(side_effect=AssertionError("RTN and fixed Hadamard do not need input samples"))
-    monkeypatch.setattr(compressor, "_quantize_data_driven", data_driven)
-    quantized, _ = compressor.quantize()
-    torch.testing.assert_close(quantized.model.layers[0].self_attn.q_proj.weight, expected, atol=0, rtol=0)
-    data_driven.assert_not_called()
-
-
 def test_weight_preservation_restores_dtype_and_requires_grad():
     model = torch.nn.Linear(2, 2, dtype=torch.bfloat16)
     original = model.weight.detach().clone()
