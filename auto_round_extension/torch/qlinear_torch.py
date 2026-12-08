@@ -432,13 +432,13 @@ class QuantLinear(GenericBitPackingMixin, nn.Module):
             weight = weight.reshape(weight.shape[0] * weight.shape[1], weight.shape[2])
         if hasattr(self, "g_idx"):
             num_itr = self.g_idx.shape[0] // self.infeatures
-            num_dim = self.g_idx.shape[0] // num_itr
+            num_dim = self.outfeatures // num_itr
             weights = []
             for i in range(num_itr):
                 scale_i = self.scales[:, i * num_dim : (i + 1) * num_dim]
                 weight_i = weight[:, i * num_dim : (i + 1) * num_dim]
                 zeros_i = zeros[:, i * num_dim : (i + 1) * num_dim]
-                g_idx_i = self.g_idx[i * num_dim : (i + 1) * num_dim]
+                g_idx_i = self.g_idx[i * self.infeatures : (i + 1) * self.infeatures]
                 weights.append(scale_i[g_idx_i.long()] * (weight_i - zeros_i[g_idx_i.long()]))
             weights = torch.cat(weights, dim=1)
         else:
