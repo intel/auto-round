@@ -338,7 +338,11 @@ static void sagev1_impl(torch_ptr stream, torch_ptr Q, torch_ptr K, torch_ptr V,
                         int scale_block_size, int q_dtype, int k_dtype, int v_dtype, int o_dtype,
                         int batch, int num_heads_q, int num_heads_kv, int seq_len_q, int seq_len_kv, int head_dim,
                         float softmax_scale, bool is_causal, bool use_int8_pv,
-                        int tensor_layout, bool use_mean_bias, torch_ptr lse = 0) {
+                        int tensor_layout, bool use_mean_bias, torch_ptr lse = 0,
+                        int q_stride_s_in = -1, int q_stride_d_in = -1, int q_stride_h_in = -1, int q_stride_b_in = -1,
+                        int k_stride_s_in = -1, int k_stride_d_in = -1, int k_stride_h_in = -1, int k_stride_b_in = -1,
+                        int v_stride_d_in = -1, int v_stride_s_in = -1,
+                        int v_stride_h_in = -1, int v_stride_b_in = -1) {
   if (mask && is_causal) {
     throw std::invalid_argument("ark::sagev1: mask and is_causal cannot both be set");
   }
@@ -348,6 +352,14 @@ static void sagev1_impl(torch_ptr stream, torch_ptr Q, torch_ptr K, torch_ptr V,
   if (q_dtype != (int)BTLA_DTYPE::F16 && q_dtype != (int)BTLA_DTYPE::BF16) {
     throw std::invalid_argument("ark::sagev1: only F16 and BF16 are supported for q_dtype");
   }
+  // Strides are expressed in elements following the tensor_layout dimension order.
+  // A stride left at its default (-1) falls back to the canonical (packed) stride
+  // derived from the shape, preserving the previous behaviour for contiguous inputs.
+  // Passing the real tensor strides lets strided views (e.g. fused-QKV projections
+  // with a non-canonical batch/head stride) reach the strided quantization kernels
+  // without the caller materializing contiguous Q/K/V copies. The head-dimension
+  // stride is always 1 for Q/K/V (enforced by the Python layer); O is freshly
+  // allocated contiguous so its strides are always derived from the shape.
   int q_stride_s, q_stride_d, q_stride_h, q_stride_b;
   int k_stride_s, k_stride_d, k_stride_h, k_stride_b;
   int v_stride_d, v_stride_s, v_stride_h, v_stride_b;
@@ -366,6 +378,22 @@ static void sagev1_impl(torch_ptr stream, torch_ptr Q, torch_ptr K, torch_ptr V,
     k_stride_s = k_hd;            k_stride_d = 1;    k_stride_h = head_dim;  k_stride_b = seq_len_kv * k_hd;
     v_stride_d = 1;               v_stride_s = k_hd; v_stride_h = head_dim;  v_stride_b = seq_len_kv * k_hd;
     o_stride_s = q_hd;            o_stride_d = 1;    o_stride_h = head_dim;  o_stride_b = seq_len_q * q_hd;
+  }
+  // Override canonical strides with caller-supplied ones where provided.
+  if (q_stride_s_in >= 0) q_stride_s = q_stride_s_in;
+  if (q_stride_d_in >= 0) q_stride_d = q_stride_d_in;
+  if (q_stride_h_in >= 0) q_stride_h = q_stride_h_in;
+  if (q_stride_b_in >= 0) q_stride_b = q_stride_b_in;
+  if (k_stride_s_in >= 0) k_stride_s = k_stride_s_in;
+  if (k_stride_d_in >= 0) k_stride_d = k_stride_d_in;
+  if (k_stride_h_in >= 0) k_stride_h = k_stride_h_in;
+  if (k_stride_b_in >= 0) k_stride_b = k_stride_b_in;
+  if (v_stride_d_in >= 0) v_stride_d = v_stride_d_in;
+  if (v_stride_s_in >= 0) v_stride_s = v_stride_s_in;
+  if (v_stride_h_in >= 0) v_stride_h = v_stride_h_in;
+  if (v_stride_b_in >= 0) v_stride_b = v_stride_b_in;
+  if (q_stride_d != 1 || k_stride_d != 1 || v_stride_d != 1) {
+    throw std::invalid_argument("ark::sagev1: head-dim stride must be 1 for Q/K/V");
   }
 #ifdef ARK_XPU
   if (use_int8_pv) {
@@ -391,20 +419,32 @@ static void sagev1(torch_ptr stream, torch_ptr Q, torch_ptr K, torch_ptr V, torc
                    int scale_block_size,
                    int q_dtype, int k_dtype, int v_dtype, int o_dtype, int batch, int num_heads_q, int num_heads_kv,
                    int seq_len_q, int seq_len_kv, int head_dim, float softmax_scale, bool is_causal,
-                   int tensor_layout, bool use_mean_bias, torch_ptr lse = 0) {
+                   int tensor_layout, bool use_mean_bias, torch_ptr lse = 0,
+                   int q_stride_s_in = -1, int q_stride_d_in = -1, int q_stride_h_in = -1, int q_stride_b_in = -1,
+                   int k_stride_s_in = -1, int k_stride_d_in = -1, int k_stride_h_in = -1, int k_stride_b_in = -1,
+                   int v_stride_d_in = -1, int v_stride_s_in = -1,
+                   int v_stride_h_in = -1, int v_stride_b_in = -1) {
   sagev1_impl(stream, Q, K, V, O, mask, scale_block_size, q_dtype, k_dtype, v_dtype, o_dtype, batch,
               num_heads_q, num_heads_kv, seq_len_q, seq_len_kv, head_dim, softmax_scale, is_causal, false,
-              tensor_layout, use_mean_bias, lse);
+              tensor_layout, use_mean_bias, lse, q_stride_s_in, q_stride_d_in, q_stride_h_in, q_stride_b_in,
+              k_stride_s_in, k_stride_d_in, k_stride_h_in, k_stride_b_in, v_stride_d_in, v_stride_s_in,
+              v_stride_h_in, v_stride_b_in);
 }
 
 static void sagev1_pvi8(torch_ptr stream, torch_ptr Q, torch_ptr K, torch_ptr V, torch_ptr O, torch_ptr mask,
                         int scale_block_size,
                         int q_dtype, int k_dtype, int v_dtype, int o_dtype, int batch, int num_heads_q, int num_heads_kv,
                         int seq_len_q, int seq_len_kv, int head_dim, float softmax_scale, bool is_causal,
-                        int tensor_layout, bool use_mean_bias, torch_ptr lse = 0) {
+                        int tensor_layout, bool use_mean_bias, torch_ptr lse = 0,
+                        int q_stride_s_in = -1, int q_stride_d_in = -1, int q_stride_h_in = -1, int q_stride_b_in = -1,
+                        int k_stride_s_in = -1, int k_stride_d_in = -1, int k_stride_h_in = -1, int k_stride_b_in = -1,
+                        int v_stride_d_in = -1, int v_stride_s_in = -1,
+                        int v_stride_h_in = -1, int v_stride_b_in = -1) {
   sagev1_impl(stream, Q, K, V, O, mask, scale_block_size, q_dtype, k_dtype, v_dtype, o_dtype, batch,
               num_heads_q, num_heads_kv, seq_len_q, seq_len_kv, head_dim, softmax_scale, is_causal, true,
-              tensor_layout, use_mean_bias, lse);
+              tensor_layout, use_mean_bias, lse, q_stride_s_in, q_stride_d_in, q_stride_h_in, q_stride_b_in,
+              k_stride_s_in, k_stride_d_in, k_stride_h_in, k_stride_b_in, v_stride_d_in, v_stride_s_in,
+              v_stride_h_in, v_stride_b_in);
 }
 
 static void sage(torch_ptr stream, torch_ptr Q, torch_ptr K, torch_ptr V, torch_ptr O, torch_ptr mask,
@@ -1751,7 +1791,11 @@ PYBIND11_MODULE(PY_NAME, m) {
         pybind11::arg("batch"), pybind11::arg("num_heads_q"), pybind11::arg("num_heads_kv"),
         pybind11::arg("seq_len_q"), pybind11::arg("seq_len_kv"),
         pybind11::arg("head_dim"), pybind11::arg("softmax_scale"), pybind11::arg("is_causal"),
-        pybind11::arg("tensor_layout"), pybind11::arg("use_mean_bias"), pybind11::arg("lse") = 0);
+        pybind11::arg("tensor_layout"), pybind11::arg("use_mean_bias"), pybind11::arg("lse") = 0,
+        pybind11::arg("q_stride_s") = -1, pybind11::arg("q_stride_d") = -1, pybind11::arg("q_stride_h") = -1,
+        pybind11::arg("q_stride_b") = -1, pybind11::arg("k_stride_s") = -1, pybind11::arg("k_stride_d") = -1,
+        pybind11::arg("k_stride_h") = -1, pybind11::arg("k_stride_b") = -1, pybind11::arg("v_stride_d") = -1,
+        pybind11::arg("v_stride_s") = -1, pybind11::arg("v_stride_h") = -1, pybind11::arg("v_stride_b") = -1);
   // High-level SAGEV1 PVi8 API: input Q/K/V are FP16 and quantized internally.
   m.def("sagev1_pvi8", &ark::sagev1_pvi8, pybind11::arg("stream"), pybind11::arg("Q"), pybind11::arg("K"),
         pybind11::arg("V"), pybind11::arg("O"), pybind11::arg("mask"),
@@ -1760,7 +1804,11 @@ PYBIND11_MODULE(PY_NAME, m) {
         pybind11::arg("batch"), pybind11::arg("num_heads_q"), pybind11::arg("num_heads_kv"),
         pybind11::arg("seq_len_q"), pybind11::arg("seq_len_kv"),
         pybind11::arg("head_dim"), pybind11::arg("softmax_scale"), pybind11::arg("is_causal"),
-        pybind11::arg("tensor_layout"), pybind11::arg("use_mean_bias"), pybind11::arg("lse") = 0);
+        pybind11::arg("tensor_layout"), pybind11::arg("use_mean_bias"), pybind11::arg("lse") = 0,
+        pybind11::arg("q_stride_s") = -1, pybind11::arg("q_stride_d") = -1, pybind11::arg("q_stride_h") = -1,
+        pybind11::arg("q_stride_b") = -1, pybind11::arg("k_stride_s") = -1, pybind11::arg("k_stride_d") = -1,
+        pybind11::arg("k_stride_h") = -1, pybind11::arg("k_stride_b") = -1, pybind11::arg("v_stride_d") = -1,
+        pybind11::arg("v_stride_s") = -1, pybind11::arg("v_stride_h") = -1, pybind11::arg("v_stride_b") = -1);
   m.def("sage", &ark::sage, pybind11::arg("stream"), pybind11::arg("Q"), pybind11::arg("K"),
         pybind11::arg("V"), pybind11::arg("O"), pybind11::arg("mask"),
         pybind11::arg("scale_block_size"),

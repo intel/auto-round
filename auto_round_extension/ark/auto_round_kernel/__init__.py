@@ -1539,9 +1539,14 @@ def sagev1(
     lib = get_lib(query)
     stream = get_stream(query)
 
-    _validate_canonical_strides(query, "Q", tensor_layout)
-    _validate_canonical_strides(key, "K", tensor_layout)
-    _validate_canonical_strides(value, "V", tensor_layout)
+    # Forward the real tensor strides instead of requiring canonical (packed) layouts:
+    # the strided quantization + attention kernels handle non-contiguous Q/K/V views
+    # (e.g. fused-QKV projections) directly, avoiding three BF16 staging copies.
+    # ``_validate_attention_geometry`` already enforces the invariants the kernels need:
+    # head-dim stride == 1 and all strides strictly positive.
+    q_stride_s, q_stride_d, q_stride_h, q_stride_b = _attention_strides_qko(query, tensor_layout)
+    k_stride_s, k_stride_d, k_stride_h, k_stride_b = _attention_strides_qko(key, tensor_layout)
+    v_stride_d, v_stride_s, v_stride_h, v_stride_b = _attention_strides_v(value, tensor_layout)
 
     O = _empty_attention_output(
         B,
@@ -1579,6 +1584,18 @@ def sagev1(
         layout_code,
         bool(smooth_k),
         LSE.data_ptr() if LSE is not None else 0,
+        q_stride_s,
+        q_stride_d,
+        q_stride_h,
+        q_stride_b,
+        k_stride_s,
+        k_stride_d,
+        k_stride_h,
+        k_stride_b,
+        v_stride_d,
+        v_stride_s,
+        v_stride_h,
+        v_stride_b,
     )
 
     if return_lse:
@@ -1646,9 +1663,11 @@ def sagev1_pvi8(
     lib = get_lib(query)
     stream = get_stream(query)
 
-    _validate_canonical_strides(query, "Q", tensor_layout)
-    _validate_canonical_strides(key, "K", tensor_layout)
-    _validate_canonical_strides(value, "V", tensor_layout)
+    # See ``sagev1``: forward the real tensor strides so strided fused-QKV views are
+    # read directly by the strided quantization + attention kernels.
+    q_stride_s, q_stride_d, q_stride_h, q_stride_b = _attention_strides_qko(query, tensor_layout)
+    k_stride_s, k_stride_d, k_stride_h, k_stride_b = _attention_strides_qko(key, tensor_layout)
+    v_stride_d, v_stride_s, v_stride_h, v_stride_b = _attention_strides_v(value, tensor_layout)
 
     O = _empty_attention_output(
         B,
@@ -1686,6 +1705,18 @@ def sagev1_pvi8(
         layout_code,
         bool(smooth_k),
         LSE.data_ptr() if LSE is not None else 0,
+        q_stride_s,
+        q_stride_d,
+        q_stride_h,
+        q_stride_b,
+        k_stride_s,
+        k_stride_d,
+        k_stride_h,
+        k_stride_b,
+        v_stride_d,
+        v_stride_s,
+        v_stride_h,
+        v_stride_b,
     )
 
     if return_lse:
