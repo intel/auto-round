@@ -19,3 +19,4 @@ auto_round_extension/ark/auto_round_kernel/*.so
 graphify-out/
 .hypothesis/
 rrq_output/
+tmp/
