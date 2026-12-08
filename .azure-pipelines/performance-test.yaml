@@ -41,7 +41,14 @@ stages:
 
         steps:
           - script: |
-              rm -fr ${BUILD_SOURCESDIRECTORY} || sudo rm -fr ${BUILD_SOURCESDIRECTORY} || true
+              rm -fr "${BUILD_SOURCESDIRECTORY}" || true
+              if [ -d "${BUILD_SOURCESDIRECTORY}" ] && \
+                 find "${BUILD_SOURCESDIRECTORY}" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
+                echo "Workspace still has files, removing them from a privileged helper container."
+                docker run --rm -v "${BUILD_SOURCESDIRECTORY}":/auto-round \
+                  intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04 \
+                  bash -c 'find /auto-round -mindepth 1 -delete' || true
+              fi
             displayName: "Clean workspace"
 
           - checkout: self
@@ -85,6 +92,13 @@ stages:
               bash -c "cd /auto-round/.azure-pipelines/scripts/performance \
                 && bash perf_test.sh --model_name=$(model_name) --scheme=$(scheme)"
             displayName: "Run performance test"
+
+          - script: |
+              docker run --rm -v "${BUILD_SOURCESDIRECTORY}":/auto-round \
+                intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04 \
+                chown -R "$(id -u):$(id -g)" /auto-round
+            condition: always()
+            displayName: "Restore workspace ownership"
 
           - task: Bash@3
             condition: always()
