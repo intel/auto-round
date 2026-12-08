@@ -61,7 +61,7 @@ steps:
           targetType: "inline"
           script: |
             docker run -dit --disable-content-trust --privileged --name=${{ parameters.containerName }} --shm-size="2g" \
-              -v ${BUILD_SOURCESDIRECTORY}:/auto-round -v /tf_dataset:/tf_dataset -v /tf_dataset2:/tf_dataset2 \
+              -v ${BUILD_SOURCESDIRECTORY}:/auto-round -v /data:/data \
               ${{ parameters.repoName }}:${{ parameters.repoTag }}
             echo "Show the container list after docker run ... "
             docker ps -a
