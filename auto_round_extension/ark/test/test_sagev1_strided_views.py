@@ -1,0 +1,90 @@
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+
+"""Correctness tests for strided (fused-QKV) Q/K/V views in the ARK SageV1 path.
+
+Covers intel/auto-round#2737: a fused QKV projection hands attention three views that
+share one backing buffer, so their batch/head strides are non-canonical even though the
+head-dimension stays contiguous. SageV1 must read those views directly instead of
+requiring the caller to materialize contiguous copies.
+"""
+
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import auto_round_kernel
+
+pytestmark = pytest.mark.skipif(
+    not (hasattr(torch, "xpu") and torch.xpu.is_available()),
+    reason="XPU not available",
+)
+
+
+def _make_fused(batch, heads, heads_kv, seq, head_dim, layout, dtype, seed):
+    torch.manual_seed(seed)
+    qkv_dim = (heads + 2 * heads_kv) * head_dim
+    qkv = torch.randn(batch, seq, qkv_dim, device="xpu", dtype=dtype)
+    q = qkv[..., : heads * head_dim].view(batch, seq, heads, head_dim)
+    k = qkv[..., heads * head_dim : (heads + heads_kv) * head_dim].view(batch, seq, heads_kv, head_dim)
+    v = qkv[..., (heads + heads_kv) * head_dim :].view(batch, seq, heads_kv, head_dim)
+    if layout == "HND":
+        return q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    return q, k, v
+
+
+def _reference(q, k, v, layout, enable_gqa=False):
+    # torch SDPA is HND; sagev1 returns output in the input layout.
+    qh, kh, vh = (q, k, v) if layout == "HND" else (q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+    out = torch.nn.functional.scaled_dot_product_attention(qh.float(), kh.float(), vh.float(), enable_gqa=enable_gqa)
+    return out if layout == "HND" else out.transpose(1, 2)
+
+
+@pytest.mark.parametrize("layout", ["HND", "NHD"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_sagev1_matches_contiguous_for_fused_qkv_views(layout, dtype):
+    # Non-canonical batch/head strides, head-dim contiguous (the #2737 contract).
+    q, k, v = _make_fused(1, 8, 8, 465, 128, layout, dtype, seed=1)
+    assert not q.is_contiguous()
+
+    out = auto_round_kernel.sagev1(q, k, v, tensor_layout=layout)
+    expected = _reference(q, k, v, layout)
+    torch.xpu.synchronize()
+
+    assert torch.isfinite(out.float()).all()
+    torch.testing.assert_close(out.float(), expected, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("layout", ["HND", "NHD"])
+def test_sagev1_strided_matches_contiguous_copy(layout):
+    # The strided path and the previously-required .contiguous() path must agree bit-for-bit
+    # closely, proving the fix removes the copies without changing results.
+    q, k, v = _make_fused(2, 4, 4, 512, 128, layout, torch.float16, seed=7)
+    out_strided = auto_round_kernel.sagev1(q, k, v, tensor_layout=layout)
+    out_contig = auto_round_kernel.sagev1(q.contiguous(), k.contiguous(), v.contiguous(), tensor_layout=layout)
+    torch.xpu.synchronize()
+    torch.testing.assert_close(out_strided, out_contig, atol=1e-2, rtol=1e-2)
+
+
+def test_sagev1_real_h3_contract():
+    # The exact single-GPU contract captured in the issue: B=1 H=56 S=465 D=128 BF16.
+    q, k, v = _make_fused(1, 56, 56, 465, 128, "HND", torch.bfloat16, seed=2024)
+    out = auto_round_kernel.sagev1(q, k, v, tensor_layout="HND")
+    expected = _reference(q, k, v, "HND")
+    torch.xpu.synchronize()
+    assert torch.isfinite(out.float()).all()
+    cos = torch.nn.functional.cosine_similarity(out.float().flatten(), expected.flatten(), dim=0).item()
+    assert cos > 0.999, f"cosine similarity too low: {cos}"
+
+
+def test_sagev1_gqa_strided_views():
+    # GQA: fused buffer with Hq heads and 1 shared KV head, strided KV view.
+    q, k, v = _make_fused(1, 16, 4, 256, 128, "HND", torch.float16, seed=11)
+    out = auto_round_kernel.sagev1(q, k, v, tensor_layout="HND")
+    expected = _reference(q, k, v, "HND", enable_gqa=True)
+    torch.xpu.synchronize()
+    torch.testing.assert_close(out.float(), expected, atol=2e-2, rtol=2e-2)
