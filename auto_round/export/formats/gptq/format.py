@@ -68,6 +68,12 @@ class AutoGPTQFormat(OutputFormat):
                 f"{self.EXTENDED_BITS} bit packing is only defined for the `auto_round` format family, "
                 "please export to `auto_round` or `auto_round:auto_gptq`."
             )
+        if scheme.bits in self.EXTENDED_BITS:
+            logger.warning_once(
+                "bits=%d is not supported by vLLM's GPTQ/GPTQ-Marlin kernels (4/8-bit only). vLLM (>=0.30) loads "
+                "5/6/7-bit AutoRound checkpoints only on CUDA, via its humming kernel; CPU/XPU serving is unsupported.",
+                scheme.bits,
+            )
         if not scheme.sym:
             logger.warning(
                 "the asymmetrical kernel of the GPTQ format may result in a noticeable accuracy drop,"
@@ -82,7 +88,11 @@ class AutoGPTQFormat(OutputFormat):
     @classmethod
     def check_scheme_args(cls, scheme: QuantizationScheme) -> bool:
         error_logs = []
-        if scheme.bits not in [2, 3, 4, 8, 16]:
+        # EXTENDED_BITS pass here: ``auto_round`` delegates symmetric int schemes to this
+        # class as ``auto_round:auto_gptq``, which packs 5/6/7 bits with the generic
+        # bit-stream layout. ``check_and_reset_format`` still rejects them for the plain
+        # ``auto_gptq``/``gptqmodel`` outputs, whose kernels cannot read that layout.
+        if scheme.bits not in [2, 3, 4, 8, 16, *cls.EXTENDED_BITS]:
             error_logs.append(f"bits={scheme.bits}")
         if not re.search("int", scheme.data_type):
             error_logs.append(f"data_type={scheme.data_type}")
