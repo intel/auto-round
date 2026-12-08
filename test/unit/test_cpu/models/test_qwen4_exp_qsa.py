@@ -19,6 +19,7 @@ Qwen3.8-Flash-Next take minutes each during tuning.
 """
 
 import unittest
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -27,6 +28,7 @@ qwen4_exp = pytest.importorskip(
     "transformers.models.qwen4_exp.modeling_qwen4_exp",
     reason="qwen4_exp requires transformers >= 5.16",
 )
+from transformers.masking_utils import create_compression_mask
 
 from auto_round.modeling.qwen4_exp_qsa import (  # noqa: E402
     _needs_qsa_vectorize_patch,
@@ -90,19 +92,20 @@ def _config(seq_len: int, ratio: int = 4, budget: int = 64):
     return cfg
 
 
-def _build_inputs(cfg, batch, seq_len, device, dtype):
+def _build_inputs(cfg, batch, seq_len, device, dtype, attention_mask=None, cu_seq_lens_q=None):
     layer_idx = cfg.layer_types.index("indexed_attention")
     indexer = qwen4_exp.Qwen4ExpTextQSAIndexer(cfg, layer_idx).to(device, dtype)
 
     hidden = torch.randn(batch, seq_len, cfg.hidden_size, device=device, dtype=dtype)
     position_ids = torch.arange(seq_len, device=device)[None, :].expand(batch, -1)
-    mask = qwen4_exp.create_causal_mask(
+    mask = create_compression_mask(
         config=cfg,
         inputs_embeds=hidden,
-        attention_mask=None,
-        past_key_values=None,
-        position_ids=position_ids,
-        allow_is_causal_skip=False,
+        attention_mask=attention_mask,
+        cache=None,
+        layer_idx=layer_idx,
+        group_size=indexer.compress_ratio,
+        cu_seq_lens_q=cu_seq_lens_q,
     )
     embeds = qwen4_exp.Qwen4ExpTextRotaryEmbedding(cfg).to(device)(hidden.float(), position_ids)
     return indexer, hidden, mask, embeds
@@ -155,13 +158,11 @@ class TestQSAIndexerEquivalence(unittest.TestCase):
         cfg, indexer, hidden, mask, embeds, expected, actual = self._compare(batch, seq_len, ratio, budget)
         for b in range(batch):
             for q in torch.nonzero((expected[b, 0] != actual[b, 0]).any(dim=-1)).flatten().tolist():
-                n_blocks = int(mask[b, 0, q].sum()) // ratio
+                n_blocks = int(mask[b, q + 1]) // ratio
                 scores = _block_scores(indexer, hidden, embeds, ratio, b, q, n_blocks)
 
                 def chosen(m):
-                    return sorted(
-                        {k // ratio for k in m[b, 0, q].nonzero().flatten().tolist() if k // ratio < n_blocks}
-                    )
+                    return sorted({token // ratio for token in m[b, q].tolist() if 0 <= token < mask[b, q + 1]})
 
                 self.assertEqual(
                     sorted(scores[chosen(expected)].tolist()),
@@ -196,44 +197,61 @@ class TestQSAIndexerEquivalence(unittest.TestCase):
     "transformers >= 5.26 natively vectorizes Qwen4ExpTextQSAIndexer",
 )
 class TestQSAIndexerMaskContract(unittest.TestCase):
-    """Mask dtype and layout follow upstream, for the installed transformers version."""
+    """The indexer consumes cumulative compression counts and returns KV indices."""
 
-    def test_float_mask_follows_upstream_dtype(self):
+    def test_cumulative_mask_matches_upstream(self):
         cfg = _config(64)
         indexer, hidden, mask, embeds = _build_inputs(cfg, 1, 64, "cpu", torch.float32)
-        float_mask = torch.where(mask, torch.zeros((), dtype=torch.float32), torch.finfo(torch.float32).min)
-        expected = _reference(indexer, hidden, embeds, float_mask)
-        with torch.no_grad():
-            actual = qsa_indexer_forward(indexer, hidden, embeds, float_mask, None)
-        self.assertEqual(expected.dtype, actual.dtype)
-        self.assertTrue(torch.equal(expected, actual))
-
-    def test_bool_mask_stays_bool(self):
-        cfg = _config(64)
-        indexer, hidden, mask, embeds = _build_inputs(cfg, 1, 64, "cpu", torch.float32)
+        self.assertEqual(mask.shape, (1, 65))
+        self.assertEqual(mask.dtype, torch.long)
+        torch.testing.assert_close(mask[0], torch.arange(65))
+        expected = _reference(indexer, hidden, embeds, mask)
         with torch.no_grad():
             actual = qsa_indexer_forward(indexer, hidden, embeds, mask, None)
-        self.assertEqual(actual.dtype, torch.bool)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     def test_left_padded_mask_matches_upstream(self):
         """Non-prefix rows (left padding) must keep the real visible key positions."""
         cfg = _config(32, ratio=4, budget=16)
-        indexer, hidden, _, embeds = _build_inputs(cfg, 2, 32, "cpu", torch.float32)
         attention_mask = torch.ones(2, 32, dtype=torch.long)
         attention_mask[0, :8] = 0
-        mask = qwen4_exp.create_causal_mask(
-            config=cfg,
-            inputs_embeds=hidden,
-            attention_mask=attention_mask,
-            past_key_values=None,
-            position_ids=torch.arange(32)[None, :].expand(2, -1),
-            allow_is_causal_skip=False,
-        )
-        self.assertEqual(int(mask[0, 0, 31].nonzero()[0]), 8)  # row starts after the padding
+        indexer, hidden, mask, embeds = _build_inputs(cfg, 2, 32, "cpu", torch.float32, attention_mask=attention_mask)
+        torch.testing.assert_close(mask[0, :9], torch.zeros(9, dtype=torch.long))
+        torch.testing.assert_close(mask[0, 9:], torch.arange(1, 25))
         expected = _reference(indexer, hidden, embeds, mask)
         with torch.no_grad():
             actual = qsa_indexer_forward(indexer, hidden, embeds, mask, None)
-        self.assertTrue(torch.equal(expected, actual))
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        selected = actual[0][actual[0] >= 0]
+        self.assertTrue(torch.all(selected >= 8))
+
+    def test_right_padded_mask_matches_upstream(self):
+        cfg = _config(32, ratio=4, budget=16)
+        attention_mask = torch.ones(2, 32, dtype=torch.long)
+        attention_mask[0, 24:] = 0
+        indexer, hidden, mask, embeds = _build_inputs(cfg, 2, 32, "cpu", torch.float32, attention_mask=attention_mask)
+        expected = _reference(indexer, hidden, embeds, mask)
+        with torch.no_grad():
+            actual = qsa_indexer_forward(indexer, hidden, embeds, mask, None)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        selected = actual[0][actual[0] >= 0]
+        self.assertTrue(torch.all(selected < 24))
+
+    def test_packed_mask_falls_back_to_upstream(self):
+        cfg = _config(16, ratio=4, budget=8)
+        indexer, hidden, mask, embeds = _build_inputs(
+            cfg,
+            1,
+            16,
+            "cpu",
+            torch.float32,
+            cu_seq_lens_q=torch.tensor([0, 5, 16]),
+        )
+        self.assertEqual(mask.ndim, 1)
+        expected = _reference(indexer, hidden, embeds, mask)
+        with torch.no_grad():
+            actual = qsa_indexer_forward(indexer, hidden, embeds, mask, None)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 class TestQSAIndexerPatch(unittest.TestCase):
@@ -263,6 +281,19 @@ class TestQSAIndexerPatch(unittest.TestCase):
             with torch.no_grad():
                 selected = indexer(hidden, embeds, mask)
             self.assertEqual(selected.shape[:2], (2, 32))
+
+    def test_cache_argument_is_forwarded(self):
+        from auto_round.modeling.qwen4_exp_qsa import patch_qwen4_exp_indexer
+
+        self.assertTrue(patch_qwen4_exp_indexer())
+        cfg = _config(16)
+        indexer, hidden, mask, embeds = _build_inputs(cfg, 1, 16, "cpu", torch.float32)
+        cache = object()
+        expected = torch.empty(0)
+        with patch("auto_round.modeling.qwen4_exp_qsa.qsa_indexer_forward", return_value=expected) as forward:
+            actual = indexer(hidden, embeds, mask, cache=cache)
+        self.assertIs(actual, expected)
+        forward.assert_called_once_with(indexer, hidden, embeds, mask, cache)
 
 
 if __name__ == "__main__":

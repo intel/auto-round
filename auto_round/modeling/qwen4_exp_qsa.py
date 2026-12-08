@@ -29,18 +29,12 @@ quantization the indexer is re-entered for every full-attention block on every
 tuning iteration, which is why those blocks dominate wall clock
 (intel/auto-round#2323).
 
-This module rebuilds the same selection with batched tensor ops. The key
-observation is that the calibration mask is a causal prefix: for query ``q`` the
-visible key set is ``[0, len_q)``, therefore
-
-* the number of complete compression blocks is ``len_q // compress_ratio``;
-* those blocks are always the *first* ones, so ``block_token_indices`` is just
-  ``arange(n_blocks * compress_ratio)`` and is **independent of the query** -- the
-  pooled block keys can be computed once per batch instead of once per token;
-* only the trailing incomplete block has to be handled per query.
-
-That removes both loops. The produced mask is numerically equivalent to the
-reference implementation; see ``test/unit/test_cpu/test_qwen4_exp_qsa.py``.
+Transformers 5.26+ passes cumulative compression counts to the indexer, not a
+causal attention mask. For ordinary prefill masks, valid tokens can be packed by
+their cumulative ranks into compression groups, pooled once, and scored for all
+queries in a batch. The upstream selection helper converts the chosen groups
+back to physical KV token indices. Cached, packed, and static layouts use the
+upstream implementation until their grouping semantics are handled here.
 """
 
 from __future__ import annotations
@@ -165,6 +159,81 @@ def _to_attention_mask(selected: torch.Tensor, attention_mask: torch.Tensor) -> 
 
 
 @torch.no_grad()
+def _qsa_indexer_forward_compression_mask(
+    indexer: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    attention_mask: torch.Tensor,
+    cache=None,
+) -> torch.Tensor:
+    """Vectorize Qwen4-Exp's cumulative-count compression mask during prefill."""
+    original_forward = _upstream_forward()
+    batch_size, seq_length, _ = hidden_states.shape
+    if (
+        cache is not None
+        or attention_mask.ndim != 2
+        or attention_mask.shape != (batch_size, seq_length + 1)
+        or attention_mask.is_floating_point()
+        or attention_mask.is_complex()
+        or attention_mask.dtype == torch.bool
+    ):
+        return original_forward(indexer, hidden_states, position_embeddings, attention_mask, cache)
+
+    group_size = indexer.compress_ratio
+    increments = attention_mask.diff(dim=-1)
+
+    from transformers.models.qwen4_exp import modeling_qwen4_exp
+
+    if not hasattr(modeling_qwen4_exp, "select_compression_indices"):
+        return original_forward(indexer, hidden_states, position_embeddings, attention_mask, cache)
+
+    full_cos, full_sin = position_embeddings
+    head_dim = indexer.index_head_dim
+    rope_dim = full_cos.shape[-1]
+    qk = indexer.index_qk_proj(hidden_states)
+    q, raw_keys = torch.split(
+        qk,
+        [indexer.index_n_heads * head_dim, indexer.index_kv_heads * head_dim],
+        dim=-1,
+    )
+    q = q.reshape(batch_size, seq_length, indexer.index_n_heads, head_dim)
+    raw_keys = raw_keys.reshape(batch_size, seq_length, indexer.index_kv_heads, head_dim).squeeze(2)
+    q = indexer.q_layernorm(q)
+    q = modeling_qwen4_exp.apply_rotary_pos_emb(q, cos=full_cos, sin=full_sin, unsqueeze_dim=2)
+
+    states = torch.cat(
+        (raw_keys, full_cos.expand(batch_size, -1, -1), full_sin.expand(batch_size, -1, -1)),
+        dim=-1,
+    )
+    candidate_groups = (seq_length + group_size - 1) // group_size
+    window = states.new_zeros(batch_size, (candidate_groups + 1) * group_size, states.shape[-1])
+    slots = (attention_mask[:, 1:] - 1).clamp_min(0)
+    valid_tokens = increments > 0
+    window.scatter_add_(
+        1,
+        slots.unsqueeze(-1).expand_as(states),
+        states.masked_fill(~valid_tokens.unsqueeze(-1), 0),
+    )
+    groups = window.unflatten(1, (-1, group_size))[:, :-1]
+    keys, cos_groups, sin_groups = groups.split([head_dim, rope_dim, rope_dim], dim=-1)
+    pooled_keys = indexer.k_layernorm(keys.float().mean(dim=2).to(raw_keys.dtype))
+    group_starts = modeling_qwen4_exp.apply_rotary_pos_emb(
+        pooled_keys.unsqueeze(2),
+        cos=cos_groups[:, :, 0],
+        sin=sin_groups[:, :, 0],
+        unsqueeze_dim=2,
+    ).squeeze(2)
+    scores = torch.matmul(q.float(), group_starts.transpose(-1, -2).float().unsqueeze(1))
+    scores = scores.relu().sum(dim=-2) / math.sqrt(head_dim)
+    return modeling_qwen4_exp.select_compression_indices(
+        scores,
+        attention_mask,
+        indexer.token_budget,
+        group_size=group_size,
+    )
+
+
+@torch.no_grad()
 def qsa_indexer_forward(
     indexer: torch.nn.Module,
     hidden_states: torch.Tensor,
@@ -174,10 +243,20 @@ def qsa_indexer_forward(
 ) -> torch.Tensor:
     """Drop-in replacement for ``Qwen4ExpTextQSAIndexer.forward``.
 
-    Runs under ``no_grad``: upstream's mask is built by scattering booleans into fresh
-    zeros, so it never carried a graph, and skipping autograd saves tuning memory.
-    Masks that are not a causal prefix (e.g. left padding) use the upstream loop.
+    Runs under ``no_grad`` like the upstream indexer. Ordinary cumulative-count
+    prefill masks use batched grouping; cached, packed, and static layouts fall back.
     """
+    if attention_mask.ndim == 2:
+        return _qsa_indexer_forward_compression_mask(
+            indexer,
+            hidden_states,
+            position_embeddings,
+            attention_mask,
+            past_key_values,
+        )
+    if not hasattr(indexer, "block_topk"):
+        return _upstream_forward()(indexer, hidden_states, position_embeddings, attention_mask, past_key_values)
+
     from transformers.models.qwen4_exp.modeling_qwen4_exp import apply_rotary_pos_emb
 
     visible = _visible_mask(attention_mask)
@@ -310,8 +389,9 @@ def patch_qwen4_exp_indexer() -> bool:
     original = cls.forward
 
     @wraps(original)
-    def forward(self, hidden_states, position_embeddings, attention_mask, past_key_values=None, **kwargs):
-        return qsa_indexer_forward(self, hidden_states, position_embeddings, attention_mask, past_key_values)
+    def forward(self, hidden_states, position_embeddings, attention_mask, cache=None, past_key_values=None, **kwargs):
+        cache = cache if cache is not None else past_key_values
+        return qsa_indexer_forward(self, hidden_states, position_embeddings, attention_mask, cache)
 
     forward._auto_round_vectorized = True
     forward._auto_round_original = original
