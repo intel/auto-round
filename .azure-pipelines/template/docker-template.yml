@@ -42,9 +42,7 @@ steps:
         fi
       fi
       if [[ "$NEED_BUILD" == "true" ]]; then
-        RENDER_GID=$(getent group render | cut -d: -f3)
         docker build --build-arg USER_ID=$(id -u) --build-arg GROUP_ID=$(id -g) \
-         ${RENDER_GID:+--build-arg RENDER_GID=$RENDER_GID} \
          --label "dockerfile.hash=$CURRENT_HASH" \
          -f "$DOCKERFILE" -t $IMAGE .
       fi

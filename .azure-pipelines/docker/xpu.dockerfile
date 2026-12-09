@@ -33,12 +33,10 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 ARG USER_ID=1000
 ARG GROUP_ID=1000
-# Must match the host's render group GID so hostuser can access the GPU render nodes under /dev/dri
-ARG RENDER_GID=991
 
 RUN groupadd -g ${GROUP_ID} hostgroup && \
     useradd -m -u ${USER_ID} -g ${GROUP_ID} hostuser && \
-    groupadd -g ${RENDER_GID} render && \
+    groupadd -g 991 render && \
     usermod -aG render hostuser
 
 USER hostuser
