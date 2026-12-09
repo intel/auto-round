@@ -58,7 +58,7 @@ class TestOriginalKQuantPacking:
 
     @pytest.mark.parametrize(
         "qtype, max_rel_mse",
-        [("q2_k", 0.25), ("q3_k", 0.08), ("q4_k", 0.02), ("q5_k", 0.006)],
+        [("q2_k", 0.25), ("q3_k", 0.08), ("q4_k", 0.02), ("q5_k", 0.006), ("q6_k", 1e-3)],
     )
     def test_roundtrip_through_reference_dequantizer(self, weight, qtype, max_rel_mse):
         packed = ggml_quant(weight.clone(), qtype, device="cpu", original=True)
@@ -72,10 +72,29 @@ class TestOriginalKQuantPacking:
 
     def test_error_decreases_with_bits(self, weight):
         errors = []
-        for qtype in ("q2_k", "q3_k", "q4_k", "q5_k"):
+        for qtype in ("q2_k", "q3_k", "q4_k", "q5_k", "q6_k"):
             packed = ggml_quant(weight.clone(), qtype, device="cpu", original=True)
             errors.append(_rel_mse(_dequantize(packed, qtype, weight.shape), weight))
         assert errors == sorted(errors, reverse=True), errors
+
+    def test_q6_k_all_zero_block(self):
+        zero_weight = torch.zeros(2, 256)
+        packed = ggml_quant(zero_weight.clone(), "q6_k", device="cpu", original=True)
+        deq = _dequantize(packed, "q6_k", zero_weight.shape)
+        assert torch.equal(deq, zero_weight)
+
+
+class TestBF16QuantBlock:
+    def test_matches_gguf_reference(self):
+        torch.manual_seed(0)
+        special = torch.tensor(
+            [float("nan"), float("inf"), -float("inf"), 0.0, -0.0, 1.00390625, 1.01171875, 3.4e38] * 8
+        )
+        data = torch.cat([torch.randn(4, 64), special.reshape(1, 64)])
+        packed = ggml_quant(data.clone(), "bf16", device="cpu")
+        expected = gguf_quants.quantize(data.numpy(), GGMLQuantizationType.BF16).view(np.uint8)
+        assert packed.dtype == np.uint8
+        np.testing.assert_array_equal(packed, expected.reshape(packed.shape))
 
 
 class TestLegacyBlockPacking:
@@ -121,6 +140,59 @@ class TestGgmlQuantChunking:
             out = ggml_quant(weight.clone(), "q8_0", device="cpu")
         np.testing.assert_array_equal(out, ref)
         assert clear_mock.call_count == 16
+
+    def test_split_path_never_transfers_full_tensor_at_once(self, weight):
+        bf16_weight = weight.to(torch.bfloat16)
+        orig_to = torch.Tensor.to
+        moved_numels = []
+
+        def tracking_to(tensor, *args, **kwargs):
+            # Record sizes of calls that explicitly pass a target device
+            target_dev = kwargs.get("device")
+            if target_dev is None and args and isinstance(args[0], (str, torch.device)):
+                target_dev = args[0]
+            if target_dev is not None and str(target_dev) == "cuda:0":
+                moved_numels.append(tensor.numel())
+                # Redirect to cpu so this unit test runs without requiring a GPU
+                new_args = tuple("cpu" if i == 0 and a == target_dev else a for i, a in enumerate(args))
+                if "device" in kwargs:
+                    kwargs = {**kwargs, "device": "cpu"}
+                return orig_to(tensor, *new_args, **kwargs)
+            return orig_to(tensor, *args, **kwargs)
+
+        ref = ggml_quant(bf16_weight.clone(), "q2_k", device="cpu", original=True)
+        with (
+            patch.object(packing, "_LARGE_TENSOR_BYTES_THRESHOLD", 1),
+            patch.object(packing, "clear_memory"),
+            patch.object(torch.Tensor, "to", new=tracking_to),
+        ):
+            out = ggml_quant(bf16_weight.clone(), "q2_k", device="cuda:0", original=True)
+
+        np.testing.assert_array_equal(out, ref)
+        assert moved_numels, "expected chunk transfers to target device"
+        assert max(moved_numels) < bf16_weight.numel()
+
+    def test_ggml_quant_falls_back_to_cpu_when_device_transfer_ooms(self, weight):
+        bf16_weight = weight.to(torch.bfloat16)
+        orig_to = torch.Tensor.to
+
+        def oom_on_accelerator(tensor, *args, **kwargs):
+            target_dev = kwargs.get("device")
+            if target_dev is None and args and isinstance(args[0], (str, torch.device)):
+                target_dev = args[0]
+            if target_dev is not None and not str(target_dev).startswith("cpu"):
+                raise torch.OutOfMemoryError("XPU out of memory. Tried to allocate 4.74 GiB")
+            return orig_to(tensor, *args, **kwargs)
+
+        ref = ggml_quant(bf16_weight.clone(), "q2_k", imatrix=torch.ones(512), device="cpu", original=True)
+        with (
+            patch.object(packing, "clear_memory") as clear_mock,
+            patch.object(torch.Tensor, "to", new=oom_on_accelerator),
+        ):
+            out = ggml_quant(bf16_weight.clone(), "q2_k", imatrix=torch.ones(512), device="xpu:0", original=True)
+
+        np.testing.assert_array_equal(out, ref)
+        assert clear_mock.called
 
     def test_core_falls_back_to_cpu_on_oom(self):
         calls = []
@@ -175,7 +247,7 @@ class TestSearchHelpers:
         scales, L = make_qx_quants(data.clone(), bits=4, rmse_type=1, qw=qw)
         assert scales.shape == (2, 16) and L.shape == data.shape
 
-    @pytest.mark.parametrize("rmse_type", [0, -1])
+    @pytest.mark.parametrize("rmse_type", [0, -1, -2, -3, -4, 1, 2, 3, 4])
     def test_make_qx_quants_chunk_matches_reference(self, rmse_type):
         torch.manual_seed(0)
         data = torch.randn(2, 16, 16)
@@ -184,7 +256,14 @@ class TestSearchHelpers:
         torch.testing.assert_close(s, s_ref)
         assert torch.equal(l, l_ref)
 
-    @pytest.mark.parametrize("rmse_type", [0, 1, 2, 3, 4])
+    def test_make_qx_quants_search_refines_initial_levels(self):
+        torch.manual_seed(0)
+        data = torch.randn(32, 16, 16)
+        _, l_initial = make_qx_quants(data.clone(), bits=6, rmse_type=-1)
+        _, l_searched = make_qx_quants(data.clone(), bits=6, rmse_type=1)
+        assert not torch.equal(l_initial, l_searched)
+
+    @pytest.mark.parametrize("rmse_type", [-4, -3, -2, -1, 0, 1, 2, 3, 4])
     def test_make_qx_quants_chunk_split_matches_unsplit(self, rmse_type):
         torch.manual_seed(0)
         data = torch.randn(4, 16, 16)
@@ -192,6 +271,18 @@ class TestSearchHelpers:
         s2, l2 = make_qx_quants_chunk(data.clone(), bits=6, rmse_type=rmse_type, split_num=2)
         torch.testing.assert_close(s1, s2)
         assert torch.equal(l1, l2)
+
+    @pytest.mark.parametrize("rmse_type", [-1, 0, 1])
+    def test_make_qx_quants_zero_groups_produce_finite_zero_scale(self, rmse_type):
+        data = torch.zeros(2, 16, 16)
+        data[0, 0] = torch.arange(1, 17, dtype=torch.float32)
+        s_ref, l_ref = make_qx_quants(data.clone(), bits=6, rmse_type=rmse_type)
+        s_chunk, l_chunk = make_qx_quants_chunk(data.clone(), bits=6, rmse_type=rmse_type, split_num=2)
+        assert torch.isfinite(s_ref).all()
+        assert torch.isfinite(s_chunk).all()
+        torch.testing.assert_close(s_chunk, s_ref)
+        assert torch.equal(l_chunk, l_ref)
+        assert s_chunk[0, 1].item() == 0.0
 
     def test_make_qx_quants_chunk_row_pattern_matches_full_weights(self):
         torch.manual_seed(0)

@@ -16,6 +16,7 @@ import numpy as np
 import torch
 
 from auto_round.export.formats.gguf.config import GGML_QUANT_SIZES, K_SCALE_SIZE, QK_K
+from auto_round.logger import logger
 from auto_round.utils import clear_memory, get_reciprocal
 
 GGML_QUANT_TYPE = {}
@@ -82,7 +83,6 @@ def ggml_quant(
     original=False,
 ):
     block_size, type_size = GGML_QUANT_SIZES[ggml_type]
-    data = data.to(torch.float32).to(device)
     shape = data.shape
     n_blocks = data.nelement() // block_size
     # Only chunk genuinely oversized tensors (e.g. an unusually large vocab embedding, multiple
@@ -99,10 +99,44 @@ def ggml_quant(
         # Q4_0 / Q5_0 etc. compute their own scales; metadata from a different
         # group size (e.g. 256 vs block_size 32) cannot be reshaped and is unused.
         if t.dim() == 1:  # imatrix / per-channel importance vector; keep as-is
-            return t.to(device)
+            return t
         if t.nelement() % blocks.shape[0] != 0:
             return None
-        return t.to(device).reshape(blocks.shape[0], -1)
+        return t.reshape(blocks.shape[0], -1)
+
+    def _move_to_device(target_device, blk, sc, z, wm, ds, dw, imat):
+        def _to(t, dev, dtype=None):
+            if t is None or not isinstance(t, torch.Tensor):
+                return t
+            if dtype is not None:
+                t = t.to(dtype)
+            return t.to(dev)
+
+        try:
+            return (
+                target_device,
+                _to(blk, target_device, torch.float32),
+                _to(sc, target_device),
+                _to(z, target_device),
+                _to(wm, target_device),
+                _to(ds, target_device),
+                _to(dw, target_device),
+                _to(imat, target_device),
+            )
+        except torch.OutOfMemoryError:
+            logger.warning("GGUF packing ran out of memory on %s; falling back to CPU.", target_device)
+            clear_memory(device_list=target_device)
+            cpu_dev = "cpu"
+            return (
+                cpu_dev,
+                _to(blk, cpu_dev, torch.float32),
+                _to(sc, cpu_dev),
+                _to(z, cpu_dev),
+                _to(wm, cpu_dev),
+                _to(ds, cpu_dev),
+                _to(dw, cpu_dev),
+                _to(imat, cpu_dev),
+            )
 
     scale = _safe_reshape(scale)
     zp = _safe_reshape(zp)
@@ -112,24 +146,42 @@ def ggml_quant(
     quant_func = GGML_QUANT_TYPE[ggml_type]
     results = []
     chunk_size = (n_blocks + split_num - 1) // split_num
+    active_device = device
     if split_num > 1:
         for i in range(split_num):
             start = chunk_size * i
             end = chunk_size * (i + 1)
             tmp_blocks = blocks[start:end]
+            if tmp_blocks.numel() == 0:
+                clear_memory(device_list=active_device)
+                continue
             tmp_scale = scale[start:end] if scale is not None else scale
             tmp_zp = zp[start:end] if zp is not None and isinstance(zp, torch.Tensor) else zp
             tmp_wmin = wmin[start:end] if wmin is not None else wmin
             tmp_d_scale = d_scale[start:end] if d_scale is not None else d_scale
             tmp_d_wmin = d_wmin[start:end] if d_wmin is not None else d_wmin
+            (
+                active_device,
+                tmp_blocks,
+                tmp_scale,
+                tmp_zp,
+                tmp_wmin,
+                tmp_d_scale,
+                tmp_d_wmin,
+                tmp_imatrix,
+            ) = _move_to_device(
+                active_device, tmp_blocks, tmp_scale, tmp_zp, tmp_wmin, tmp_d_scale, tmp_d_wmin, imatrix
+            )
             new_data = ggml_quant_core(
-                quant_func, tmp_blocks, tmp_scale, tmp_zp, tmp_wmin, tmp_d_scale, tmp_d_wmin, imatrix, original
+                quant_func, tmp_blocks, tmp_scale, tmp_zp, tmp_wmin, tmp_d_scale, tmp_d_wmin, tmp_imatrix, original
             )
             results.append(new_data)
-            if split_num > 1:
-                clear_memory(device_list=device)
+            clear_memory(device_list=active_device)
     else:
-        new_data = ggml_quant_core(quant_func, blocks, scale, zp, wmin, d_scale, d_wmin, imatrix, original)
+        active_device, blocks, scale, zp, wmin, d_scale, d_wmin, tmp_imatrix = _move_to_device(
+            active_device, blocks, scale, zp, wmin, d_scale, d_wmin, imatrix
+        )
+        new_data = ggml_quant_core(quant_func, blocks, scale, zp, wmin, d_scale, d_wmin, tmp_imatrix, original)
         results.append(new_data)
 
     if len(results) == 1:
@@ -188,8 +240,8 @@ def make_qx_quants_chunk(data, bits, rmse_type=0, qw=None, split_num=1, v=0, qw_
         group_max = torch.take_along_dim(chunk, imax, dim=-1)
 
         # Compute scale factors (inverse max) without extra tensor
-
-        iscales = -nmax * get_reciprocal(group_max)
+        inv_group_max = get_reciprocal(group_max)
+        iscales = -nmax * inv_group_max
 
         # L buffer stores quantized values, modified inplace to save memory
         L = (chunk * iscales + v_chunk).round_().clamp_(-nmax, nmax - 1)
@@ -197,7 +249,7 @@ def make_qx_quants_chunk(data, bits, rmse_type=0, qw=None, split_num=1, v=0, qw_
         # Simple case: rmse_type == 0
         if rmse_type == 0:
             L.add_(nmax)  # Shift to unsigned representation inplace
-            scales = (1 / iscales).reshape(iscales.shape[:2])
+            scales = get_reciprocal(iscales).reshape(iscales.shape[:2])
             scales_list.append(scales)
             L_list.append(L.to(torch.uint8))
             continue
@@ -228,7 +280,7 @@ def make_qx_quants_chunk(data, bits, rmse_type=0, qw=None, split_num=1, v=0, qw_
         scales = sumlx * get_reciprocal(suml2)
 
         if return_early:
-            iscales_inv = (1 / iscales).reshape(iscales.shape[:2])
+            iscales_inv = get_reciprocal(iscales).reshape(iscales.shape[:2])
             # Mix the current scale with inverse scale if suml2 > 0
             scales = torch.where(suml2 > 0, 0.5 * (scales + iscales_inv), iscales_inv)
             L.add_(nmax)
@@ -241,7 +293,7 @@ def make_qx_quants_chunk(data, bits, rmse_type=0, qw=None, split_num=1, v=0, qw_
         for _is in range(-9, 10):
             if _is == 0:
                 continue
-            iscales_tmp = -(nmax + -0.1 * _is) / group_max
+            iscales_tmp = -(nmax + -0.1 * _is) * inv_group_max
             # Use a temporary L buffer to avoid creating new large tensor
             L_tmp = (chunk * iscales_tmp + v_chunk).round_().clamp_(-nmax, nmax - 1)
             sumlx_tmp = (w * chunk * L_tmp).sum(dim=-1)
