@@ -41,7 +41,14 @@ stages:
         displayName: Unit Test
         steps:
           - script: |
-              rm -fr ${BUILD_SOURCESDIRECTORY} || sudo rm -fr ${BUILD_SOURCESDIRECTORY} || true
+              rm -fr "${BUILD_SOURCESDIRECTORY}" || true
+              if [ -d "${BUILD_SOURCESDIRECTORY}" ] && \
+                 find "${BUILD_SOURCESDIRECTORY}" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
+                echo "Workspace still has files, removing them from a privileged helper container."
+                docker run --rm -v "${BUILD_SOURCESDIRECTORY}":/auto-round \
+                  intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04 \
+                  bash -c 'find /auto-round -mindepth 1 -delete' || true
+              fi
             displayName: "Clean workspace"
 
           - checkout: self
@@ -50,8 +57,8 @@ stages:
             displayName: "Checkout out Repo"
 
           - script: |
-              docker pull vault.habana.ai/gaudi-docker/1.24.0/ubuntu24.04/habanalabs/pytorch-installer-2.10.0:latest
-            displayName: "Pull habana docker image"
+              docker pull intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04
+            displayName: "Pull hpu docker image"
 
           - script: |
               docker stop AutoRoundUnitTest
@@ -65,7 +72,7 @@ stages:
               script: |
                 docker run -dit --disable-content-trust --privileged --name=AutoRoundUnitTest --shm-size="2g" \
                   --runtime=habana -e HABANA_VISIBLE_DEVICES=all -e OMPI_MCA_btl_vader_single_copy_mechanism=none --cap-add=sys_nice --net=host --ipc=host \
-                  -v ${BUILD_SOURCESDIRECTORY}:/auto-round vault.habana.ai/gaudi-docker/1.24.0/ubuntu24.04/habanalabs/pytorch-installer-2.10.0:latest
+                  -v ${BUILD_SOURCESDIRECTORY}:/auto-round intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04
                 docker exec AutoRoundUnitTest bash -c "ln -sf \$(which python3) /usr/bin/python"
                 echo "Show the container list after docker run ... "
                 docker ps -a
@@ -95,6 +102,13 @@ stages:
                 AutoRoundUnitTest \
                 bash -c "cd /auto-round/.azure-pipelines/scripts && bash ut/run_ut_hpu.sh"
             displayName: "Run UT"
+
+          - script: |
+              docker run --rm -v "${BUILD_SOURCESDIRECTORY}":/auto-round \
+                intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04 \
+                chown -R "$(id -u):$(id -g)" /auto-round
+            condition: always()
+            displayName: "Restore workspace ownership"
 
           - task: PublishPipelineArtifact@1
             condition: succeeded()
@@ -130,7 +144,4 @@ stages:
             condition: ne(variables['HAS_COVERAGE'], 'false')
             inputs:
               summaryFileLocation: $(UPLOAD_PATH)/coverage.xml
-              # coverage.xml is produced inside the container, where the checkout
-              # lives at /auto-round, so its <sources> root does not exist on the
-              # agent. Point the task at the agent-side checkout instead.
               pathToSources: $(Build.SourcesDirectory)
