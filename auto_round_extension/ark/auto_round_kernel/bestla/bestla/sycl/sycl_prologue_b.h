@@ -643,7 +643,7 @@ class WeightS4T {
                   }
                   tmpAcc += (tacc[0] + tacc[1]) * static_cast<float>(scale);
                   sptr += TileK1 * SgSize / blocksize;
-                  zpptr += zpptr ? TileK0 * SgSize / blocksize : 0;
+                  zpptr += zpptr ? TileK1 * SgSize / blocksize : 0;
                   aptr += TileK1 * SgSize;
                   bptr += TileK1 * SgSize / 2;
                 }
