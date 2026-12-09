@@ -300,7 +300,7 @@ class WeightS2T {
             auto bptr = B + g_n * k / 4;
             auto aptr = A;
             auto cptr = C + g_n;
-            T tmpAcc = 0.f;
+            float tmpAcc = 0.f;
             int i = 0;
             if (i + SGK0 * PrefetchDis + SGK0 < k)
               for (int j = 0; j < PrefetchDis; j++) {
@@ -316,16 +316,16 @@ class WeightS2T {
                 int8_t zp = zpptr ? *(zpptr + sg_id * TileK0 / blocksize) + int8_t(2) : int8_t(2);
                 T tmpA[TileK0];
                 *(sycl::vec<T, TileK0>*)tmpA = *(sycl::vec<T, TileK0>*)&aptr[sg_id * TileK0];
-                T tacc[4] = {0.f, 0.f, 0.f, 0.f};
+                float tacc[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
                 for (int ikk = 0; ikk < TileK0; ikk += 4) {
                   auto pack = tmpu8[ikk / 4];
-                  tacc[0] += tmpA[ikk + 0] * static_cast<T>(int2x4_to_0(pack) - zp);
-                  tacc[1] += tmpA[ikk + 1] * static_cast<T>(int2x4_to_1(pack) - zp);
-                  tacc[2] += tmpA[ikk + 2] * static_cast<T>(int2x4_to_2(pack) - zp);
-                  tacc[3] += tmpA[ikk + 3] * static_cast<T>(int2x4_to_3(pack) - zp);
+                  tacc[0] += static_cast<float>(tmpA[ikk + 0]) * static_cast<float>(int2x4_to_0(pack) - zp);
+                  tacc[1] += static_cast<float>(tmpA[ikk + 1]) * static_cast<float>(int2x4_to_1(pack) - zp);
+                  tacc[2] += static_cast<float>(tmpA[ikk + 2]) * static_cast<float>(int2x4_to_2(pack) - zp);
+                  tacc[3] += static_cast<float>(tmpA[ikk + 3]) * static_cast<float>(int2x4_to_3(pack) - zp);
                 }
-                tmpAcc += (tacc[0] + tacc[1] + tacc[2] + tacc[3]) * scale;
+                tmpAcc += (tacc[0] + tacc[1] + tacc[2] + tacc[3]) * static_cast<float>(scale);
                 sptr += TileK0 * SgSize / blocksize;
                 zpptr += zpptr ? TileK0 * SgSize / blocksize : 0;
                 aptr += TileK0 * SgSize;
@@ -345,16 +345,16 @@ class WeightS2T {
                   int8_t zp = zpptr ? *(zpptr + sg_id * TileK1 / blocksize) + int8_t(2) : int8_t(2);
                   T tmpA[TileK1];
                   *(sycl::vec<T, TileK1>*)tmpA = *(sycl::vec<T, TileK1>*)&aptr[sg_id * TileK1];
-                  T tacc[4] = {0.f, 0.f, 0.f, 0.f};
+                  float tacc[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
                   for (int ikk = 0; ikk < TileK1; ikk += 4) {
                     auto pack = tmpu8[ikk / 4];
-                    tacc[0] += tmpA[ikk + 0] * static_cast<T>(int2x4_to_0(pack) - zp);
-                    tacc[1] += tmpA[ikk + 1] * static_cast<T>(int2x4_to_1(pack) - zp);
-                    tacc[2] += tmpA[ikk + 2] * static_cast<T>(int2x4_to_2(pack) - zp);
-                    tacc[3] += tmpA[ikk + 3] * static_cast<T>(int2x4_to_3(pack) - zp);
+                    tacc[0] += static_cast<float>(tmpA[ikk + 0]) * static_cast<float>(int2x4_to_0(pack) - zp);
+                    tacc[1] += static_cast<float>(tmpA[ikk + 1]) * static_cast<float>(int2x4_to_1(pack) - zp);
+                    tacc[2] += static_cast<float>(tmpA[ikk + 2]) * static_cast<float>(int2x4_to_2(pack) - zp);
+                    tacc[3] += static_cast<float>(tmpA[ikk + 3]) * static_cast<float>(int2x4_to_3(pack) - zp);
                   }
-                  tmpAcc += (tacc[0] + tacc[1] + tacc[2] + tacc[3]) * scale;
+                  tmpAcc += (tacc[0] + tacc[1] + tacc[2] + tacc[3]) * static_cast<float>(scale);
                   sptr += TileK1 * SgSize / blocksize;
                   zpptr += zpptr ? TileK1 * SgSize / blocksize : 0;
                   aptr += TileK1 * SgSize;
@@ -364,10 +364,10 @@ class WeightS2T {
               }
             }
             sycl::group_barrier(sg);
-            auto sum = sycl::reduce_over_group(sg, tmpAcc, std::plus<>());
-            if (bias) sum += bias[g_n];
+            float sum = sycl::reduce_over_group(sg, tmpAcc, std::plus<>());
+            if (bias) sum += static_cast<float>(bias[g_n]);
             if (sg_id == 0) {
-              *cptr = sum;
+              *cptr = static_cast<T>(sum);
             }
           });
     });
@@ -593,7 +593,7 @@ class WeightS4T {
             auto bptr = B + g_n * k / 2;
             auto aptr = A;
             auto cptr = C + g_n;
-            T tmpAcc = 0.f;
+            float tmpAcc = 0.f;
             int i = 0;
             if (i + SGK0 * PrefetchDis + SGK0 < k)
               for (int j = 0; j < PrefetchDis; j++) {
@@ -609,13 +609,13 @@ class WeightS4T {
                 int8_t zp = zpptr ? *(zpptr + sg_id * TileK0 / blocksize) + int8_t(8) : int8_t(8);
                 T tmpA[TileK0];
                 *(sycl::vec<T, TileK0>*)tmpA = *(sycl::vec<T, TileK0>*)&aptr[sg_id * TileK0];
-                T tacc[2] = {0.f, 0.f};
+                float tacc[2] = {0.f, 0.f};
 #pragma unroll
                 for (int ikk = 0; ikk < TileK0; ikk += 2) {
-                  tacc[0] += tmpA[ikk + 0] * static_cast<T>(INT4x2_TO_LO(tmpu8[ikk / 2]) - zp);
-                  tacc[1] += tmpA[ikk + 1] * static_cast<T>(INT4x2_TO_HI(tmpu8[ikk / 2]) - zp);
+                  tacc[0] += static_cast<float>(tmpA[ikk + 0]) * static_cast<float>(INT4x2_TO_LO(tmpu8[ikk / 2]) - zp);
+                  tacc[1] += static_cast<float>(tmpA[ikk + 1]) * static_cast<float>(INT4x2_TO_HI(tmpu8[ikk / 2]) - zp);
                 }
-                tmpAcc += (tacc[0] + tacc[1]) * scale;
+                tmpAcc += (tacc[0] + tacc[1]) * static_cast<float>(scale);
                 sptr += TileK0 * SgSize / blocksize;
                 zpptr += zpptr ? TileK0 * SgSize / blocksize : 0;
                 aptr += TileK0 * SgSize;
@@ -635,13 +635,13 @@ class WeightS4T {
                   int8_t zp = zpptr ? *(zpptr + sg_id * TileK1 / blocksize) + int8_t(8) : int8_t(8);
                   T tmpA[TileK1];
                   *(sycl::vec<T, TileK1>*)tmpA = *(sycl::vec<T, TileK1>*)&aptr[sg_id * TileK1];
-                  T tacc[2] = {0.f, 0.f};
+                  float tacc[2] = {0.f, 0.f};
 #pragma unroll
                   for (int ikk = 0; ikk < TileK1; ikk += 2) {
-                    tacc[0] += tmpA[ikk + 0] * static_cast<T>(INT4x2_TO_LO(tmpu8[ikk / 2]) - zp);
-                    tacc[1] += tmpA[ikk + 1] * static_cast<T>(INT4x2_TO_HI(tmpu8[ikk / 2]) - zp);
+                    tacc[0] += static_cast<float>(tmpA[ikk + 0]) * static_cast<float>(INT4x2_TO_LO(tmpu8[ikk / 2]) - zp);
+                    tacc[1] += static_cast<float>(tmpA[ikk + 1]) * static_cast<float>(INT4x2_TO_HI(tmpu8[ikk / 2]) - zp);
                   }
-                  tmpAcc += (tacc[0] + tacc[1]) * scale;
+                  tmpAcc += (tacc[0] + tacc[1]) * static_cast<float>(scale);
                   sptr += TileK1 * SgSize / blocksize;
                   zpptr += zpptr ? TileK0 * SgSize / blocksize : 0;
                   aptr += TileK1 * SgSize;
@@ -651,10 +651,10 @@ class WeightS4T {
               }
             }
             sycl::group_barrier(sg);
-            auto sum = sycl::reduce_over_group(sg, tmpAcc, std::plus<>());
-            if (bias) sum += bias[g_n];
+            float sum = sycl::reduce_over_group(sg, tmpAcc, std::plus<>());
+            if (bias) sum += static_cast<float>(bias[g_n]);
             if (sg_id == 0) {
-              *cptr = sum;
+              *cptr = static_cast<T>(sum);
             }
           });
     });
@@ -777,15 +777,16 @@ class WeightS8T {
                          auto bptr = B + g_n * k;
                          auto aptr = A;
                          auto cptr = C + g_n;
-                         T tmpAcc = 0.f;
+                         float tmpAcc = 0.f;
                          int i = 0;
                          for (; i < k_0; i += SGK0) {
                            auto tmps8 = *(sycl::vec<int8_t, TileK0>*)(bptr + sg_id * TileK0);
-                           T scale = *(sptr + sg_id * TileK0 / blocksize);
+                           float scale = static_cast<float>(*(sptr + sg_id * TileK0 / blocksize));
                            int16_t zp = zpptr ? *(zpptr + sg_id * TileK0 / blocksize) : int16_t(0);
 #pragma unroll
                            for (int ikk = 0; ikk < TileK0; ikk += 1) {
-                             tmpAcc += T(aptr[sg_id * TileK0 + ikk]) * T((int16_t)tmps8[ikk] - zp) * scale;
+                             tmpAcc += static_cast<float>(aptr[sg_id * TileK0 + ikk]) *
+                                       static_cast<float>(static_cast<int16_t>(tmps8[ikk]) - zp) * scale;
                            }
                            sptr += SGK0 / blocksize;
                            zpptr += zpptr ? SGK0 / blocksize : 0;
@@ -796,11 +797,12 @@ class WeightS8T {
                            for (; i < k; i += SGK1) {
                              if (i + sg_id * TileK1 >= k) break;
                              auto tmps8 = *(sycl::vec<int8_t, TileK1>*)(bptr + sg_id * TileK1);
-                             T scale = *(sptr + sg_id * TileK1 / blocksize);
+                             float scale = static_cast<float>(*(sptr + sg_id * TileK1 / blocksize));
                              int16_t zp = zpptr ? *(zpptr + sg_id * TileK1 / blocksize) : int16_t(0);
 #pragma unroll
                              for (int ikk = 0; ikk < TileK1; ikk += 1) {
-                               tmpAcc += T(aptr[sg_id * TileK1 + ikk + 0]) * T((int16_t)tmps8[ikk] - zp) * scale;
+                               tmpAcc += static_cast<float>(aptr[sg_id * TileK1 + ikk]) *
+                                         static_cast<float>(static_cast<int16_t>(tmps8[ikk]) - zp) * scale;
                              }
 
                              sptr += SGK1 / blocksize;
@@ -810,10 +812,10 @@ class WeightS8T {
                            }
                          }
 
-                         auto sum = sycl::reduce_over_group(sg, tmpAcc, std::plus<>());
-                         if (bias) sum += bias[g_n];
+                         float sum = sycl::reduce_over_group(sg, tmpAcc, std::plus<>());
+                         if (bias) sum += static_cast<float>(bias[g_n]);
                          if (sg_id == 0) {
-                           *cptr = sum;
+                           *cptr = static_cast<T>(sum);
                          }
                        });
     });
