@@ -231,4 +231,12 @@ class ParallelTensorOps:
                 )
         bias = getattr(layer, "bias", None)
         if bias is not None:
-            cls.local(bias).div_(cls.channel_scale(bias, scales, 0))
+            local_bias = cls.local(bias)
+            bias_width = local_bias.shape[0]
+            bias_start = bias.device_mesh.get_local_rank() * bias_width if cls.shard_axis(bias) == 0 else 0
+            first = bias.shape[0] - scales.numel()
+            left, right = max(bias_start, first), min(bias_start + bias_width, bias.shape[0])
+            if left < right:
+                local_bias[left - bias_start : right - bias_start].div_(
+                    scales[left - first : right - first].to(local_bias.device)
+                )
