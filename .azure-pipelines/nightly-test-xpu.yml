@@ -54,7 +54,7 @@ stages:
   - stage: Nightly_xpu_test
     displayName: Nightly XPU Test
     dependsOn: [BuildArkWheel]
-    condition: in(dependencies.BuildArkWheel.result, 'Succeeded', 'Skipped')
+    condition: and(not(canceled()), in(dependencies.BuildArkWheel.result, 'Succeeded', 'Skipped'))
     jobs:
       - job:
         displayName: Nightly XPU Test

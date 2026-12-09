@@ -54,7 +54,7 @@ stages:
   - stage: Unit_test
     displayName: Unit Test
     dependsOn: [DetectArkChanges, BuildArkWheel]
-    condition: and(succeeded('DetectArkChanges'), in(dependencies.BuildArkWheel.result, 'Succeeded', 'Skipped'))
+    condition: and(not(canceled()), succeeded('DetectArkChanges'), in(dependencies.BuildArkWheel.result, 'Succeeded', 'Skipped'))
     variables:
       BUILD_ARK_WHEEL: $[ stageDependencies.DetectArkChanges.Detect.outputs['SetArkWheelFlag.BUILD_ARK_WHEEL'] ]
     jobs:
