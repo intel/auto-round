@@ -2,6 +2,8 @@
 # # SPDX-License-Identifier: Apache-2.0
 
 import importlib
+import os
+import subprocess
 import sys
 import time
 import unittest
@@ -393,6 +395,21 @@ def test_dense_s4_dpas_split4_group_scales_and_bias(monkeypatch, group_size):
         torch.testing.assert_close(actual, reference.to(DTYPE), rtol=0, atol=0)
 
 
+def test_dense_s4_dpas_split4_m1_threshold():
+    if not hasattr(torch, "xpu") or not torch.xpu.is_available():
+        raise unittest.SkipTest("No XPU Device")
+
+    check = _check_dense_s4_dpas_split4_m1_threshold.__name__
+    result = subprocess.run(
+        [sys.executable, "-u", "-m", "pytest", "-q", "-o", f"python_functions={check}", f"{__file__}::{check}"],
+        env={**os.environ, "ARK_VERBOSE": "1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize(
     "in_features,out_features,selected",
     [
@@ -420,10 +437,8 @@ def test_dense_s4_dpas_split4_group_scales_and_bias(monkeypatch, group_size):
         (14336, 4096, True),
     ],
 )
-def test_dense_s4_dpas_split4_m1_threshold(monkeypatch, in_features, out_features, selected):
-    if not hasattr(torch, "xpu") or not torch.xpu.is_available():
-        raise unittest.SkipTest("No XPU Device")
-
+def _check_dense_s4_dpas_split4_m1_threshold(monkeypatch, capfd, in_features, out_features, selected):
+    launch = "[ARK_WOQ_S4_DPAS] launch:dpas_w4a16_dense_policy_m_4_n128_k64_split4 "
     # split-K4 is on by default; the flag-OFF reference arm must explicitly
     # disable it (env "0"), and the flag-ON arm runs the default (unset).
     monkeypatch.setenv(M1_SPLIT4_SWITCH, "0")
@@ -431,13 +446,19 @@ def test_dense_s4_dpas_split4_m1_threshold(monkeypatch, in_features, out_feature
     activation, packw, bias, reference = _ark_case(
         1, n=out_features, k=in_features, blocksize=group_size, with_bias=False
     )
-    options = (out_features, in_features, group_size, COMPUTE_TYPE, WEIGHT_TYPE, SCALE_TYPE, ASYM)
     rows = activation[:1]
-    default = ark.woqgemm(rows, packw, bias, *options).cpu()
+    capfd.readouterr()
+    fallback = _ark_woqgemm_with_output_guard(rows, packw, bias, out_features, in_features, group_size)
+    fallback_log = capfd.readouterr().out
+    assert launch not in fallback_log, fallback_log
+    torch.testing.assert_close(fallback, reference[:1], rtol=0.01, atol=0.01)
 
     monkeypatch.delenv(M1_SPLIT4_SWITCH, raising=False)
     actual = _ark_woqgemm_with_output_guard(rows, packw, bias, out_features, in_features, group_size)
-    assert torch.equal(actual.view(torch.int16), default.view(torch.int16)) == (not selected)
+    actual_log = capfd.readouterr().out
+    assert (launch in actual_log) == selected, actual_log
+    if not selected:
+        assert torch.equal(actual.view(torch.int16), fallback.view(torch.int16))
     torch.testing.assert_close(actual, reference[:1], rtol=0.01, atol=0.01)
 
 
