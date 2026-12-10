@@ -34,17 +34,24 @@
 #include "stla/xe_sage_fwd_kernel.hpp"
 #endif
 #if defined(ARK_SDPA_ENABLE_SPARSE)
+#if __has_include("flash_attention_v2/kernel/mha_fwd_tile_scheduler.hpp")
+#include "flash_attention_v2/collective/mha_fwd_mainloop.hpp"
+#include "flash_attention_v2/kernel/mha_fwd_tile_scheduler.hpp"
+#else
+#include "flash_attention_v2/collective/xe_fmha_fwd_mainloop.hpp"
+#include "flash_attention_v2/kernel/xe_tile_scheduler.hpp"
+#endif
 #include "stla/xe_sparse_fmha_fwd_epilogue.hpp"
 #include "stla/xe_sparse_sagev1_fwd_mainloop.hpp"
 #include "stla/xe_sparse_sdpa_fwd_mainloop.hpp"
 #include "stla/xe_sparse_sage_fwd_kernel.hpp"
 #endif
-#include "flash_attention_v2/collective/fmha_fusion.hpp"
 #if defined(ARK_SDPA_ENABLE_DENSE)
+#include "flash_attention_v2/collective/fmha_fusion.hpp"
 #include "flash_attention_v2/collective/xe_fmha_fwd_mainloop.hpp"
 #include "flash_attention_v2/kernel/xe_fmha_fwd_kernel.hpp"
-#endif
 #include "flash_attention_v2/kernel/xe_tile_scheduler.hpp"
+#endif
 #include "cutlass/util/GPU_Clock.hpp"
 #include "cutlass/util/sycl_event_manager.hpp"
 #include <cute/tensor.hpp>
@@ -621,7 +628,7 @@ struct SageKernelRunner {
   using CollectiveMainloop = typename FMHAKernel::CollectiveMainloop;
   using ElementS = typename CollectiveMainloop::ElementS;
 
-  using ProblemShapeType = cutlass::fmha::kernel::SparseSageProblemShape<isVarLen>;
+  using ProblemShapeType = typename FMHAKernel::ProblemShape;
 
   //
   // Data members
@@ -679,9 +686,10 @@ struct SageKernelRunner {
     problem_size_for_launch.batch = get<0>(problem_size);
     problem_size_for_launch.num_heads_q = get<1>(problem_size);
     problem_size_for_launch.num_heads_kv = get<2>(problem_size);
-    problem_size_for_launch.seq_len_qo = cutlass::fmha::collective::VariableLength{options.max_seqlen_q};
-    problem_size_for_launch.seq_len_kv = cutlass::fmha::collective::VariableLength{options.max_seqlen_kv};
-    problem_size_for_launch.seq_len_kv_cache = cutlass::fmha::collective::VariableLength{options.max_seqlen_kv_cache};
+    using SeqLenType = typename ProblemShapeType::SeqLenType;
+    problem_size_for_launch.seq_len_qo = SeqLenType{options.max_seqlen_q};
+    problem_size_for_launch.seq_len_kv = SeqLenType{options.max_seqlen_kv};
+    problem_size_for_launch.seq_len_kv_cache = SeqLenType{options.max_seqlen_kv_cache};
     problem_size_for_launch.head_size_qk = get<6>(problem_size);
     problem_size_for_launch.head_size_vo = get<7>(problem_size);
 
@@ -951,6 +959,14 @@ struct SageConfig {
 #endif
 
 #if defined(ARK_SDPA_ENABLE_SPARSE)
+#if __has_include("flash_attention_v2/kernel/mha_fwd_tile_scheduler.hpp")
+namespace sparse_collective = cutlass::mha::collective;
+using SparseTileScheduler = cutlass::mha::kernel::XeFHMAIndividualTileScheduler<>;
+#else
+namespace sparse_collective = cutlass::fmha::collective;
+using SparseTileScheduler = cutlass::fmha::kernel::XeFHMAIndividualTileScheduler;
+#endif
+
 template <bool Causal, bool UseInt8PV, bool WriteBackInt8PV, bool ExecuteInt8PV, typename TileShapeQK,
           typename TileShapePV, typename TileShapeOutput, typename SubgroupLayoutQK,
           typename SubgroupLayoutPV_, int PipelineStages, bool persistent,
@@ -968,7 +984,7 @@ struct SparseSageConfig {
                                              XE_DPAS_TT<cute::gcd(SGTileQ, 8), float, ElementO>, MMAOperation_>;
   using SubgroupLayoutPV =
       cute::conditional_t<is_void_v<SubgroupLayoutPV_>,
-                          decltype(cutlass::fmha::collective::get_sg_layout_pv(SubgroupLayoutQK{})), SubgroupLayoutPV_>;
+                decltype(sparse_collective::get_sg_layout_pv(SubgroupLayoutQK{})), SubgroupLayoutPV_>;
 
   template <bool HasMask, bool CachedKV, class Scheduler>
   static int run(const Options& options) {
@@ -1057,7 +1073,7 @@ struct SparseSageConfig {
     if (options.seq_len_kv_cache > 0) {
       throw std::runtime_error("Sparse Sage cached decode is not supported by the split sparse kernel path in v1");
     }
-    return run<HasMask, CachedKV, cutlass::fmha::kernel::XeFHMAIndividualTileScheduler>(options);
+    return run<HasMask, CachedKV, SparseTileScheduler>(options);
   }
 };
 
@@ -1086,7 +1102,7 @@ struct SparseSDPAConfig {
                                              XE_DPAS_TT<cute::gcd(SGTileQ, 8), float, ElementO>, MMAOperation_>;
   using SubgroupLayoutPV =
       cute::conditional_t<is_void_v<SubgroupLayoutPV_>,
-                          decltype(cutlass::fmha::collective::get_sg_layout_pv(SubgroupLayoutQK{})), SubgroupLayoutPV_>;
+                decltype(sparse_collective::get_sg_layout_pv(SubgroupLayoutQK{})), SubgroupLayoutPV_>;
 
   template <bool HasMask, bool CachedKV, class Scheduler, bool CacheQuery = false>
   static int run(const Options& options) {
@@ -1175,7 +1191,7 @@ struct SparseSDPAConfig {
     if (options.seq_len_kv_cache > 0) {
       throw std::runtime_error("Sparse SDPA cached decode is not supported by the split sparse kernel path in v1");
     }
-    return run<HasMask, CachedKV, cutlass::fmha::kernel::XeFHMAIndividualTileScheduler, CacheQuery>(options);
+    return run<HasMask, CachedKV, SparseTileScheduler, CacheQuery>(options);
   }
 };
 #endif  // ARK_SDPA_ENABLE_SPARSE

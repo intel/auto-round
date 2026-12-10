@@ -45,7 +45,11 @@
 // (wrapper/include/flash_attention_v2/collective/) and shadows the copy shipped
 // by the fetched sycl-tla checkout, so the sibling-relative form would not
 // resolve. See the LSE store in operator() for why this file is vendored.
+#if __has_include("flash_attention_v2/utils/mha_copy_slm.hpp")
+#include "flash_attention_v2/utils/mha_copy_slm.hpp"
+#else
 #include "flash_attention_v2/collective/copy_block_slm.hpp"
+#endif
 
 namespace cutlass::fmha::collective {
 

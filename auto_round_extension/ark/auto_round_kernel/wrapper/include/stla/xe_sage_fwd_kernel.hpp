@@ -37,22 +37,31 @@
 #include "cutlass/gemm/dispatch_policy.hpp"
 #include "cutlass/gemm/gemm.h"
 #include "cutlass/kernel_hardware_info.hpp"
+#include "cutlass/util/packed_stride.hpp"
 
 #include "cute/util/type_traits.hpp"
+#if __has_include("flash_attention_v2/utils/mha_varlen.hpp")
+#include "flash_attention_v2/utils/mha_varlen.hpp"
+#else
 #include "flash_attention_v2/collective/fmha_fusion.hpp"
+#endif
 #include "flash_attention_v2/collective/xe_fmha_fwd_epilogue.hpp"
-#include "flash_attention_v2/collective/xe_fmha_fwd_mainloop.hpp"
 #include "xe_sagev1_fwd_mainloop.hpp"
-#include "flash_attention_v2/kernel/xe_tile_scheduler.hpp"
 
 namespace cutlass::fmha::kernel {
 
 using namespace cute;
 
+#if __has_include("flash_attention_v2/utils/mha_varlen.hpp")
+namespace sage_varlen = cutlass::mha;
+#else
+namespace sage_varlen = cutlass::fmha::collective;
+#endif
+
 ///////////////////////////////////////////////////////////////////////////////
 template <bool IsVarLen_ = false>
 struct SageProblemShape {
-  using SeqLenType = cute::conditional_t<IsVarLen_, cutlass::fmha::collective::VariableLength, int>;
+  using SeqLenType = cute::conditional_t<IsVarLen_, sage_varlen::VariableLength, int>;
   int batch;
   int num_heads_q, num_heads_kv;
   SeqLenType seq_len_qo, seq_len_kv, seq_len_kv_cache;
@@ -68,8 +77,8 @@ class XeSageFwdKernel {
   // Type Aliases
   //
   using ProblemShape = ProblemShape_;
-  using VariableLength = cutlass::fmha::collective::VariableLength;
-  static constexpr bool is_var_len = cutlass::fmha::collective::is_variable_length_v<typename ProblemShape::SeqLenType>;
+  using VariableLength = sage_varlen::VariableLength;
+  static constexpr bool is_var_len = sage_varlen::is_variable_length_v<typename ProblemShape::SeqLenType>;
   // Mainloop derived types
   using CollectiveMainloop = CollectiveMainloop_;
   using MainloopArguments = typename CollectiveMainloop::Arguments;
@@ -187,7 +196,7 @@ class XeSageFwdKernel {
   CUTLASS_DEVICE
   Shape<int, int, int> get_sequence_length_shape(ProblemShape const& problem_shape, int const& batch) {
     if constexpr (is_var_len) {
-      return cutlass::fmha::collective::apply_variable_length(
+      return sage_varlen::apply_variable_length(
           Shape<VariableLength, VariableLength, VariableLength>{problem_shape.seq_len_qo, problem_shape.seq_len_kv,
                                                                 problem_shape.seq_len_kv_cache},
           batch);

@@ -26,10 +26,10 @@
 #include "stla/xe_sdpa_fwd_mainloop.hpp"
 #include "stla/xe_sagev1_fwd_mainloop.hpp"
 #include "stla/xe_sage_fwd_kernel.hpp"
-#include "flash_attention_v2/collective/fmha_fusion.hpp"
-#include "flash_attention_v2/collective/xe_fmha_fwd_mainloop.hpp"
-#include "flash_attention_v2/kernel/xe_fmha_fwd_kernel.hpp"
-#include "flash_attention_v2/kernel/xe_tile_scheduler.hpp"
+#include "flash_attention_v2/collective/mha_fwd_mainloop.hpp"
+#include "flash_attention_v2/kernel/mha_fwd_kernel.hpp"
+#include "flash_attention_v2/kernel/mha_fwd_tile_scheduler.hpp"
+#include "flash_attention_v2/collective/mha_fwd_epilogue.hpp"
 #include "cutlass/util/GPU_Clock.hpp"
 #include "cutlass/util/sycl_event_manager.hpp"
 #include <cute/tensor.hpp>
@@ -56,6 +56,9 @@ namespace ark {
 namespace detail {
 
 using namespace cute;
+namespace mha_kernel = cutlass::mha::kernel;
+using TileScheduler = mha_kernel::XeFHMAIndividualTileScheduler<>;
+using PersistentTileScheduler = mha_kernel::XeFHMAIndividualPersistentTileScheduler;
 
 // Command line options parsing
 struct Options {
@@ -155,7 +158,7 @@ struct KernelRunner {
   using CollectiveMainloop = typename FMHAKernel::CollectiveMainloop;
   using ElementS = typename CollectiveMainloop::ElementS;
 
-  using ProblemShapeType = cutlass::fmha::kernel::FMHAProblemShape<isVarLen>;
+  using ProblemShapeType = typename FMHAKernel::ProblemShape;
 
   //
   // Data members
@@ -215,9 +218,10 @@ struct KernelRunner {
     problem_size_for_launch.batch = get<0>(problem_size);
     problem_size_for_launch.num_heads_q = get<1>(problem_size);
     problem_size_for_launch.num_heads_kv = get<2>(problem_size);
-    problem_size_for_launch.seq_len_qo = cutlass::fmha::collective::VariableLength{options.max_seqlen_q};
-    problem_size_for_launch.seq_len_kv = cutlass::fmha::collective::VariableLength{options.max_seqlen_kv};
-    problem_size_for_launch.seq_len_kv_cache = cutlass::fmha::collective::VariableLength{options.max_seqlen_kv_cache};
+    using SeqLenType = typename ProblemShapeType::SeqLenType;
+    problem_size_for_launch.seq_len_qo = SeqLenType{options.max_seqlen_q};
+    problem_size_for_launch.seq_len_kv = SeqLenType{options.max_seqlen_kv};
+    problem_size_for_launch.seq_len_kv_cache = SeqLenType{options.max_seqlen_kv_cache};
     problem_size_for_launch.seq_len_qo.cumulative_length = const_cast<int*>(options.cu_seqlens_q);
     problem_size_for_launch.seq_len_kv.cumulative_length = const_cast<int*>(options.cu_seqlens_k);
     if (options.cu_seqlens_kv_cache) {
@@ -357,7 +361,7 @@ struct FMHAConfig {
       MMAOperation_>;
   using SubgroupLayoutPV =
       cute::conditional_t<is_void_v<SubgroupLayoutPV_>,
-                          decltype(cutlass::fmha::collective::get_sg_layout_pv(SubgroupLayoutQK{})), SubgroupLayoutPV_>;
+                          decltype(cutlass::mha::collective::get_sg_layout_pv(SubgroupLayoutQK{})), SubgroupLayoutPV_>;
 
   template <bool HasMask, bool isVarLen, bool CachedKV, bool PagedKV, class Scheduler>
   static int run(const Options& options) {
@@ -370,7 +374,7 @@ struct FMHAConfig {
     cutlass::KernelHardwareInfo hw_info;
     hw_info.sm_count = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(hw_info.device_id);
 
-    using ProblemShapeType = cutlass::fmha::kernel::FMHAProblemShape<isVarLen>;
+    using ProblemShapeType = mha_kernel::FMHAProblemShape<isVarLen>;
 
     using TiledMMAQK = typename TiledMMAHelper<MMA_Atom<MMAOperation>, Layout<TileShapeQK>, SubgroupLayoutQK>::TiledMMA;
     using TiledMMAPV = typename TiledMMAHelper<MMA_Atom<MMAOperation>, Layout<TileShapePV>, SubgroupLayoutPV>::TiledMMA;
@@ -387,6 +391,7 @@ struct FMHAConfig {
     using TensorK = decltype(make_dummy_tensor(ElementK{}, StrideK{}));
     using TensorV = decltype(make_dummy_tensor(ElementV{}, StrideV{}));
     using TensorO = decltype(make_dummy_tensor(ElementO{}, StrideO{}));
+    using TensorPartialO = decltype(make_dummy_tensor(float{}, StrideO{}));
     using TensorK_cache = TensorK;
     using TensorV_cache = TensorV;
     using GmemTiledCopyK_cache = GmemTiledCopyK;
@@ -405,11 +410,7 @@ struct FMHAConfig {
           cutlass::fmha::collective::FMHAFwdEpilogue<CollectiveMainloop, TileShapeOutput, TensorO, GmemTiledCopyO>;
 
       static_assert(!(persistent & Causal), "persistent SDPA kernel not support Causal yet");
-      using FMHAKernel = conditional_t<
-          is_same_v<Scheduler, cutlass::fmha::kernel::XeFHMAIndividualPersistentTileScheduler>,
-          cutlass::fmha::kernel::XeFMHAFwdDynamicSplitKernel<ProblemShapeType, CollectiveMainloop, CollectiveEpilogue,
-                                                             Scheduler>,
-          cutlass::fmha::kernel::XeFMHAFwdKernel<ProblemShapeType, CollectiveMainloop, CollectiveEpilogue, Scheduler>>;
+        using FMHAKernel = mha_kernel::XeFMHAFwdKernel<ProblemShapeType, CollectiveMainloop, CollectiveEpilogue, Scheduler>;
 
       KernelRunner<FMHAKernel, isVarLen> runner;
 
@@ -428,12 +429,13 @@ struct FMHAConfig {
             cutlass::fmha::collective::FMHAFwdEpilogue<CollectiveMainloop, TileShapeOutput, TensorO, GmemTiledCopyO>;
 
         static_assert(!(persistent & Causal), "persistent SDPA kernel not support Causal yet");
-        using FMHAKernel =
-            conditional_t<is_same_v<Scheduler, cutlass::fmha::kernel::XeFHMAIndividualPersistentTileScheduler>,
-                          cutlass::fmha::kernel::XeFMHAFwdDynamicSplitKernel<ProblemShapeType, CollectiveMainloop,
-                                                                             CollectiveEpilogue, Scheduler>,
-                          cutlass::fmha::kernel::XeFMHAFwdKernel<ProblemShapeType, CollectiveMainloop,
-                                                                 CollectiveEpilogue, Scheduler>>;
+        using CollectiveEpilogueSplit = cutlass::mha::collective::FMHAFwdEpilogue<
+          CollectiveMainloop, TileShapeOutput, TensorPartialO, void, TensorPartialO>;
+        using FMHAKernel = conditional_t<
+          is_same_v<Scheduler, PersistentTileScheduler>,
+          mha_kernel::XeFMHAFwdDynamicSplitKernel<ProblemShapeType, CollectiveMainloop, CollectiveEpilogue,
+                               CollectiveEpilogueSplit, Scheduler>,
+          mha_kernel::XeFMHAFwdKernel<ProblemShapeType, CollectiveMainloop, CollectiveEpilogue, Scheduler>>;
 
         KernelRunner<FMHAKernel, isVarLen> runner;
 
@@ -451,12 +453,13 @@ struct FMHAConfig {
             cutlass::fmha::collective::FMHAFwdEpilogue<CollectiveMainloop, TileShapeOutput, TensorO, GmemTiledCopyO>;
 
         static_assert(!(persistent & Causal), "persistent SDPA kernel not support Causal yet");
-        using FMHAKernel =
-            conditional_t<is_same_v<Scheduler, cutlass::fmha::kernel::XeFHMAIndividualPersistentTileScheduler>,
-                          cutlass::fmha::kernel::XeFMHAFwdDynamicSplitKernel<ProblemShapeType, CollectiveMainloop,
-                                                                             CollectiveEpilogue, Scheduler>,
-                          cutlass::fmha::kernel::XeFMHAFwdKernel<ProblemShapeType, CollectiveMainloop,
-                                                                 CollectiveEpilogue, Scheduler>>;
+        using CollectiveEpilogueSplit = cutlass::mha::collective::FMHAFwdEpilogue<
+          CollectiveMainloop, TileShapeOutput, TensorPartialO, void, TensorPartialO>;
+        using FMHAKernel = conditional_t<
+          is_same_v<Scheduler, PersistentTileScheduler>,
+          mha_kernel::XeFMHAFwdDynamicSplitKernel<ProblemShapeType, CollectiveMainloop, CollectiveEpilogue,
+                               CollectiveEpilogueSplit, Scheduler>,
+          mha_kernel::XeFMHAFwdKernel<ProblemShapeType, CollectiveMainloop, CollectiveEpilogue, Scheduler>>;
 
         KernelRunner<FMHAKernel, isVarLen> runner;
 
@@ -476,13 +479,12 @@ struct FMHAConfig {
             << std::endl;
         return -1;
       }
-      return run<HasMask, false, false, false, cutlass::fmha::kernel::XeFHMAIndividualPersistentTileScheduler>(
-          options);
+        return run<HasMask, false, false, false, PersistentTileScheduler>(options);
     } else {
       if (options.use_paged_kv || options.seq_len_kv_cache > 0) {
         throw std::runtime_error("Paged or cached KV is not supported yet");
       }
-      return run<HasMask, IsVarLen, false, false, cutlass::fmha::kernel::XeFHMAIndividualTileScheduler>(options);
+      return run<HasMask, IsVarLen, false, false, TileScheduler>(options);
     }
   }
 };
@@ -562,9 +564,10 @@ struct SageKernelRunner {
     problem_size_for_launch.batch = get<0>(problem_size);
     problem_size_for_launch.num_heads_q = get<1>(problem_size);
     problem_size_for_launch.num_heads_kv = get<2>(problem_size);
-    problem_size_for_launch.seq_len_qo = cutlass::fmha::collective::VariableLength{options.max_seqlen_q};
-    problem_size_for_launch.seq_len_kv = cutlass::fmha::collective::VariableLength{options.max_seqlen_kv};
-    problem_size_for_launch.seq_len_kv_cache = cutlass::fmha::collective::VariableLength{options.max_seqlen_kv_cache};
+    using SeqLenType = typename ProblemShapeType::SeqLenType;
+    problem_size_for_launch.seq_len_qo = SeqLenType{options.max_seqlen_q};
+    problem_size_for_launch.seq_len_kv = SeqLenType{options.max_seqlen_kv};
+    problem_size_for_launch.seq_len_kv_cache = SeqLenType{options.max_seqlen_kv_cache};
     problem_size_for_launch.seq_len_qo.cumulative_length = const_cast<int*>(options.cu_seqlens_q);
     problem_size_for_launch.seq_len_kv.cumulative_length = const_cast<int*>(options.cu_seqlens_k);
     if (options.cu_seqlens_kv_cache) {
@@ -709,7 +712,7 @@ struct SageConfig {
                                              XE_DPAS_TT<cute::gcd(SGTileQ, 8), float, ElementO>, MMAOperation_>;
   using SubgroupLayoutPV =
       cute::conditional_t<is_void_v<SubgroupLayoutPV_>,
-                          decltype(cutlass::fmha::collective::get_sg_layout_pv(SubgroupLayoutQK{})), SubgroupLayoutPV_>;
+                          decltype(cutlass::mha::collective::get_sg_layout_pv(SubgroupLayoutQK{})), SubgroupLayoutPV_>;
 
   template <bool isVarLen, bool CachedKV, bool PagedKV, class Scheduler>
   static int run(const Options& options) {
@@ -819,14 +822,14 @@ struct SageConfig {
             << std::endl;
         return -1;
       }
-      return run<false, false, false, cutlass::fmha::kernel::XeFHMAIndividualPersistentTileScheduler>(options);
+      return run<false, false, false, PersistentTileScheduler>(options);
     } else if (options.use_paged_kv && !options.varlen) {
       throw std::runtime_error("Paged KV without varlen is not supported yet");
       // return run<false, true, true, cutlass::fmha::kernel::XeFHMAIndividualTileScheduler>(options);
     } else if (!options.use_paged_kv && options.varlen && !cached_kv) {
-      return run<true, false, false, cutlass::fmha::kernel::XeFHMAIndividualTileScheduler>(options);
+      return run<true, false, false, TileScheduler>(options);
     } else if (!options.use_paged_kv && !options.varlen && !cached_kv) {
-      return run<false, false, false, cutlass::fmha::kernel::XeFHMAIndividualTileScheduler>(options);
+      return run<false, false, false, TileScheduler>(options);
     } else if (!options.use_paged_kv && options.varlen && cached_kv) {
       throw std::runtime_error("Varlen with cached KV but without paged KV is not supported yet");
       // return run<true, true, false, cutlass::fmha::kernel::XeFHMAIndividualTileScheduler>(options);
