@@ -59,16 +59,9 @@ extends:
             timeoutInMinutes: 60
             strategy:
               matrix:
-                # PR-triggered runs only cover inc/llmc; the 0-4 parts duplicate the fast PR unit-test pipeline.
-                ${{ if eq(variables['Build.Reason'], 'PullRequest') }}:
-                  part_inc:
-                    PART: inc
-                  part_llmc:
-                    PART: llmc
-                ${{ else }}:
-                  ${{ each part in parameters.unitTestParts }}:
-                    part_${{ part }}:
-                      PART: ${{ part }}
+                ${{ each part in parameters.unitTestParts }}:
+                  part_${{ part }}:
+                    PART: ${{ part }}
             steps:
               - template: /.azure-pipelines/template/ut-template.yml@self
                 parameters:
