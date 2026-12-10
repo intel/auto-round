@@ -4,7 +4,18 @@
 
 trigger: none
 
-pr: none
+pr:
+  autoCancel: true
+  drafts: false
+  branches:
+    include:
+      - main
+      - "*rc"
+  paths:
+    include:
+      - test/integration/test_cpu
+      - .azure-pipelines/nightly-test-cpu.yml
+      - .azure-pipelines/scripts/ut/detect_changed_tests.sh
 
 parameters:
   - name: unitTestParts
@@ -40,9 +51,11 @@ variables:
   REPO: $(Build.Repository.Uri)
 
 extends:
-  template: nightly-pass-template.yml@ci-templates
+  template: pr-gate-template.yml@ci-templates
   parameters:
-    nightlyStages:
+    defaultTargetBranch: main
+    pythonVersion: "3.12"
+    testStages:
       - template: /.azure-pipelines/template/lib-build-template.yml@self
         parameters:
           enableChangeDetection: true
@@ -59,9 +72,16 @@ extends:
             timeoutInMinutes: 60
             strategy:
               matrix:
-                ${{ each part in parameters.unitTestParts }}:
-                  part_${{ part }}:
-                    PART: ${{ part }}
+                # PR runs only cover inc/llmc; the 0-2 parts duplicate the fast PR unit-test pipeline.
+                ${{ if eq(variables['Build.Reason'], 'PullRequest') }}:
+                  part_inc:
+                    PART: inc
+                  part_llmc:
+                    PART: llmc
+                ${{ else }}:
+                  ${{ each part in parameters.unitTestParts }}:
+                    part_${{ part }}:
+                      PART: ${{ part }}
             steps:
               - template: /.azure-pipelines/template/ut-template.yml@self
                 parameters:
