@@ -103,6 +103,7 @@ class TestRotationConfigValidation:
     def test_all_defaults(self):
         cfg = RotationConfig()
         assert cfg.algorithm == "hadamard"
+        assert cfg.need_calib is False
         assert cfg.backend == "auto"
         assert cfg.block_size is None
         assert cfg.hadamard_type == "hadamard"

@@ -16,7 +16,8 @@
 
 Accuracy regression on a real (non-tiny) model via lm_eval lives in
 ``test_cuda/algorithms/test_awq_accuracy.py`` instead -- everything here uses
-tiny fixtures and runs on every available device.
+tiny fixtures. Device-dependent tests are pinned to XPU; pure-logic tests have
+no device dependency.
 """
 
 import json
@@ -29,11 +30,11 @@ import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 from auto_round import AutoRound, AWQConfig, SignRoundConfig
-from auto_round.utils.device_manager import get_major_device
 
-_AVAILABLE_DEVICES = [get_major_device()]
-_CUDA_AVAILABLE = "cuda" in _AVAILABLE_DEVICES
-requires_cuda = pytest.mark.skipif(not _CUDA_AVAILABLE, reason="requires a CUDA device")
+DEVICE = "xpu"
+requires_xpu = pytest.mark.skipif(
+    not (hasattr(torch, "xpu") and torch.xpu.is_available()), reason="XPU is not available on this host"
+)
 
 
 from auto_round.schemes import QuantizationScheme
@@ -71,13 +72,10 @@ class TestAWQNormalLLM:
 
         assert cfg.awq_seqlen == 128
 
+    @requires_xpu
     def test_awq_w4a16_quantize_and_inference(self, tiny_opt_model_path):
-        """W4A16 AWQ quantization produces valid layer_config and the model can generate.
-
-        Algorithm-correctness check (smoothing search + bit-width assignment), not a
-        backend/device-dispatch test -- runs once on cpu, the cheapest device.
-        """
-        device = "cpu"
+        """W4A16 AWQ quantization produces valid layer_config and the model can generate."""
+        device = DEVICE
         ar = AutoRound(
             tiny_opt_model_path,
             scheme="W4A16",
@@ -99,6 +97,7 @@ class TestAWQNormalLLM:
         output = generate_prompt(model, tokenizer, device=device)
         assert len(output) > 0, "Model should produce non-empty output"
 
+    @requires_xpu
     def test_awq_w4a16_export_default_scheme(self, tiny_opt_model_path):
         """Default W4A16 scheme export: quantization_config has bits=4, group_size=128."""
         ar = AutoRound(
@@ -109,7 +108,7 @@ class TestAWQNormalLLM:
             nsamples=2,
             seqlen=8,
             batch_size=2,
-            device_map="cpu",
+            device_map=DEVICE,
         )
         _, save_path = ar.quantize_and_save(output_dir=self.save_dir, format="auto_round")
 
@@ -120,11 +119,9 @@ class TestAWQNormalLLM:
         assert qconfig["group_size"] == 128
         assert "auto-round" in qconfig["quant_method"]
 
+    @requires_xpu
     def test_awq_w4a16_export_args_check(self, tiny_opt_model_path):
-        """Saved quantization_config (bits/group_size/sym/quant_method) matches the input parameters.
-
-        Pure export/config correctness -- runs once on cpu.
-        """
+        """Saved quantization_config (bits/group_size/sym/quant_method) matches the input parameters."""
         bits, group_size, sym = 8, 64, True
         ar = AutoRound(
             tiny_opt_model_path,
@@ -136,7 +133,7 @@ class TestAWQNormalLLM:
             nsamples=2,
             seqlen=8,
             batch_size=2,
-            device_map="cpu",
+            device_map=DEVICE,
         )
         _, save_path = ar.quantize_and_save(output_dir=self.save_dir, format="auto_round")
 
@@ -148,13 +145,10 @@ class TestAWQNormalLLM:
         assert qconfig["sym"] == sym
         assert "auto-round" in qconfig["quant_method"]
 
-    @pytest.mark.parametrize("device", _AVAILABLE_DEVICES)
-    def test_awq_w4a16_round_trip(self, tiny_opt_model_path, device):
-        """Quantize, save, reload on `device`, and generate -- exercises the full save/load round trip.
-
-        This is a genuine backend/device-dispatch check (real reload + inference on `device`),
-        unlike the other AWQ tests in this class which only check algorithm/config correctness.
-        """
+    @requires_xpu
+    def test_awq_w4a16_round_trip(self, tiny_opt_model_path):
+        """Quantize, save, reload on XPU, and generate -- exercises the full save/load round trip."""
+        device = DEVICE
         ar = AutoRound(
             tiny_opt_model_path,
             scheme="W4A16",
@@ -180,15 +174,11 @@ class TestAWQNonIntegerSchemes:
     MXFP/NVFP scheme.
     """
 
+    @requires_xpu
     @pytest.mark.parametrize("scheme", ["MXFP4", "NVFP4"])
     def test_awq_non_integer_scheme_smoke(self, tiny_opt_model_path, scheme):
-        """Algorithm/config correctness (bits/act_bits assignment) -- runs once on cpu.
-
-        The underlying mx/nv-fp pack/dequant kernels (auto_round/data_type/{mxfp,nvfp}.py)
-        have no real device branching (just `.to(tensor.device)`), so cpu vs cuda would
-        exercise the identical code path.
-        """
-        device = "cpu"
+        """Algorithm/config correctness (bits/act_bits assignment)."""
+        device = DEVICE
         ar = AutoRound(
             tiny_opt_model_path,
             scheme=scheme,
@@ -218,12 +208,10 @@ class TestAWQW8A8LLMCompressor:
         yield
         shutil.rmtree(self.save_dir, ignore_errors=True)
 
+    @requires_xpu
     def test_awq_w8a8_llmc_export(self, tiny_opt_model_path):
-        """W8A8 AWQ -> llm_compressor: verify compressed-tensors metadata and int8 saved weights.
-
-        Pure export/config correctness -- runs once on cpu.
-        """
-        device = "cpu"
+        """W8A8 AWQ -> llm_compressor: verify compressed-tensors metadata and int8 saved weights."""
+        device = DEVICE
         ar = AutoRound(
             tiny_opt_model_path,
             scheme="INT8",
@@ -269,12 +257,10 @@ class TestAWQMoE:
         yield
         shutil.rmtree(self.save_dir, ignore_errors=True)
 
+    @requires_xpu
     def test_awq_moe_dynamic_smoothing(self, tiny_qwen_moe_model_path):
-        """AWQ dynamic smoothing should resolve mappings on a MoE model without error.
-
-        Pure mapping-resolution logic, no inference -- runs once on cpu.
-        """
-        device = "cpu"
+        """AWQ dynamic smoothing should resolve mappings on a MoE model without error."""
+        device = DEVICE
         from auto_round.algorithms.transforms.awq.mappings import resolve_mappings
 
         model = AutoModelForCausalLM.from_pretrained(
@@ -765,15 +751,10 @@ class TestAWQMoE:
         assert kwargs["position_embeddings"][0].shape == (1, 4, 8)
         assert kwargs["position_embeddings"][1].shape == (1, 4, 8)
 
-    @requires_cuda
+    @requires_xpu
     def test_awq_moe_quantized_layers_check(self, tiny_qwen_moe_model_path):
-        """AWQ on MoE: expert layers should be quantized, gates/routers stay FP.
-
-        Algorithm/config correctness, but MoE quantization is slow enough (real tuning over
-        multiple experts) that it's cheaper in wall-clock time to run once on cuda than cpu
-        (hence the large timeout historically needed here) -- so this runs on cuda only.
-        """
-        device = "cuda"
+        """AWQ on MoE: expert layers should be quantized, gates/routers stay FP."""
+        device = DEVICE
         ar = AutoRound(
             tiny_qwen_moe_model_path,
             scheme="W4A16",
@@ -808,14 +789,10 @@ class TestAWQMoE:
             assert name.endswith("gate"), f"Unexpected FP layer: {name}"
 
     # TODO: Investigate and fix the excessive test runtime instead of relying on an increased timeout.
-    @requires_cuda
+    @requires_xpu
     def test_awq_moe_save_quant_config(self, tiny_qwen_moe_model_path):
-        """AWQ MoE: saved quantization_config should be consistent and loadable.
-
-        Same rationale as test_awq_moe_quantized_layers_check: config correctness, but MoE
-        quantization is slow enough that cuda-only is cheaper in wall-clock time than cpu.
-        """
-        device = "cuda"
+        """AWQ MoE: saved quantization_config should be consistent and loadable."""
+        device = DEVICE
         ar = AutoRound(
             tiny_qwen_moe_model_path,
             scheme="W4A16",
@@ -891,12 +868,10 @@ class TestAWQWeightClip:
         assert torch.all(clipped >= min_val)
         assert torch.all(clipped <= max_val)
 
+    @requires_xpu
     def test_awq_clip_then_rtn(self, tiny_opt_model_path):
-        """AWQ smooth+clip -> RTN: produces a valid W4 model that can generate.
-
-        Algorithm correctness (clip search + RTN) -- runs once on cpu.
-        """
-        device = "cpu"
+        """AWQ smooth+clip -> RTN: produces a valid W4 model that can generate."""
+        device = DEVICE
         from auto_round.algorithms.quantization.rtn.config import RTNConfig
         from auto_round.algorithms.transforms.awq.config import AWQConfig
 
@@ -925,12 +900,10 @@ class TestAWQWeightClip:
         output = generate_prompt(model, tokenizer, device=device)
         assert len(output) > 0, "Clipped model should produce non-empty output"
 
+    @requires_xpu
     def test_awq_clip_as_init_signround(self, tiny_opt_model_path):
-        """clip_as_init: clip is kept on the model context and initializes SignRound's range.
-
-        Algorithm correctness -- runs once on cpu.
-        """
-        device = "cpu"
+        """clip_as_init: clip is kept on the model context and initializes SignRound's range."""
+        device = DEVICE
         from auto_round.algorithms.quantization.sign_round.config import SignRoundConfig
         from auto_round.algorithms.transforms.awq.config import AWQConfig
 
