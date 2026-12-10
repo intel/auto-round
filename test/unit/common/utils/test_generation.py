@@ -43,7 +43,7 @@ class TestAutoRoundFormatGeneration:
             output_dir=quantized_model_path, format="auto_round", inplace=False
         )
 
-        model = AutoModelForCausalLM.from_pretrained(quantized_model_path, device_map="cpu")
+        model = AutoModelForCausalLM.from_pretrained(quantized_model_path, device_map="auto")
         tokenizer = AutoTokenizer.from_pretrained(quantized_model_path)
         text = "My name is "
         inputs = tokenizer(text, return_tensors="pt").to(model.device)
@@ -51,7 +51,7 @@ class TestAutoRoundFormatGeneration:
         print(res)
         assert "!!!" not in res
 
-        model = AutoModelForCausalLM.from_pretrained(quantized_model_path, device_map="cpu", torch_dtype=torch.float16)
+        model = AutoModelForCausalLM.from_pretrained(quantized_model_path, device_map="auto", torch_dtype=torch.float16)
         tokenizer = AutoTokenizer.from_pretrained(quantized_model_path)
         text = "There is a girl who likes adventure,"
         inputs = tokenizer(text, return_tensors="pt").to(model.device)

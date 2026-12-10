@@ -138,6 +138,9 @@ def test_model_inference(tiny_opt_model_path):
 - **Needs a third-party framework** (vLLM, SGLang, LLMC, INC) → `integration/test_<hw>/`
 - **Full model / real inference engine** → `e2e/test_<hw>/`
 - **CPU-specific** → `*/test_cpu/`, **CUDA-specific** → `*/test_cuda/`
+- **Device-agnostic** → `unit/common/`, which is re-run on every backend (CPU, CUDA, XPU). Only place a test
+  here if it runs on the active accelerator (e.g. default `device_map` or `get_major_device()`); tests that only
+  touch CPU tensors belong in `unit/test_cpu/` to avoid duplicate runs.
 - Import from parent: `from test.helpers import ...`
 
 ### CI Markers and Timeouts
