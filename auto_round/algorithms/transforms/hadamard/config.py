@@ -90,6 +90,7 @@ class RotationConfig(AlgorithmConfig, BaseModel, BaseRotationConfig):
     # for random hadamard (transform path)
     random_seed: bool = Field(default=False, exclude=True)
 
+    need_calib: ClassVar[bool] = False
     cli_include_common_args: ClassVar[bool] = False
 
     @classmethod
