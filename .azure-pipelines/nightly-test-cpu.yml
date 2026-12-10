@@ -3,18 +3,8 @@
 # triggered manually from the Azure DevOps UI.
 
 trigger: none
-pr:
-  autoCancel: true
-  drafts: false
-  branches:
-    include:
-      - main
-      - "*rc"
-  paths:
-    include:
-      - test/integration/test_cpu
-      - .azure-pipelines/nightly-test-cpu.yml
-      - .azure-pipelines/scripts/ut/detect_changed_tests.sh
+
+pr: none
 
 parameters:
   - name: unitTestParts
@@ -50,11 +40,9 @@ variables:
   REPO: $(Build.Repository.Uri)
 
 extends:
-  template: pr-gate-template.yml@ci-templates
+  template: nightly-pass-template.yml@ci-templates
   parameters:
-    defaultTargetBranch: main
-    pythonVersion: "3.12"
-    testStages:
+    nightlyStages:
       - template: /.azure-pipelines/template/lib-build-template.yml@self
         parameters:
           enableChangeDetection: true
