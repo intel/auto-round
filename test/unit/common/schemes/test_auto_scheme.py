@@ -95,6 +95,26 @@ def test_env_ar_auto_scheme_loss_options(monkeypatch):
     assert envs.AR_AUTO_SCHEME_TOPK == 64
 
 
+def test_auto_scheme_api_loss_and_top_k_override_environment(monkeypatch):
+    monkeypatch.setenv("AR_AUTO_SCHEME_LOSS", "reverse_kl")
+    monkeypatch.setenv("AR_AUTO_SCHEME_TOPK", "64")
+    scheme = AutoScheme(avg_bits=5, options=("MXFP4", "MXFP8"), loss_type="TOPK_KL", top_k=32)
+    assert scheme.loss_type == "topk_kl"
+    assert scheme.top_k == 32
+
+
+@pytest.mark.parametrize("loss_type", ["forward_kl", ""])
+def test_auto_scheme_api_rejects_invalid_loss_type(loss_type):
+    with pytest.raises(ValueError, match="loss_type"):
+        AutoScheme(avg_bits=5, options=("MXFP4", "MXFP8"), loss_type=loss_type)
+
+
+@pytest.mark.parametrize("top_k", [0, -1, True, 1.5])
+def test_auto_scheme_api_rejects_invalid_top_k(top_k):
+    with pytest.raises(ValueError, match="top_k"):
+        AutoScheme(avg_bits=5, options=("MXFP4", "MXFP8"), top_k=top_k)
+
+
 def test_env_ar_auto_scheme_topk_zero_raises(monkeypatch):
     import auto_round.envs as envs
 
@@ -126,6 +146,10 @@ def test_autoscheme_cache_config_keeps_ce_compatible(monkeypatch):
     monkeypatch.setenv("AR_AUTO_SCHEME_LOSS", "topk_kl")
     monkeypatch.setenv("AR_AUTO_SCHEME_TOPK", "32")
     assert _autoscheme_cache_config(*args)["top_k"] == 32
+
+    explicit_config = _autoscheme_cache_config(*args, loss_type="topk_kl", top_k=32)
+    assert explicit_config["loss_type"] == "topk_kl"
+    assert explicit_config["top_k"] == 32
 
 
 def test_autoscheme_wrapper_teacher_mode_uses_unquantized_paths():

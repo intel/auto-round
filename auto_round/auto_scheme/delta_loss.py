@@ -1505,6 +1505,8 @@ def get_score_for_scheme(
     scheme_tag: str | None = None,
     disk_index=None,
     teacher_cache_dir: str | None = None,
+    loss_type: str | None = None,
+    top_k: int | None = None,
 ):
     """Wrap every quantizable layer in ``quant_layer_names`` with a scoring wrapper, run
     forward(+backward, unless RTN-only) calibration over ``nsamples`` examples from
@@ -1512,8 +1514,8 @@ def get_score_for_scheme(
     """
     from auto_round import envs
 
-    loss_type = envs.AR_AUTO_SCHEME_LOSS
-    top_k = envs.AR_AUTO_SCHEME_TOPK
+    loss_type = envs.AR_AUTO_SCHEME_LOSS if loss_type is None else loss_type
+    top_k = envs.AR_AUTO_SCHEME_TOPK if top_k is None else top_k
     teacher_cache = _TeacherCache(teacher_cache_dir) if teacher_cache_dir and loss_type != "ce" else None
     scores_dict = {}  # Key=name,Val=[quant_total_bits, loss]
     # Include the visual block(s) when scoring VLMs with ``--quant_nontext_module``
@@ -2230,6 +2232,8 @@ def _autoscheme_cache_config(
     force_mllm,
     low_gpu_mem_usage,
     need_weight_grad=False,
+    loss_type=None,
+    top_k=None,
 ):
     """Build the portable, implementation-independent identity of a scoring run."""
     from auto_round import envs
@@ -2248,11 +2252,11 @@ def _autoscheme_cache_config(
         "need_weight_grad": need_weight_grad,
     }
     # CE omits these keys so caches written before the KL objectives stay reusable.
-    loss_type = envs.AR_AUTO_SCHEME_LOSS
+    loss_type = envs.AR_AUTO_SCHEME_LOSS if loss_type is None else loss_type
     if loss_type != "ce":
         config["loss_type"] = loss_type
     if loss_type == "topk_kl":
-        config["top_k"] = envs.AR_AUTO_SCHEME_TOPK
+        config["top_k"] = envs.AR_AUTO_SCHEME_TOPK if top_k is None else top_k
     return config
 
 
@@ -2738,6 +2742,8 @@ def _score_scheme_worker(args):
         worker_cache_path,
         trust_remote_code,
         teacher_cache_dir,
+        loss_type,
+        top_k,
     ) = args
 
     from auto_round.auto_scheme.utils import _scheme_short_name as _short_name
@@ -2882,6 +2888,8 @@ def _score_scheme_worker(args):
             scheme_tag=f"{index + 1}/{total_schemes} {_short_name(scheme)}",
             disk_index=disk_index,
             teacher_cache_dir=teacher_cache_dir,
+            loss_type=loss_type,
+            top_k=top_k,
         )
     except RuntimeError as exc:
         if "out of memory" not in str(exc).lower():
@@ -3302,6 +3310,8 @@ def _gen_layer_config(
                 force_mllm=force_mllm,
                 low_gpu_mem_usage=auto_scheme.low_gpu_mem_usage,
                 need_weight_grad=need_weight_grad,
+                loss_type=auto_scheme.loss_type,
+                top_k=auto_scheme.top_k,
             )
             cache_key = hashlib.sha256(json.dumps(cache_config, sort_keys=True, default=str).encode()).hexdigest()[:16]
             cache_path = _autoscheme_cache_path(cache_key, index)
@@ -3399,9 +3409,9 @@ def _gen_layer_config(
 
         teacher_cache_dir = None
         teacher_cache_cleanup = None
-        if _envs.AR_AUTO_SCHEME_LOSS != "ce" and len(uncached_indices) >= 2:
+        if auto_scheme.loss_type != "ce" and len(uncached_indices) >= 2:
             teacher_cache_dir, teacher_cache_cleanup = _create_teacher_cache_dir(
-                model, nsamples, seqlen, _envs.AR_AUTO_SCHEME_LOSS, _envs.AR_AUTO_SCHEME_TOPK
+                model, nsamples, seqlen, auto_scheme.loss_type, auto_scheme.top_k
             )
 
         parallel_done = False
@@ -3489,6 +3499,8 @@ def _gen_layer_config(
                             scheme_cache_meta[index][1],  # cache_path for batch checkpoints
                             auto_scheme.trust_remote_code,
                             os.fspath(teacher_cache_dir) if teacher_cache_dir is not None else None,
+                            auto_scheme.loss_type,
+                            auto_scheme.top_k,
                         )
                         for slot, index in enumerate(uncached_indices)
                     ]
@@ -3684,6 +3696,8 @@ def _gen_layer_config(
                             scheme_tag=scheme_tag,
                             disk_index=disk_index,
                             teacher_cache_dir=teacher_cache_dir,
+                            loss_type=auto_scheme.loss_type,
+                            top_k=auto_scheme.top_k,
                         )
                     memory_monitor.update()
                     memory_monitor.log_summary()
