@@ -96,6 +96,29 @@ def test_ark_sdpa_matches_torch_for_kv_remainders(seq_q, seq_kv):
     torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_ark_sdpa_rectangular_causal_output_and_lse(dtype):
+    torch.manual_seed(2026)
+    seq_q, seq_kv, head_dim = 273, 301, 128
+    scale = 1 / math.sqrt(head_dim)
+    q = torch.randn(1, 2, seq_q, head_dim, dtype=dtype)
+    k = torch.randn(1, 2, seq_kv, head_dim, dtype=dtype)
+    v = torch.randn_like(k)
+
+    scores = (q.float() @ k.float().transpose(-1, -2)) * scale
+    mask = torch.arange(seq_kv) > torch.arange(seq_q)[:, None] + seq_kv - seq_q
+    scores.masked_fill_(mask, -torch.inf)
+    expected = scores.softmax(dim=-1) @ v.float()
+    expected_lse = scores.logsumexp(dim=-1) / math.log(2)
+
+    actual, lse = auto_round_kernel.sdpa(
+        q.to("xpu"), k.to("xpu"), v.to("xpu"), scale=scale, is_causal=True, return_lse=True
+    )
+
+    torch.testing.assert_close(actual.cpu().float(), expected, atol=3e-3, rtol=1e-2)
+    torch.testing.assert_close(lse.cpu(), expected_lse, atol=1e-3, rtol=1e-4)
+
+
 def test_ark_sagev1_matches_torch_for_kv_remainder_tile():
     """SAGEV1 uses the same final partial-K tile mask pattern after Q/K quantization.
 

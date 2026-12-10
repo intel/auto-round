@@ -186,7 +186,7 @@ struct SDPAFwdMainloop<sdpa::XeDefault<Stages>, CausalMask_, FullMask_, CachedKV
     return params.ptr_page_table[batch_offset + next_page_logical_idx] * tiles_per_page + K % tiles_per_page;
   }
 
-  template <typename QVCoord>
+  template <bool MaskAllBoundaryBlocks = false, typename QVCoord>
   CUTLASS_DEVICE void operator()(TensorQ2D const& Q_2D,  // (q,d)
                                  TensorK2D const& K_2D,  // (k,d)
                                  TensorV2D const& V_2D,  // (d,k)
@@ -356,7 +356,10 @@ struct SDPAFwdMainloop<sdpa::XeDefault<Stages>, CausalMask_, FullMask_, CachedKV
       }
       /* Causal masking - only in non-cache mode */
       if constexpr (!is_cache && CausalMask) {
-        if (K == total_blk - 1) {
+        const int first_query = get<0>(blk_qv) * get<0>(TileShapeQK{});
+        const int last_key = (K + 1) * get<1>(TileShapeQK{}) - 1;
+        if (K == total_blk - 1 ||
+            (MaskAllBoundaryBlocks && last_key - seq_len_kv_cache - full_tile_offset > first_query - discard_seq_coord)) {
           // Need to get global col and row indices to mask the elements
           Tensor cPgP = make_identity_tensor(make_shape(seq_len, seq_len));
           Tensor gP = local_tile(cPgP, take<0, 2>(TileShapeQK{}), make_coord(get<0>(blk_qv), K));

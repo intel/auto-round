@@ -172,7 +172,7 @@ void sparse_sdpa_prefill(sycl::queue* q, void* Q_ptr, void* K_ptr, void* V_ptr, 
   options.execution_schedule_rounds = execution_schedule_rounds;
   options.execution_schedule_max_rounds = execution_schedule_max_rounds;
   options.k_block_valid = static_cast<int const*>(k_block_valid);
-  compat::set_default_queue(*q);
+  options.queue = q;
 
   KernelLauncher launcher =
       select_sparse_sdpa_prefill_launcher(q_dtype, head_dim, effective_q_tile_override, is_causal, mask != nullptr);

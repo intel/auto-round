@@ -140,7 +140,7 @@ void sparse_sage_prefill(sycl::queue* q, void* Q_ptr, void* K_ptr, void* V_ptr, 
   options.valid_block_num = static_cast<int const*>(valid_block_num);
   options.num_q_blocks = num_q_blocks;
   options.num_k_blocks = num_k_blocks;
-  compat::set_default_queue(*q);
+  options.queue = q;
 
   KernelLauncher launcher =
       select_sparse_sage_prefill_launcher(pv_dtype, head_dim, effective_q_tile_override, is_causal, mask != nullptr);

@@ -104,6 +104,7 @@ struct has_k_block_valid<T, std::void_t<decltype(std::declval<T&>().k_block_vali
 // blocks are worth visiting for each sparse Q block. The fields below are the
 // sparse-only knobs that do not exist, or do not matter, in the dense path.
 struct Options {
+  sycl::queue* queue = nullptr;
    const void *q = nullptr, *k = nullptr, *v = nullptr;
    void* mask = nullptr;
    void* o = nullptr;
@@ -301,7 +302,7 @@ struct KernelRunner {
 
   // Note that the GemmUniversalAdapter currently doesn't support flash attention, which is why this
   // secondary `run` function is required to launch the kernel.
-  static void run(typename FMHAKernel::Params params) {
+  static void run(typename FMHAKernel::Params params, sycl::queue queue) {
     namespace syclex = sycl::ext::oneapi::experimental;
     namespace intelex = sycl::ext::intel::experimental;
 
@@ -321,7 +322,7 @@ struct KernelRunner {
     compat::experimental::kernel_properties kernel_props{syclex::sub_group_size<cute::intel::sg_size>,
                                                          intelex::grf_size<256>};
     compat::experimental::launch_policy policy{sycl_grid, sycl_block, launch_props, kernel_props};
-    auto event = compat::experimental::launch<cutlass::device_kernel<FMHAKernel>, FMHAKernel>(policy, params);
+    auto event = compat::experimental::launch<cutlass::device_kernel<FMHAKernel>, FMHAKernel>(policy, queue, params);
 
     EventManager::getInstance().addEvent(event);
   }
@@ -446,7 +447,7 @@ struct KernelRunner {
     // Convert host-side arguments to device-side arguments to be passed to the kernel
     auto params = FMHAKernel::to_underlying_arguments(arguments, workspace.get());
 
-    run(params);
+    run(params, options.queue ? *options.queue : compat::get_default_queue());
 
     return cutlass::Status::kSuccess;
   }
@@ -649,7 +650,7 @@ struct SageKernelRunner {
 
   // Note that the GemmUniversalAdapter currently doesn't support flash attention, which is why this
   // secondary `run` function is required to launch the kernel.
-  static void run(typename FMHAKernel::Params params) {
+  static void run(typename FMHAKernel::Params params, sycl::queue queue) {
     namespace syclex = sycl::ext::oneapi::experimental;
     namespace intelex = sycl::ext::intel::experimental;
 
@@ -669,7 +670,7 @@ struct SageKernelRunner {
     compat::experimental::kernel_properties kernel_props{syclex::sub_group_size<cute::intel::sg_size>,
                                                          intelex::grf_size<256>};
     compat::experimental::launch_policy policy{sycl_grid, sycl_block, launch_props, kernel_props};
-    auto event = compat::experimental::launch<cutlass::device_kernel<FMHAKernel>, FMHAKernel>(policy, params);
+    auto event = compat::experimental::launch<cutlass::device_kernel<FMHAKernel>, FMHAKernel>(policy, queue, params);
 
     EventManager::getInstance().addEvent(event);
   }
@@ -796,7 +797,7 @@ struct SageKernelRunner {
     // Convert host-side arguments to device-side arguments to be passed to the kernel
     auto params = FMHAKernel::to_underlying_arguments(arguments, workspace.get());
 
-    run(params);
+    run(params, options.queue ? *options.queue : compat::get_default_queue());
 
     return cutlass::Status::kSuccess;
   }

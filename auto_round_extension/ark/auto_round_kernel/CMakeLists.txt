@@ -183,7 +183,7 @@ if(ARK_XPU AND ARK_SYCL_TLA)
     ${CUTLASS_DIR}/tools/util/include
     ${CUTLASS_DIR}/examples/common
     ${CUTLASS_DIR}/examples/06_bmg_flash_attention
-    ${CUTLASS_DIR}/examples/12_xe20_moe_gemm_cute_interface
+    ${CUTLASS_DIR}/examples/12_bmg_moe_gemm_cute_interface
   )
   include(${CMAKE_CURRENT_LIST_DIR}/sdpa_generation.cmake)
   if(NOT ARK_SPARSE_BF16_ONLY)
