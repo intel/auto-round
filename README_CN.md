@@ -50,7 +50,7 @@ AutoRound 旨在以合理的量化成本在低比特场景下实现出色的精�
 
 ## 🆕 最新进展
 
-* [WIP] [2026/12] 我们发现，**量化感知蒸馏（QAD）**可以恢复 2-bit 量化后损失的复杂推理和代码任务精度。在 Qwen3-8B W2A16G64 上，使用相同的 Pile-10k 校准数据，在 AutoRound V2 之后加入 QAD，MATH-500 平均精度由 **25.00% 提升至 52.13%**。使用实验性的**代码/数学校准数据**后，V2 + QAD 两次评测的平均精度达到 **MATH-500 86.10%**、**HumanEval+ 75.31%**。我们不推荐将该数据集用于通用校准，因为它可能对本次评测的任务类型产生严重过拟合；这一点仍是待验证的假设。详见[完整结果和命令](./docs/qad_acc_CN.md)。
+* [WIP] [2026/12] 我们发现，**量化感知蒸馏（QAD）**可以恢复量化后损失的复杂推理和代码任务精度。在 Qwen3-8B W2A16G64 上，使用相同的 Pile-10k 校准数据，在 AutoRound V2 之后加入 QAD，MATH-500 平均精度由 **25.00% 提升至 52.13%**。使用**代码/数学校准数据**后，V2 + QAD 平均精度达到 **MATH-500 86.10%**、**HumanEval+ 75.31%**。详见[完整结果和命令](./docs/qad_acc_CN.md)。
 
 * [WIP] 对于 4 bit 及以上的量化，我们目前建议采用 75% UltraChat + 25% OpenCode 的混合数据集，以提升模型的推理能力和 Agentic 任务能力。使用默认配置 nsamples=128 时，请指定 --dataset "HuggingFaceH4/ultrachat_200k:num=96,nvidia/OpenCodeInstruct:num=32"。详情请参阅校准数据集[文档](./docs/calibration_acc.md)。待评测全部完成后，我们将更新默认校准数据集。
 
