@@ -72,7 +72,9 @@ stages:
               script: |
                 docker run -dit --disable-content-trust --privileged --name=$(CONTAINER_NAME) --shm-size="2g" \
                   --runtime=habana -e HABANA_VISIBLE_DEVICES=all -e OMPI_MCA_btl_vader_single_copy_mechanism=none --cap-add=sys_nice --net=host --ipc=host \
-                  -v ${BUILD_SOURCESDIRECTORY}:/auto-round intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04
+                  -v ${BUILD_SOURCESDIRECTORY}:/auto-round \
+                  -v /srv/huggingface_cache:/srv/huggingface_cache -e HF_HOME=/srv/huggingface_cache \
+                  intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04
                 docker exec $(CONTAINER_NAME) bash -c "ln -sf \$(which python3) /usr/bin/python"
                 echo "Show the container list after docker run ... "
                 docker ps -a
