@@ -32,10 +32,10 @@
 [IFEvalG 规则表](https://github.com/allenai/open-instruct/tree/99b1ee970490a2d0d5664663eb0b1acc410b944c/open_instruct/IFEvalG)
 单独用于筛除约束互相冲突的指令。
 
-## 重新构建或导出
+## 从零构建
 
 在独立的 Python 3.12 环境中，从仓库根目录运行。脚本会下载固定版本的上游数据并检查
-与公开评测集的重叠，不需要已有的 Block-AP 归档，也不需要安装独立的 Block-AP 库。
+与公开评测集的重叠，不需要预先准备数据文件。
 中间文件默认用完即删；传入 `--work-dir` 可保留。
 
 ```shell
@@ -56,14 +56,8 @@ python -m examples.math_code_data.prepare_aime90 --input aime2024.jsonl aime2025
 python -m examples.math_code_data.build_dataset --aime90 aime90 --work-dir math_code_build --output calibration.jsonl
 ```
 
-如果已有原始 Block-AP 归档，可直接导出，无需下载或重新采样上游数据：
-
-```shell
-python -m examples.math_code_data.build_dataset --blockap math_code_build/archive/blockap --output calibration.jsonl
-```
-
 运行 AutoRound 时传入 `--dataset calibration.jsonl`。导出过程会验证记录 ID 和对话哈希，
-保留归档中的窗口顺序，并写出完整对话的 `text`、`messages` 和来源信息。
+保留采样顺序，并写出完整对话的 `text`、`messages` 和来源信息。
 JSONL 不截断对话。AutoRound 会重新分词，实际可用的样本数取决于量化时使用的
 tokenizer、文本格式和序列长度。
 

@@ -35,12 +35,12 @@ See [prepare_benchmark_texts.py](prepare_benchmark_texts.py) for exact revisions
 splits, and fields. The [IFEvalG registry](https://github.com/allenai/open-instruct/tree/99b1ee970490a2d0d5664663eb0b1acc410b944c/open_instruct/IFEvalG)
 is used separately to filter conflicting instruction constraints.
 
-## Rebuild or export
+## Build from scratch
 
 Run from the repository root in a separate Python 3.12 environment. The
 builder downloads the pinned upstream sources and runs the public benchmark
-overlap checks. It does not need a prebuilt Block-AP archive or a separate
-Block-AP package. Intermediate files are temporary unless you pass `--work-dir`.
+overlap checks. No existing dataset files are required. Intermediate files
+are temporary unless you pass `--work-dir`.
 
 ```shell
 python -m pip install -r examples/math_code_data/requirements.txt
@@ -63,15 +63,8 @@ python -m examples.math_code_data.prepare_aime90 --input aime2024.jsonl aime2025
 python -m examples.math_code_data.build_dataset --aime90 aime90 --work-dir math_code_build --output calibration.jsonl
 ```
 
-If you already have the original Block-AP archive, export it without
-downloading or resampling the upstream data:
-
-```shell
-python -m examples.math_code_data.build_dataset --blockap math_code_build/archive/blockap --output calibration.jsonl
-```
-
 Pass `--dataset calibration.jsonl` to AutoRound. The export validates record
-IDs and dialogue hashes, preserves the archive's window order, and writes
+IDs and dialogue hashes, preserves the sampled order, and writes
 complete dialogues as `text` and `messages`, along with provenance. The
 The JSONL does not truncate dialogues. AutoRound tokenizes the exported
 text again, so the number of usable records depends on its tokenizer,
