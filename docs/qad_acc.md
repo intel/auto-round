@@ -4,7 +4,7 @@
 
 ## Qwen3-8B on W2A16G64
 
-Quantization-aware distillation (QAD) recovers accuracy on complex reasoning and coding tasks after 2-bit quantization. With the same Pile-10k calibration data, adding QAD after AutoRound V2 improves all five benchmarks. On MATH-500, the mean score rises from **25.00% to 52.13%**. With the code/math calibration dataset, it reaches **86.10%** across the two reported runs.
+Quantization-aware distillation (QAD) recovers accuracy on complex reasoning and coding tasks after 2-bit quantization. With the same Pile-10k calibration data, adding QAD after AutoRound V2 improves all five benchmarks. On MATH-500, the mean score rises from **25.00% to 52.13%**. With the code/math calibration dataset, it reaches **86.10%** across the two reported runs.  However, we do not recommend this dataset for general-purpose calibration because it may substantially overfit to the evaluated task types.
 
 | Benchmark | V2 (Pile-10k) | V2 + QAD (Pile-10k) | V2 + QAD (Code/Math Dataset) |
 | --- | ---: | ---: | ---: |
