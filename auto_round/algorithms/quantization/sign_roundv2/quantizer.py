@@ -107,7 +107,7 @@ def _dq_asym_group_size(bits: int) -> int:
 
 class SignRoundOptimizedWrapperLinear(WrapperLinear):
     supports_tensor_parallel = True
-    minmax_scale_bound = (0.1, 10.0)  # TODO widened from 2.0 for low-bit QAD; verify correctness
+    minmax_scale_bound = (0.0, 2.0)
     # Opt-in protocol for wrapper_block: the init-scale search is weight-local
     # and row-independent, so same-shape modules can be searched as one stacked
     # batch (bit-identical per module, far fewer python/launch round-trips).
