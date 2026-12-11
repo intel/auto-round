@@ -187,7 +187,8 @@ struct PublicSDPAMainloop : Mainloop {
                                  int first_block, int last_block, int total_blocks, int, int thread_id, int seq_len,
                                  int cached_seq_len, int batch, int full_tile_offset, int discard_seq_coord, Extra&&...) {
     static_assert(!MaskInvalidV && !InactiveEarlyExit && !ShiftQRows);
-    Mainloop::template operator()<true>(query, key, value, output, max, sum, tile, first_block, last_block, total_blocks,
+    constexpr bool MaskAllBoundaryBlocks = true;
+    Mainloop::template operator()<MaskAllBoundaryBlocks>(query, key, value, output, max, sum, tile, first_block, last_block, total_blocks,
                       thread_id, seq_len, cached_seq_len, batch, full_tile_offset, discard_seq_coord);
   }
 };
@@ -195,7 +196,7 @@ struct PublicSDPAMainloop : Mainloop {
 template <class Epilogue>
 struct PublicSDPAEpilogue : Epilogue {
   using Epilogue::Epilogue;
-  static constexpr bool EnableLSE = false;
+  static constexpr bool EnableLSE = true;
 
   template <bool ShiftQRows, class O, class Coord, class... Extra>
   CUTLASS_DEVICE void operator()(O const& output, typename Epilogue::FragA& accum, typename Epilogue::FragARow& max,
@@ -365,10 +366,15 @@ struct KernelRunner {
 
     auto arguments = [&]() -> typename FMHAKernel::Arguments {
       if constexpr (usePublicAdapter) {
+        typename FMHAKernel::CollectiveEpilogue::Arguments epilogue_args{};
+        if constexpr (FMHAKernel::kSupportsLSE) {
+          epilogue_args.lse_ptr = static_cast<float*>(options.lse);
+        }
+        constexpr int UnpagedVarlenTokenStride = 1;
         return {{shape, static_cast<const ElementQ*>(options.q), stride_Q, static_cast<const ElementK*>(options.k),
                  stride_K, static_cast<const ElementV*>(options.v), stride_V, static_cast<ElementO*>(options.o), stride_O},
                 {{options.softmax_scale, static_cast<const typename CollectiveMainloop::ElementM*>(options.mask),
-                  nullptr, isVarLen ? 1 : 0}}, {}, hw_info};
+                  nullptr, isVarLen ? UnpagedVarlenTokenStride : 0}}, epilogue_args, hw_info};
       } else {
         return {
             {
@@ -409,9 +415,13 @@ struct KernelRunner {
     // Convert host-side arguments to device-side arguments to be passed to the kernel
     auto params = FMHAKernel::to_underlying_arguments(arguments, workspace.get());
     if constexpr (usePublicAdapter) {
-      params.epilogue = FMHAKernel::CollectiveEpilogue::to_underlying_arguments(
-          {static_cast<float*>(options.lse), isVarLen ? options.max_seqlen_q : options.seq_len_qo, options.num_heads_q},
-          workspace.get());
+      if constexpr (!FMHAKernel::kSupportsLSE) {
+        if (options.lse) {
+          params.epilogue = FMHAKernel::CollectiveEpilogue::to_underlying_arguments(
+              {static_cast<float*>(options.lse), isVarLen ? options.max_seqlen_q : options.seq_len_qo, options.num_heads_q},
+              workspace.get());
+        }
+      }
     }
 
     if (options.queue) {
@@ -512,7 +522,7 @@ struct FMHAConfig {
         using CollectiveEpilogue =
             cutlass::fmha::collective::FMHAFwdEpilogue<CollectiveMainloop, TileShapeOutput, TensorO, GmemTiledCopyO>;
 
-        static_assert(!(persistent & Causal), "persistent SDPA kernel not support Causal yet");
+        static_assert(!(persistent && Causal), "persistent SDPA kernel not support Causal yet");
         using CollectiveEpilogueSplit = cutlass::mha::collective::FMHAFwdEpilogue<
           CollectiveMainloop, TileShapeOutput, TensorPartialO, void, TensorPartialO>;
         using FMHAKernel = conditional_t<
@@ -536,7 +546,7 @@ struct FMHAConfig {
         using CollectiveEpilogue =
             cutlass::fmha::collective::FMHAFwdEpilogue<CollectiveMainloop, TileShapeOutput, TensorO, GmemTiledCopyO>;
 
-        static_assert(!(persistent & Causal), "persistent SDPA kernel not support Causal yet");
+        static_assert(!(persistent && Causal), "persistent SDPA kernel not support Causal yet");
         using CollectiveEpilogueSplit = cutlass::mha::collective::FMHAFwdEpilogue<
           CollectiveMainloop, TileShapeOutput, TensorPartialO, void, TensorPartialO>;
         using FMHAKernel = conditional_t<

@@ -14,11 +14,7 @@
 
 #include "cute/algorithm/subgroup_algorithms.hpp"
 #include "cute/algorithm/tensor_algorithms.hpp"
-#if __has_include("flash_attention_v2/utils/mha_copy_slm.hpp")
 #include "flash_attention_v2/utils/mha_copy_slm.hpp"
-#else
-#include "flash_attention_v2/collective/copy_block_slm.hpp"
-#endif
 
 namespace cutlass::fmha::collective {
 

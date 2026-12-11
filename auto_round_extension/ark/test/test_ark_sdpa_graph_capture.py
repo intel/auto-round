@@ -258,8 +258,9 @@ class TestGEMMGraphCapture:
 @requires_graph
 def test_grouped_moe_captures_two_launches():
     activations = torch.ones(16, 128, dtype=torch.float16, device="xpu")
-    identity = torch.eye(128, dtype=activations.dtype, device="xpu")
-    weights = torch.stack((identity, 2 * identity))
+    identity = torch.eye(128)
+    reference_weights = torch.stack((identity.roll(1, dims=1), 2 * identity.roll(-3, dims=1)))
+    weights = reference_weights.to(device="xpu", dtype=activations.dtype)
     counts = torch.tensor([7, 9], dtype=torch.int32, device="xpu")
 
     def call():
@@ -267,13 +268,15 @@ def test_grouped_moe_captures_two_launches():
         return ark.moe_gemm(intermediate, weights, counts)
 
     graph, output = _capture_graph(call)
-    activations.fill_(3)
+    replay_input = torch.arange(128, dtype=torch.float32).expand(16, -1) / 128
+    activations.copy_(replay_input)
     graph.replay()
     torch.xpu.synchronize()
 
-    expected = torch.full_like(activations, 3)
-    expected[7:] = 12
-    torch.testing.assert_close(output, expected)
+    expected = torch.cat(
+        [tokens @ weight @ weight for tokens, weight in zip(replay_input.split([7, 9]), reference_weights)]
+    )
+    torch.testing.assert_close(output.cpu().float(), expected)
 
 
 # ---------------------------------------------------------------------------

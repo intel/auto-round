@@ -31,6 +31,7 @@
 
 #pragma once
 
+#include "cute/algorithm/subgroup_algorithms.hpp"
 #include "cute/tensor.hpp"
 
 namespace cute::sage_max {
@@ -150,12 +151,11 @@ namespace cute::sage_max {
     );
     return y;
   }
-#else
-  CUTE_DEVICE float horizontal_max16(float[16]) { return 0.f; }
 #endif
 
 template <class Engine, class FragLayout, class SubgroupTVLayout>
 CUTE_HOST_DEVICE auto row_max(SubgroupTensor<Engine, FragLayout, SubgroupTVLayout> const& src) {
+#if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
   using T = typename Engine::value_type;
   using TVToV = Layout<Shape<intel::_SGSize, int>, Stride<_0, _1>>;
   constexpr auto shape = atuple_coshape(SubgroupTVLayout{});
@@ -185,6 +185,9 @@ CUTE_HOST_DEVICE auto row_max(SubgroupTensor<Engine, FragLayout, SubgroupTVLayou
     out(row / 16) = horizontal_max16(&temp[row]);
   }
   return out;
+#else
+  return cute::reduce<1>(src, sycl::maximum<float>{});
+#endif
 }
 
 }

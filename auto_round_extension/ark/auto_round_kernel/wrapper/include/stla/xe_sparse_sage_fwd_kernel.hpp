@@ -39,11 +39,7 @@
 #include "cutlass/kernel_hardware_info.hpp"
 
 #include "cute/util/type_traits.hpp"
-#if __has_include("flash_attention_v2/utils/mha_varlen.hpp")
 #include "flash_attention_v2/utils/mha_varlen.hpp"
-#else
-#include "flash_attention_v2/collective/fmha_fusion.hpp"
-#endif
 #include "xe_sparse_sagev1_fwd_mainloop.hpp"
 #include <type_traits>
 
@@ -51,11 +47,7 @@ namespace cutlass::fmha::kernel {
 
 using namespace cute;
 
-#if __has_include("flash_attention_v2/utils/mha_varlen.hpp")
 namespace sparse_varlen = cutlass::mha;
-#else
-namespace sparse_varlen = cutlass::fmha::collective;
-#endif
 
 template <class T, class = void>
 struct has_canonical_nhd_k : std::false_type {};

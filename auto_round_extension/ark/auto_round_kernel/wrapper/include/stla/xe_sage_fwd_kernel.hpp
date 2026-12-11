@@ -40,11 +40,7 @@
 #include "cutlass/util/packed_stride.hpp"
 
 #include "cute/util/type_traits.hpp"
-#if __has_include("flash_attention_v2/utils/mha_varlen.hpp")
 #include "flash_attention_v2/utils/mha_varlen.hpp"
-#else
-#include "flash_attention_v2/collective/fmha_fusion.hpp"
-#endif
 #include "flash_attention_v2/collective/xe_fmha_fwd_epilogue.hpp"
 #include "xe_sagev1_fwd_mainloop.hpp"
 
@@ -52,11 +48,7 @@ namespace cutlass::fmha::kernel {
 
 using namespace cute;
 
-#if __has_include("flash_attention_v2/utils/mha_varlen.hpp")
 namespace sage_varlen = cutlass::mha;
-#else
-namespace sage_varlen = cutlass::fmha::collective;
-#endif
 
 ///////////////////////////////////////////////////////////////////////////////
 template <bool IsVarLen_ = false>
