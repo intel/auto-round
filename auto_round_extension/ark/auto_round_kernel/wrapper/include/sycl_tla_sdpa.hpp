@@ -370,11 +370,11 @@ struct KernelRunner {
         if constexpr (FMHAKernel::kSupportsLSE) {
           epilogue_args.lse_ptr = static_cast<float*>(options.lse);
         }
-        constexpr int UnpagedVarlenTokenStride = 1;
+        constexpr int UnpagedTokenStride = 1;
         return {{shape, static_cast<const ElementQ*>(options.q), stride_Q, static_cast<const ElementK*>(options.k),
                  stride_K, static_cast<const ElementV*>(options.v), stride_V, static_cast<ElementO*>(options.o), stride_O},
                 {{options.softmax_scale, static_cast<const typename CollectiveMainloop::ElementM*>(options.mask),
-                  nullptr, isVarLen ? UnpagedVarlenTokenStride : 0}}, epilogue_args, hw_info};
+                  nullptr, UnpagedTokenStride}}, epilogue_args, hw_info};
       } else {
         return {
             {
