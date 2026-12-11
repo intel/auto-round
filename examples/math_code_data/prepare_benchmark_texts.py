@@ -272,16 +272,18 @@ def build(aime_rows):
         yield f"aime{int(row['year'])}", str(row["id"]), "prompt", row["problem"]
 
 
-def write(out, aime90):
-    from examples.math_code_data.prepare_aime90 import validate
+def write(out, aime90=None):
+    aime_rows = []
+    if aime90 is not None:
+        from examples.math_code_data.prepare_aime90 import validate
 
-    # Validate before downloading public sources. Reuse evaluation's schema and
-    # counts so a partial 2026 file cannot silently pass as full coverage.
-    with (Path(aime90) / "default_test.jsonl").open(encoding="utf-8") as stream:
-        aime_rows = [json.loads(line) for line in stream if line.strip()]
-    validate(aime_rows)
-    if any(not isinstance(row["problem"], str) for row in aime_rows):
-        raise ValueError("AIME problem fields must be text")
+        with (Path(aime90) / "default_test.jsonl").open(encoding="utf-8") as stream:
+            aime_rows = [json.loads(line) for line in stream if line.strip()]
+        validate(aime_rows)
+        if any(not isinstance(row["problem"], str) for row in aime_rows):
+            raise ValueError("AIME problem fields must be text")
+    else:
+        print("No AIME input supplied; AIME 2024–2026 overlap checks are omitted.")
     seen, rows = set(), []
     for key in build(aime_rows):
         if isinstance(key[3], str) and key[3].strip() and key not in seen:
@@ -330,8 +332,7 @@ def main(argv=None):
     ap.add_argument(
         "--aime90",
         type=Path,
-        required=True,
-        help="Prepared AIME 2024-2026 evaluation directory containing default_test.jsonl",
+        help="Optional AIME 2024-2026 evaluation directory containing default_test.jsonl",
     )
     ap.add_argument("--cache", help="download cache directory (HF files and archives)")
     ap.add_argument("--compare", help="frozen HELDOUT_QUERIES.jsonl to compare against")

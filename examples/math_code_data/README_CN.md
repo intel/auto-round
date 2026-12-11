@@ -6,12 +6,20 @@
 
 ## 重新构建或导出
 
-在独立的 Python 3.12 环境中，从仓库根目录运行。请按来源条款单独获取 AIME 2024–2026
-题目，整理为包含 `id`、`year`、`problem` 和 `answer` 字段的 JSONL。
-这些输入仅用于重叠检查，不作为校准样本。
+在独立的 Python 3.12 环境中，从仓库根目录运行。脚本会下载固定版本的上游数据并检查
+与公开评测集的重叠，不需要已有的 Block-AP 归档，也不需要安装独立的 Block-AP 库。
+中间文件默认用完即删；传入 `--work-dir` 可保留。
 
 ```shell
 python -m pip install -r examples/math_code_data/requirements.txt
+python -m examples.math_code_data.build_dataset --output calibration.jsonl
+```
+
+如果还要检查与 AIME 2024–2026 的重叠，请按来源条款获取题目，整理为包含
+`id`、`year`、`problem` 和 `answer` 字段的 JSONL。这些输入不作为校准样本。
+不提供时，选出的校准样本可能与开启 AIME 检查时不同。
+
+```shell
 python -m examples.math_code_data.prepare_aime90 --input aime2024.jsonl aime2025.jsonl aime2026.jsonl --output aime90
 python -m examples.math_code_data.build_dataset --aime90 aime90 --work-dir math_code_build --output calibration.jsonl
 ```

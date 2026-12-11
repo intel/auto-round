@@ -8,13 +8,22 @@ for overlap with held-out benchmarks before exporting.
 
 ## Rebuild or export
 
-Run from the repository root in a separate Python 3.12 environment. Obtain
-the AIME 2024–2026 questions separately under their source terms, as JSONL
-with `id`, `year`, `problem`, and `answer` fields. These inputs are used only
-for overlap checks, not as calibration examples.
+Run from the repository root in a separate Python 3.12 environment. The
+builder downloads the pinned upstream sources and runs the public benchmark
+overlap checks. It does not need a prebuilt Block-AP archive or a separate
+Block-AP package. Intermediate files are temporary unless you pass `--work-dir`.
 
 ```shell
 python -m pip install -r examples/math_code_data/requirements.txt
+python -m examples.math_code_data.build_dataset --output calibration.jsonl
+```
+
+For AIME 2024–2026 overlap checks as well, obtain the questions under their
+source terms as JSONL with `id`, `year`, `problem`, and `answer` fields. These
+inputs are not calibration examples. Omitting them means the resulting
+selection may differ from a build that checks AIME.
+
+```shell
 python -m examples.math_code_data.prepare_aime90 --input aime2024.jsonl aime2025.jsonl aime2026.jsonl --output aime90
 python -m examples.math_code_data.build_dataset --aime90 aime90 --work-dir math_code_build --output calibration.jsonl
 ```
