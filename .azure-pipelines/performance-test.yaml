@@ -18,93 +18,105 @@ pr:
       - "**/*.md"
       - auto_round_extension/ark
 
+resources:
+  repositories:
+    - repository: ci-templates
+      type: git
+      name: neural-compressor/ci-templates
+      ref: refs/heads/main
+
 variables:
   CONTAINER_NAME: "AutoRoundPerfTest"
 
-stages:
-  - stage: PerformanceTest
-    displayName: Performance Test
-    dependsOn: []
-    jobs:
-      - job: PerformanceTestJob
-        displayName: Performance Test Job
-        pool: GAUDI
+extends:
+  template: pr-gate-template.yml@ci-templates
+  parameters:
+    defaultTargetBranch: main
+    pythonVersion: "3.12"
+    testStages:
+      - stage: PerformanceTest
+        displayName: Performance Test
+        dependsOn: []
+        jobs:
+          - job: PerformanceTestJob
+            displayName: Performance Test Job
+            pool: GAUDI
 
-        strategy:
-          matrix:
-            Qwen3_W4A16:
-              model_name: 'Qwen/Qwen3-0.6B'
-              scheme: 'W4A16'
-            Qwen3_FP8_STATIC:
-              model_name: 'Qwen/Qwen3-0.6B'
-              scheme: 'FP8_STATIC'
+            strategy:
+              matrix:
+                Qwen3_W4A16:
+                  model_name: 'Qwen/Qwen3-0.6B'
+                  scheme: 'W4A16'
+                Qwen3_FP8_STATIC:
+                  model_name: 'Qwen/Qwen3-0.6B'
+                  scheme: 'FP8_STATIC'
 
-        steps:
-          - script: |
-              rm -fr "${BUILD_SOURCESDIRECTORY}" || true
-              if [ -d "${BUILD_SOURCESDIRECTORY}" ] && \
-                 find "${BUILD_SOURCESDIRECTORY}" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
-                echo "Workspace still has files, removing them from a privileged helper container."
-                docker run --rm -v "${BUILD_SOURCESDIRECTORY}":/auto-round \
-                  intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04 \
-                  bash -c 'find /auto-round -mindepth 1 -delete' || true
-              fi
-            displayName: "Clean workspace"
+            steps:
+              - script: |
+                  rm -fr "${BUILD_SOURCESDIRECTORY}" || true
+                  if [ -d "${BUILD_SOURCESDIRECTORY}" ] && \
+                     find "${BUILD_SOURCESDIRECTORY}" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
+                    echo "Workspace still has files, removing them from a privileged helper container."
+                    docker run --rm -v "${BUILD_SOURCESDIRECTORY}":/auto-round \
+                      intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04 \
+                      bash -c 'find /auto-round -mindepth 1 -delete' || true
+                  fi
+                displayName: "Clean workspace"
 
-          - checkout: self
-            clean: true
-            fetchTags: true
-            displayName: "Checkout out Repo"
+              - checkout: self
+                clean: true
+                fetchTags: true
+                displayName: "Checkout out Repo"
 
-          - script: |
-              docker pull intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04
-            displayName: "Pull hpu docker image"
+              - script: |
+                  docker pull intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04
+                displayName: "Pull hpu docker image"
 
-          - script: |
-              docker stop $(CONTAINER_NAME)
-              docker rm -vf $(CONTAINER_NAME) || true
-              env | sort
-            displayName: "Clean docker container"
+              - script: |
+                  docker stop $(CONTAINER_NAME)
+                  docker rm -vf $(CONTAINER_NAME) || true
+                  env | sort
+                displayName: "Clean docker container"
 
-          - task: Bash@3
-            inputs:
-              targetType: "inline"
-              script: |
-                docker run -dit --disable-content-trust --privileged --name=$(CONTAINER_NAME) --shm-size="2g" \
-                  --runtime=habana -e HABANA_VISIBLE_DEVICES=all -e OMPI_MCA_btl_vader_single_copy_mechanism=none --cap-add=sys_nice --net=host --ipc=host \
-                  -v ${BUILD_SOURCESDIRECTORY}:/auto-round intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04
-                docker exec $(CONTAINER_NAME) bash -c "ln -sf \$(which python3) /usr/bin/python"
-                echo "Show the container list after docker run ... "
-                docker ps -a
-            displayName: "Docker run - $(CONTAINER_NAME) Container"
+              - task: Bash@3
+                inputs:
+                  targetType: "inline"
+                  script: |
+                    docker run -dit --disable-content-trust --privileged --name=$(CONTAINER_NAME) --shm-size="2g" \
+                      --runtime=habana -e HABANA_VISIBLE_DEVICES=all -e OMPI_MCA_btl_vader_single_copy_mechanism=none --cap-add=sys_nice --net=host --ipc=host \
+                      -v ${BUILD_SOURCESDIRECTORY}:/auto-round intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04
+                    docker exec $(CONTAINER_NAME) bash -c "ln -sf \$(which python3) /usr/bin/python"
+                    echo "Show the container list after docker run ... "
+                    docker ps -a
+                displayName: "Docker run - $(CONTAINER_NAME) Container"
 
-          - script: |
-              docker exec $(CONTAINER_NAME) bash -c "cd /auto-round \
-                && export UV_NO_PROGRESS=1 \
-                && export UV_SYSTEM_PYTHON=1 \
-                && pip install uv \
-                && uv pip install huggingface_hub \
-                && uv pip list"
-            displayName: "HPU Env Setup"
+              - script: |
+                  docker exec $(CONTAINER_NAME) bash -c "cd /auto-round \
+                    && export UV_NO_PROGRESS=1 \
+                    && export UV_SYSTEM_PYTHON=1 \
+                    && pip install uv \
+                    && uv pip install huggingface_hub \
+                    && uv pip list"
+                displayName: "HPU Env Setup"
 
-          - script: |
-              docker exec $(CONTAINER_NAME) \
-              bash -c "cd /auto-round/.azure-pipelines/scripts/performance \
-                && bash perf_test.sh --model_name=$(model_name) --scheme=$(scheme)"
-            displayName: "Run performance test"
+              - script: |
+                  docker exec $(CONTAINER_NAME) \
+                  bash -c "cd /auto-round/.azure-pipelines/scripts/performance \
+                    && bash perf_test.sh --model_name=$(model_name) --scheme=$(scheme)"
+                displayName: "Run performance test"
 
-          - script: |
-              docker run --rm -v "${BUILD_SOURCESDIRECTORY}":/auto-round \
-                intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04 \
-                chown -R "$(id -u):$(id -g)" /auto-round
-            condition: always()
-            displayName: "Restore workspace ownership"
+              - script: |
+                  docker run --rm -v "${BUILD_SOURCESDIRECTORY}":/auto-round \
+                    intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04 \
+                    chown -R "$(id -u):$(id -g)" /auto-round
+                condition: always()
+                displayName: "Restore workspace ownership"
 
-          - task: Bash@3
-            condition: always()
-            inputs:
-              targetType: "inline"
-              script: |
-                docker stop $(CONTAINER_NAME)
-                docker rm -vf $(CONTAINER_NAME) || true
-            displayName: "Docker clean up"
+              - task: Bash@3
+                condition: always()
+                inputs:
+                  targetType: "inline"
+                  script: |
+                    docker stop $(CONTAINER_NAME)
+                    docker rm -vf $(CONTAINER_NAME) || true
+                displayName: "Docker clean up"

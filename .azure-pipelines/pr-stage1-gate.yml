@@ -1,0 +1,30 @@
+# Central PR Stage 1 Gate Pipeline for `intel/auto-round`
+# Place this file at `intel/auto-round/.azure-pipelines/pr-stage1-gate.yml`
+# and create ONE Azure Pipeline (`PR-Gate-AutoRound`) pointing to it.
+#
+# No `paths:` filter is set so this pipeline runs ONCE for every PR commit.
+# All 5+ downstream hardware PR pipelines (CPU/HPU/XPU/CUDA/ARK) simply verify
+# this pipeline's server-side verdict in ~5 seconds instead of repeating Stage 1.
+
+trigger: none
+
+pr:
+  autoCancel: true
+  drafts: false
+  branches:
+    include:
+      - main
+      - "*rc"
+
+resources:
+  repositories:
+    - repository: ci-templates
+      type: git
+      name: neural-compressor/ci-templates
+      ref: refs/heads/main
+
+extends:
+  template: central-pr-gate-template.yml@ci-templates
+  parameters:
+    defaultTargetBranch: main
+    pythonVersion: "3.12"

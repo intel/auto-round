@@ -24,7 +24,12 @@ pr:
       - "*.md"
       - "**/*.md"
 
-pool: GAUDI
+resources:
+  repositories:
+    - repository: ci-templates
+      type: git
+      name: neural-compressor/ci-templates
+      ref: refs/heads/main
 
 variables:
   UPLOAD_PATH: $(Build.SourcesDirectory)/log_dir
@@ -32,116 +37,121 @@ variables:
   ARTIFACT_NAME: "UT_coverage_report"
   REPO: $(Build.Repository.Uri)
 
-stages:
-  - stage: Unit_test
-    displayName: Unit Test
-    dependsOn: []
-    jobs:
-      - job:
+extends:
+  template: pr-gate-template.yml@ci-templates
+  parameters:
+    defaultTargetBranch: main
+    pythonVersion: "3.12"
+    testStages:
+      - stage: Unit_test
         displayName: Unit Test
-        steps:
-          - script: |
-              rm -fr "${BUILD_SOURCESDIRECTORY}" || true
-              if [ -d "${BUILD_SOURCESDIRECTORY}" ] && \
-                 find "${BUILD_SOURCESDIRECTORY}" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
-                echo "Workspace still has files, removing them from a privileged helper container."
-                docker run --rm -v "${BUILD_SOURCESDIRECTORY}":/auto-round \
-                  intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04 \
-                  bash -c 'find /auto-round -mindepth 1 -delete' || true
-              fi
-            displayName: "Clean workspace"
+        pool: GAUDI
+        jobs:
+          - job:
+            displayName: Unit Test
+            steps:
+              - script: |
+                  rm -fr "${BUILD_SOURCESDIRECTORY}" || true
+                  if [ -d "${BUILD_SOURCESDIRECTORY}" ] && \
+                     find "${BUILD_SOURCESDIRECTORY}" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
+                    echo "Workspace still has files, removing them from a privileged helper container."
+                    docker run --rm -v "${BUILD_SOURCESDIRECTORY}":/auto-round \
+                      intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04 \
+                      bash -c 'find /auto-round -mindepth 1 -delete' || true
+                  fi
+                displayName: "Clean workspace"
 
-          - checkout: self
-            clean: true
-            fetchTags: true
-            displayName: "Checkout out Repo"
+              - checkout: self
+                clean: true
+                fetchTags: true
+                displayName: "Checkout out Repo"
 
-          - script: |
-              docker pull intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04
-            displayName: "Pull hpu docker image"
+              - script: |
+                  docker pull intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04
+                displayName: "Pull hpu docker image"
 
-          - script: |
-              docker stop AutoRoundUnitTest
-              docker rm -vf AutoRoundUnitTest || true
-              env | sort
-            displayName: "Clean docker container"
+              - script: |
+                  docker stop AutoRoundUnitTest
+                  docker rm -vf AutoRoundUnitTest || true
+                  env | sort
+                displayName: "Clean docker container"
 
-          - task: Bash@3
-            inputs:
-              targetType: "inline"
-              script: |
-                docker run -dit --disable-content-trust --privileged --name=AutoRoundUnitTest --shm-size="2g" \
-                  --runtime=habana -e HABANA_VISIBLE_DEVICES=all -e OMPI_MCA_btl_vader_single_copy_mechanism=none --cap-add=sys_nice --net=host --ipc=host \
-                  -v ${BUILD_SOURCESDIRECTORY}:/auto-round intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04
-                docker exec AutoRoundUnitTest bash -c "ln -sf \$(which python3) /usr/bin/python"
-                echo "Show the container list after docker run ... "
-                docker ps -a
-            displayName: "Docker run - AutoRoundUnitTest Container"
+              - task: Bash@3
+                inputs:
+                  targetType: "inline"
+                  script: |
+                    docker run -dit --disable-content-trust --privileged --name=AutoRoundUnitTest --shm-size="2g" \
+                      --runtime=habana -e HABANA_VISIBLE_DEVICES=all -e OMPI_MCA_btl_vader_single_copy_mechanism=none --cap-add=sys_nice --net=host --ipc=host \
+                      -v ${BUILD_SOURCESDIRECTORY}:/auto-round intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04
+                    docker exec AutoRoundUnitTest bash -c "ln -sf \$(which python3) /usr/bin/python"
+                    echo "Show the container list after docker run ... "
+                    docker ps -a
+                displayName: "Docker run - AutoRoundUnitTest Container"
 
-          - script: |
-              set -eo pipefail
+              - script: |
+                  set -eo pipefail
 
-              docker exec AutoRoundUnitTest bash -c "cd /auto-round \
-                && pip install build \
-                && BUILD_HPU_ONLY=1 python -m build \
-                && pip install dist/*.whl \
-                && pip install -r test/unit/test_hpu/requirements.txt \
-                && pip list"
-            displayName: "HPU Env Setup"
+                  docker exec AutoRoundUnitTest bash -c "cd /auto-round \
+                    && pip install build \
+                    && BUILD_HPU_ONLY=1 python -m build \
+                    && pip install dist/*.whl \
+                    && pip install -r test/unit/test_hpu/requirements.txt \
+                    && pip list"
+                displayName: "HPU Env Setup"
 
-          - script: |
-              set -eo pipefail
+              - script: |
+                  set -eo pipefail
 
-              docker exec -e NUMA_NODE=${NUMA_NODE} \
-                -e NUMA_CPUSET=${NUMA_CPUSET} \
-                -e ZE_AFFINITY_MASK=${ZE_AFFINITY_MASK} \
-                -e UT_MODE=coverage \
-                -e BUILD_REASON=${BUILD_REASON} \
-                -e SYSTEM_PULLREQUEST_TARGETBRANCH=${SYSTEM_PULLREQUEST_TARGETBRANCH} \
-                -e FILTER_CHANGED_TESTS=true \
-                AutoRoundUnitTest \
-                bash -c "cd /auto-round/.azure-pipelines/scripts && bash ut/run_ut_hpu.sh"
-            displayName: "Run UT"
+                  docker exec -e NUMA_NODE=${NUMA_NODE} \
+                    -e NUMA_CPUSET=${NUMA_CPUSET} \
+                    -e ZE_AFFINITY_MASK=${ZE_AFFINITY_MASK} \
+                    -e UT_MODE=coverage \
+                    -e BUILD_REASON=${BUILD_REASON} \
+                    -e SYSTEM_PULLREQUEST_TARGETBRANCH=${SYSTEM_PULLREQUEST_TARGETBRANCH} \
+                    -e FILTER_CHANGED_TESTS=true \
+                    AutoRoundUnitTest \
+                    bash -c "cd /auto-round/.azure-pipelines/scripts && bash ut/run_ut_hpu.sh"
+                displayName: "Run UT"
 
-          - script: |
-              docker run --rm -v "${BUILD_SOURCESDIRECTORY}":/auto-round \
-                intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04 \
-                chown -R "$(id -u):$(id -g)" /auto-round
-            condition: always()
-            displayName: "Restore workspace ownership"
+              - script: |
+                  docker run --rm -v "${BUILD_SOURCESDIRECTORY}":/auto-round \
+                    intel/gaudi-pytorch-installer:1.24.2-481-ptfork-2.13.0-ubuntu24.04 \
+                    chown -R "$(id -u):$(id -g)" /auto-round
+                condition: always()
+                displayName: "Restore workspace ownership"
 
-          - task: PublishPipelineArtifact@1
-            condition: succeeded()
-            inputs:
-              targetPath: $(UPLOAD_PATH)
-              artifact: ut_coverage
-              publishLocation: "pipeline"
-            displayName: "Publish UT coverage artifact"
+              - task: PublishPipelineArtifact@1
+                condition: succeeded()
+                inputs:
+                  targetPath: $(UPLOAD_PATH)
+                  artifact: ut_coverage
+                  publishLocation: "pipeline"
+                displayName: "Publish UT coverage artifact"
 
-          - task: PublishPipelineArtifact@1
-            condition: failed()
-            inputs:
-              targetPath: $(UPLOAD_PATH)
-              artifact: "ut-$(System.JobAttempt)"
-              publishLocation: "pipeline"
-            displayName: "Publish UT logs for debugging"
+              - task: PublishPipelineArtifact@1
+                condition: failed()
+                inputs:
+                  targetPath: $(UPLOAD_PATH)
+                  artifact: "ut-$(System.JobAttempt)"
+                  publishLocation: "pipeline"
+                displayName: "Publish UT logs for debugging"
 
-          - task: Bash@3
-            condition: always()
-            inputs:
-              targetType: "inline"
-              script: |
-                docker stop AutoRoundUnitTest
-                docker rm -vf AutoRoundUnitTest || true
-            displayName: "Docker clean up"
+              - task: Bash@3
+                condition: always()
+                inputs:
+                  targetType: "inline"
+                  script: |
+                    docker stop AutoRoundUnitTest
+                    docker rm -vf AutoRoundUnitTest || true
+                displayName: "Docker clean up"
 
-          - task: UseDotNet@2
-            displayName: 'Use .NET Core sdk 7.0.x'
-            inputs:
-              version: 7.0.x
+              - task: UseDotNet@2
+                displayName: 'Use .NET Core sdk 7.0.x'
+                inputs:
+                  version: 7.0.x
 
-          - task: PublishCodeCoverageResults@2
-            condition: ne(variables['HAS_COVERAGE'], 'false')
-            inputs:
-              summaryFileLocation: $(UPLOAD_PATH)/coverage.xml
-              pathToSources: $(Build.SourcesDirectory)
+              - task: PublishCodeCoverageResults@2
+                condition: ne(variables['HAS_COVERAGE'], 'false')
+                inputs:
+                  summaryFileLocation: $(UPLOAD_PATH)/coverage.xml
+                  pathToSources: $(Build.SourcesDirectory)
