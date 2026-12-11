@@ -309,9 +309,10 @@ def compare(built, frozen):
     ms = {}
     for tag, path in (("built", built), ("frozen", frozen)):
         ms[tag] = collections.defaultdict(collections.Counter)
-        for line in open(path, encoding="utf-8"):
-            r = json.loads(line)
-            ms[tag][(r["benchmark"], r["part"])][norm(r["text"])] += 1
+        with open(path, encoding="utf-8") as fp:
+            for line in fp:
+                r = json.loads(line)
+                ms[tag][(r["benchmark"], r["part"])][norm(r["text"])] += 1
     ok = True
     for key in sorted(set(ms["built"]) | set(ms["frozen"])):
         b, f = ms["built"][key], ms["frozen"][key]
