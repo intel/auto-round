@@ -1,6 +1,7 @@
 # Math/Code 校准数据集
 
-此示例使用随机种子 42 构建包含 4,096 条样本的校准数据集。
+此示例使用随机种子 42 构建校准集。默认混合配方为 4,096 条样本；
+`--nsamples` 可按原比例调整各来源的采样配额。
 
 ## 校准数据来源
 
@@ -12,7 +13,7 @@
 | 通用对话 | 819 | [Dolci-Think-SFT-7B](https://huggingface.co/datasets/allenai/Dolci-Think-SFT-7B)，WildChat 子集 |
 | 指令遵循 | 205 | [Dolci-Think-SFT-7B](https://huggingface.co/datasets/allenai/Dolci-Think-SFT-7B)，`if_qwq_reasoning_verified_filtered_decontam_v2` 子集 |
 
-代码原题来自 [TACO](https://huggingface.co/datasets/BAAI/TACO)、[APPS](https://huggingface.co/datasets/codeparrot/apps)、[Code Contests](https://huggingface.co/datasets/deepmind/code_contests) 和 [Codeforces](https://huggingface.co/datasets/open-r1/codeforces)。上游数据版本、子集筛选条件及 [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) tokenizer 版本记录在 [sampling_recipe.json](sampling_recipe.json) 和 [dataset_sources.py](dataset_sources.py)。
+代码原题来自 [TACO](https://huggingface.co/datasets/BAAI/TACO)、[APPS](https://huggingface.co/datasets/codeparrot/apps)、[Code Contests](https://huggingface.co/datasets/deepmind/code_contests) 和 [Codeforces](https://huggingface.co/datasets/open-r1/codeforces)。上游数据版本和子集筛选条件记录在 [sampling_recipe.json](sampling_recipe.json) 和 [dataset_sources.py](dataset_sources.py)。
 
 ## 去重与评测集重叠检查
 
@@ -39,8 +40,12 @@
 
 ```shell
 python -m pip install -r examples/math_code_data/requirements.txt
-python -m examples.math_code_data.build_dataset --output calibration.jsonl
+python -m examples.math_code_data.build_dataset --nsamples 1024 --seqlen 2048 --output calibration.jsonl
 ```
+
+`--seqlen` 指定对话渲染后的最少 token 数（默认 2,048）。
+构建器使用配方固定的 Qwen3 tokenizer 和对话模板做长度检查，不加载模型权重。
+可以用 `--tokenizer` 指定带兼容 Qwen3 对话模板的本地 tokenizer。
 
 要复现原实验针对本地 AIME 2024–2026 评测集的额外重叠检查，请按来源条款获取题目，
 整理为包含 `id`、`year`、`problem` 和 `answer` 字段的 JSONL。
@@ -59,7 +64,7 @@ python -m examples.math_code_data.build_dataset --blockap math_code_build/archiv
 
 运行 AutoRound 时传入 `--dataset calibration.jsonl`。导出过程会验证记录 ID 和对话哈希，
 保留归档中的窗口顺序，并写出完整对话的 `text`、`messages` 和来源信息。
-2,048-token 窗口用于筛选源数据，JSONL 本身不截断对话。在指定 `--seqlen` 时，
-实际可用的样本数取决于目标 tokenizer 和序列长度。
+JSONL 不截断对话。AutoRound 会重新分词，实际可用的样本数取决于量化时使用的
+tokenizer、文本格式和序列长度。
 
 来源和授权见 [NOTICE](NOTICE)。本仓库不分发数据行。

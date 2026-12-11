@@ -1,6 +1,7 @@
 # Math and code calibration dataset
 
-This example builds a 4,096-record calibration dataset using seed 42.
+This example builds a calibration dataset using seed 42. The default mix
+contains 4,096 records; `--nsamples` rescales the source quotas proportionally.
 
 ## Calibration sources
 
@@ -12,7 +13,7 @@ This example builds a 4,096-record calibration dataset using seed 42.
 | General chat | 819 | [Dolci-Think-SFT-7B](https://huggingface.co/datasets/allenai/Dolci-Think-SFT-7B), WildChat cohorts |
 | Instruction following | 205 | [Dolci-Think-SFT-7B](https://huggingface.co/datasets/allenai/Dolci-Think-SFT-7B), `if_qwq_reasoning_verified_filtered_decontam_v2` cohort |
 
-Original code statements are resolved from [TACO](https://huggingface.co/datasets/BAAI/TACO), [APPS](https://huggingface.co/datasets/codeparrot/apps), [Code Contests](https://huggingface.co/datasets/deepmind/code_contests), and [Codeforces](https://huggingface.co/datasets/open-r1/codeforces). Source revisions, cohort selectors, and the [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) tokenizer revision are pinned in [sampling_recipe.json](sampling_recipe.json) and [dataset_sources.py](dataset_sources.py).
+Original code statements are resolved from [TACO](https://huggingface.co/datasets/BAAI/TACO), [APPS](https://huggingface.co/datasets/codeparrot/apps), [Code Contests](https://huggingface.co/datasets/deepmind/code_contests), and [Codeforces](https://huggingface.co/datasets/open-r1/codeforces). Source revisions and cohort selectors are pinned in [sampling_recipe.json](sampling_recipe.json) and [dataset_sources.py](dataset_sources.py).
 
 ## Deduplication and evaluation overlap
 
@@ -43,8 +44,13 @@ Block-AP package. Intermediate files are temporary unless you pass `--work-dir`.
 
 ```shell
 python -m pip install -r examples/math_code_data/requirements.txt
-python -m examples.math_code_data.build_dataset --output calibration.jsonl
+python -m examples.math_code_data.build_dataset --nsamples 1024 --seqlen 2048 --output calibration.jsonl
 ```
+
+`--seqlen` sets the minimum rendered dialogue length in tokens (default:
+2,048). The builder uses the Qwen3 tokenizer and chat template pinned in
+the recipe for this check; it does not load model weights. Use
+`--tokenizer` to supply a local tokenizer with a compatible Qwen3 chat template.
 
 To reproduce the original build's additional overlap check against its local
 AIME 2024–2026 evaluation set, obtain those questions under their source terms
@@ -67,8 +73,8 @@ python -m examples.math_code_data.build_dataset --blockap math_code_build/archiv
 Pass `--dataset calibration.jsonl` to AutoRound. The export validates record
 IDs and dialogue hashes, preserves the archive's window order, and writes
 complete dialogues as `text` and `messages`, along with provenance. The
-2,048-token windows are used for source selection; the JSONL does not
-truncate dialogues. The number of usable records at a given `--seqlen`
-depends on the target tokenizer and sequence length.
+The JSONL does not truncate dialogues. AutoRound tokenizes the exported
+text again, so the number of usable records depends on its tokenizer,
+formatting, and sequence length.
 
 See [NOTICE](NOTICE) for attribution. No dataset rows are redistributed.

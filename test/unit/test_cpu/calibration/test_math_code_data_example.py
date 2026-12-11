@@ -20,20 +20,30 @@ def write_archive(path, rows):
             stream.write(json.dumps(row) + "\n")
 
 
-def test_build_without_aime_or_archive(tmp_path, monkeypatch):
+@pytest.mark.parametrize("nsamples,seqlen", [(None, None), (1024, 4096), (1, 512)])
+def test_build_without_aime_or_archive(tmp_path, monkeypatch, nsamples, seqlen):
     def benchmarks(argv):
         assert "--aime90" not in argv
         Path(argv[argv.index("--out") + 1]).write_text("benchmark inputs", encoding="utf-8")
 
     def training(argv):
         assert Path(argv[argv.index("--benchmarks") + 1]).is_file()
+        if nsamples is None:
+            assert "--recipe" not in argv
+        else:
+            recipe = json.loads(Path(argv[argv.index("--recipe") + 1]).read_text(encoding="utf-8"))
+            config = recipe["blockap"]
+            assert config["window_length"] == seqlen
+            expected = [205, 51, 307, 154, 307] if nsamples == 1024 else [1]
+            assert [source["windows"] for source in config["sources"]] == expected
         (Path(argv[argv.index("--out") + 1]) / "blockap").mkdir(parents=True)
         return 0
 
     paths = []
 
-    def export(archive, output):
+    def export(archive, output, expected_count):
         assert archive.is_dir()
+        assert expected_count == (4096 if nsamples is None else nsamples)
         paths.append(archive)
         output.write_text('{"text": "example"}\n', encoding="utf-8")
         return 1
@@ -42,7 +52,10 @@ def test_build_without_aime_or_archive(tmp_path, monkeypatch):
     monkeypatch.setattr(math_code_data, "prepare_training_data", SimpleNamespace(main=training), raising=False)
     monkeypatch.setattr(build_dataset, "export_calibration_text", export)
     output = tmp_path / "calibration.jsonl"
-    build_dataset.main(["--output", str(output)])
+    argv = ["--output", str(output)]
+    if nsamples is not None:
+        argv.extend(["--nsamples", str(nsamples), "--seqlen", str(seqlen)])
+    build_dataset.main(argv)
     assert json.loads(output.read_text(encoding="utf-8")) == {"text": "example"}
     assert not paths[0].exists()
 
@@ -80,12 +93,7 @@ def test_export_preserves_window_order_and_full_dialogues(tmp_path):
     write_archive(tmp_path / "train_tokens.jsonl.gz", windows)
     output = tmp_path / "text.jsonl"
 
-    def export_small_archive(blockap, output):
-        return export_calibration_text(blockap, output, expected_count=2)
-
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr(build_dataset, "export_calibration_text", export_small_archive)
-        build_dataset.main(["--blockap", str(tmp_path), "--output", str(output)])
+    build_dataset.main(["--blockap", str(tmp_path), "--nsamples", "2", "--output", str(output)])
 
     first, second = map(json.loads, output.read_text(encoding="utf-8").splitlines())
     assert [first["record_id"], second["record_id"]] == ["code", "math"]
