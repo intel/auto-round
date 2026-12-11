@@ -62,6 +62,7 @@ steps:
           script: |
             docker run -dit --disable-content-trust --privileged --name=${{ parameters.containerName }} --shm-size="2g" \
               -v ${BUILD_SOURCESDIRECTORY}:/auto-round -v /data:/data \
+              -v /srv/huggingface_cache:/srv/huggingface_cache -e HF_HOME=/srv/huggingface_cache \
               ${{ parameters.repoName }}:${{ parameters.repoTag }}
             echo "Show the container list after docker run ... "
             docker ps -a
