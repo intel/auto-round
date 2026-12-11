@@ -86,8 +86,8 @@ def minors_sexual(texts):
 def common_reason(kind, texts):
     """Apply content rules to all messages in the dialogue.
 
-    The minors recall rule runs on chat and IF sources only: all 27 OnQ recall hits in
-    code/science problems were adjudicated false positives (tree ``child`` nodes, ``strip()``).
+    Apply the minors check only to chat and instruction-following sources to
+    avoid false positives from code or science terminology.
     """
     if any(CONTROL.search(t) for t in texts):
         return "native_chat_control_tokens"

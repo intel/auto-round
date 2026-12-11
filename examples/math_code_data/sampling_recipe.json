@@ -1,5 +1,5 @@
 {
- "description": "Default composition = released OnQ (OPD 25,600 train + 256 val prompts; Block-AP 4,096 x 2,048-token windows).",
+ "description": "Default calibration pool: 4,096 dialogues with at least 2,048 rendered tokens.",
  "tokenizer": {
   "repo": "Qwen/Qwen3-1.7B",
   "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"

@@ -114,14 +114,14 @@ def render_codeforces(ref):
 
 
 def output_prompt(kind, row, ref=None):
-    """Prompt messages written to the OPD dataset."""
+    """Render the user messages for the exported calibration dialogue."""
     if kind == "code" and row["dataset"] == "open-r1/codeforces":
         return [dict(role="user", content=render_codeforces(ref))]
     return prompt_messages(kind, row, ref)
 
 
 def output_dialogue(kind, row, ref=None):
-    """Full original conversation (request + original answer) used for Block-AP calibration."""
+    """Return the full calibration dialogue, including the original answer."""
     if kind in ("chat", "if"):
         prompt_messages(kind, row)  # validates a native user request exists
         return copy.deepcopy(row["messages"])
