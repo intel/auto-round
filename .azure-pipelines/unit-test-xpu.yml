@@ -16,6 +16,7 @@ pr:
       - test/unit/common
       - setup.py
       - .azure-pipelines/template/ut-template.yml
+      - .azure-pipelines/template/docker-template.yml
       - .azure-pipelines/unit-test-xpu.yml
       - .azure-pipelines/scripts/ut/run_ut_xpu.sh
       - .azure-pipelines/scripts/ut/detect_changed_tests.sh
