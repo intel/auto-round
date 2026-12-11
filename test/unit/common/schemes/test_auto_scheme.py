@@ -84,6 +84,242 @@ def test_env_ar_auto_scheme_batch_size_zero_raises(monkeypatch):
         _ = envs.AR_AUTO_SCHEME_BATCH_SIZE
 
 
+def test_env_ar_auto_scheme_loss_options(monkeypatch):
+    import auto_round.envs as envs
+
+    monkeypatch.delenv("AR_AUTO_SCHEME_LOSS", raising=False)
+    assert envs.AR_AUTO_SCHEME_LOSS == "ce"
+    monkeypatch.setenv("AR_AUTO_SCHEME_LOSS", "TOPK_KL")
+    assert envs.AR_AUTO_SCHEME_LOSS == "topk_kl"
+    monkeypatch.setenv("AR_AUTO_SCHEME_TOPK", "64")
+    assert envs.AR_AUTO_SCHEME_TOPK == 64
+
+
+def test_auto_scheme_api_loss_and_top_k_override_environment(monkeypatch):
+    monkeypatch.setenv("AR_AUTO_SCHEME_LOSS", "reverse_kl")
+    monkeypatch.setenv("AR_AUTO_SCHEME_TOPK", "64")
+    scheme = AutoScheme(avg_bits=5, options=("MXFP4", "MXFP8"), loss_type="TOPK_KL", top_k=32)
+    assert scheme.loss_type == "topk_kl"
+    assert scheme.top_k == 32
+
+
+@pytest.mark.parametrize("loss_type", ["forward_kl", ""])
+def test_auto_scheme_api_rejects_invalid_loss_type(loss_type):
+    with pytest.raises(ValueError, match="loss_type"):
+        AutoScheme(avg_bits=5, options=("MXFP4", "MXFP8"), loss_type=loss_type)
+
+
+@pytest.mark.parametrize("top_k", [0, -1, True, 1.5])
+def test_auto_scheme_api_rejects_invalid_top_k(top_k):
+    with pytest.raises(ValueError, match="top_k"):
+        AutoScheme(avg_bits=5, options=("MXFP4", "MXFP8"), top_k=top_k)
+
+
+def test_env_ar_auto_scheme_topk_zero_raises(monkeypatch):
+    import auto_round.envs as envs
+
+    monkeypatch.setenv("AR_AUTO_SCHEME_TOPK", "0")
+    with pytest.raises(ValueError):
+        _ = envs.AR_AUTO_SCHEME_TOPK
+
+
+def test_env_ar_auto_scheme_loss_invalid_raises(monkeypatch):
+    import auto_round.envs as envs
+
+    monkeypatch.setenv("AR_AUTO_SCHEME_LOSS", "forward_kl")
+    with pytest.raises(ValueError):
+        _ = envs.AR_AUTO_SCHEME_LOSS
+
+
+def test_autoscheme_cache_config_keeps_ce_compatible(monkeypatch):
+    from auto_round.auto_scheme.delta_loss import _autoscheme_cache_config
+
+    args = ("m", "pile-10k", 1, 16, 1, ["a"], {}, "W4A16", False, True)
+    monkeypatch.delenv("AR_AUTO_SCHEME_LOSS", raising=False)
+    ce_config = _autoscheme_cache_config(*args)
+    assert "loss_type" not in ce_config and "top_k" not in ce_config
+
+    monkeypatch.setenv("AR_AUTO_SCHEME_LOSS", "reverse_kl")
+    assert _autoscheme_cache_config(*args)["loss_type"] == "reverse_kl"
+    assert "top_k" not in _autoscheme_cache_config(*args)
+
+    monkeypatch.setenv("AR_AUTO_SCHEME_LOSS", "topk_kl")
+    monkeypatch.setenv("AR_AUTO_SCHEME_TOPK", "32")
+    assert _autoscheme_cache_config(*args)["top_k"] == 32
+
+    explicit_config = _autoscheme_cache_config(*args, loss_type="topk_kl", top_k=32)
+    assert explicit_config["loss_type"] == "topk_kl"
+    assert explicit_config["top_k"] == 32
+
+
+def test_autoscheme_wrapper_teacher_mode_uses_unquantized_paths():
+    import types
+
+    from auto_round.auto_scheme.delta_loss import AutoSchemeWrapperLinear
+
+    wrapper = AutoSchemeWrapperLinear.__new__(AutoSchemeWrapperLinear)
+    torch.nn.Module.__init__(wrapper)
+    weight = torch.randn(3, 4)
+    wrapper.orig_layer = types.SimpleNamespace(weight=weight, bits=4, act_bits=4)
+    wrapper.device = "cpu"
+    wrapper.act_qdq_func = lambda x, *_args, **_kwargs: (x * 0.5, 1.0, None)
+    wrapper._teacher_mode = True
+
+    teacher_weight, _, _ = wrapper._qdq_weight(None, None, None)
+    assert torch.equal(teacher_weight, weight)
+    x = torch.randn(2, 4)
+    assert torch.equal(wrapper._qdq_act(x)[0], x)
+
+
+@pytest.mark.parametrize("loss_type", ["reverse_kl", "topk_kl"])
+def test_autoscheme_kl_loss_is_zero_for_equal_logits(loss_type):
+    from auto_round.auto_scheme.delta_loss import _compute_autoscheme_loss, _teacher_target
+
+    logits = torch.randn(2, 5, 11)
+    labels = torch.tensor([[1, 2, 3, 4, 5], [6, 7, -100, 9, 10]])
+    target = _teacher_target(logits, loss_type, top_k=4)
+    loss = _compute_autoscheme_loss(logits, labels, target, loss_type)
+    assert loss.item() == pytest.approx(0.0, abs=1e-6)
+
+
+def test_autoscheme_reverse_kl_masks_ignored_tokens_and_backpropagates():
+    from auto_round.auto_scheme.delta_loss import _compute_autoscheme_loss
+
+    student = torch.randn(1, 4, 7, requires_grad=True)
+    teacher = torch.randn(1, 4, 7)
+    labels = torch.tensor([[1, -100, -100, -100]])
+    loss = _compute_autoscheme_loss(student, labels, teacher, "reverse_kl")
+    assert loss.item() == pytest.approx(0.0, abs=1e-7)
+    loss.backward()
+    assert torch.isfinite(student.grad).all()
+
+
+def test_autoscheme_topk_teacher_target_keeps_only_topk():
+    from auto_round.auto_scheme.delta_loss import _teacher_target
+
+    logits = torch.randn(2, 5, 11, dtype=torch.bfloat16)
+    values, indices = _teacher_target(logits, "topk_kl", top_k=4)
+    assert values.shape == indices.shape == (2, 5, 4)
+    assert values.dtype == torch.bfloat16 and values.device.type == "cpu"
+    assert torch.equal(indices.long(), logits.topk(4, dim=-1).indices)
+
+
+def test_autoscheme_teacher_cache_reuses_and_validates_inputs(tmp_path):
+    from auto_round.auto_scheme.delta_loss import _get_teacher_target, _TeacherCache
+
+    cache = _TeacherCache(str(tmp_path))
+    data = {"input_ids": torch.tensor([[1, 2, 3]])}
+    calls = []
+
+    def compute():
+        calls.append(1)
+        return torch.randn(1, 3, 5, dtype=torch.bfloat16)
+
+    first = _get_teacher_target(None, data, 1, "reverse_kl", 4, cache, compute)
+    second = _get_teacher_target(None, data, 1, "reverse_kl", 4, _TeacherCache(str(tmp_path)), compute)
+    assert len(calls) == 1 and torch.equal(first, second)
+
+    other = {"input_ids": torch.tensor([[1, 2, 4]])}
+    assert cache.load(1, other) is None
+    same_tokens_different_inputs = {
+        "input_ids": data["input_ids"],
+        "attention_mask": torch.tensor([[1, 1, 0]]),
+        "pixel_values": torch.zeros(1, 3, 8, 8),
+    }
+    assert cache.load(1, same_tokens_different_inputs) is None
+    assert not any(name.endswith(".tmp") for name in os.listdir(tmp_path))
+
+
+def test_autoscheme_teacher_cache_computes_concurrent_batch_once(tmp_path):
+    import concurrent.futures
+    import threading
+    import time
+
+    from auto_round.auto_scheme.delta_loss import _TeacherCache
+
+    data = {"input_ids": torch.tensor([[1, 2, 3]]), "attention_mask": torch.ones(1, 3)}
+    calls = []
+    calls_lock = threading.Lock()
+
+    def compute():
+        with calls_lock:
+            calls.append(1)
+        time.sleep(0.1)
+        return torch.randn(1, 3, 5)
+
+    def score_with_new_cache():
+        return _TeacherCache(str(tmp_path)).get_or_compute(1, data, compute)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = [
+            future.result() for future in (pool.submit(score_with_new_cache), pool.submit(score_with_new_cache))
+        ]
+
+    assert len(calls) == 1
+    assert torch.equal(first, second)
+
+
+def test_autoscheme_teacher_cache_takes_over_dead_owner_lock(tmp_path):
+    import subprocess
+    import sys
+    import time
+
+    from auto_round.auto_scheme.delta_loss import _TeacherCache
+
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    cache = _TeacherCache(str(tmp_path))
+    with open(cache._path(1) + ".lock", "w", encoding="utf-8") as lock_file:
+        lock_file.write(str(dead.pid))
+
+    data = {"input_ids": torch.tensor([[1, 2, 3]]), "scale": torch.tensor(1.0)}
+    started = time.monotonic()
+    target = cache.get_or_compute(1, data, lambda: torch.ones(1, 3, 5))
+    assert time.monotonic() - started < 5
+    assert torch.equal(target, torch.ones(1, 3, 5))
+    assert not os.path.exists(cache._path(1) + ".lock")
+
+
+def test_autoscheme_teacher_cache_dir_lifecycle(monkeypatch, tmp_path):
+    import gc
+    import types
+
+    from auto_round.auto_scheme.delta_loss import (
+        _create_teacher_cache_dir,
+        _estimate_teacher_cache_bytes,
+        _remove_teacher_cache_dir,
+    )
+
+    model = torch.nn.Linear(2, 2).to(torch.bfloat16)
+    model.config = types.SimpleNamespace(vocab_size=1000)
+    assert _estimate_teacher_cache_bytes(model, 16, 256, "reverse_kl", 128) == 16 * 256 * 1000 * 2
+    assert _estimate_teacher_cache_bytes(model, 16, 256, "topk_kl", 128) == 16 * 256 * 128 * (2 + 4)
+
+    monkeypatch.setenv("AR_WORK_SPACE", str(tmp_path))
+    cache_dir, cleanup = _create_teacher_cache_dir(model, 16, 256, "topk_kl", 128)
+    assert os.path.isdir(cache_dir) and cache_dir.startswith(str(tmp_path))
+    _remove_teacher_cache_dir(cache_dir, cleanup)
+    assert not os.path.exists(cache_dir)
+
+    abandoned_dir, abandoned_cleanup = _create_teacher_cache_dir(model, 16, 256, "reverse_kl", 128)
+    del abandoned_cleanup
+    gc.collect()
+    assert not os.path.exists(abandoned_dir)
+
+
+def test_autoscheme_topk_kl_uses_teacher_topk():
+    from auto_round.auto_scheme.delta_loss import _compute_autoscheme_loss, _teacher_target
+
+    student = torch.tensor([[[0.0, 0.0, 4.0], [0.0, 0.0, 4.0]]], requires_grad=True)
+    teacher = torch.tensor([[[4.0, 3.0, 0.0], [4.0, 3.0, 0.0]]])
+    labels = torch.tensor([[1, 2]])
+    loss = _compute_autoscheme_loss(student, labels, _teacher_target(teacher, "topk_kl", top_k=2), "topk_kl")
+    assert loss.item() > 0
+    loss.backward()
+    # logits outside the teacher's top-K receive no gradient
+    assert student.grad[0, 0, 2] == 0
+
+
 def test_env_ar_auto_scheme_cache(monkeypatch, tmp_path):
     """AR_AUTO_SCHEME_CACHE should expose an independent cache directory."""
     import auto_round.envs as envs
