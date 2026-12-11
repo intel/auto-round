@@ -1,17 +1,12 @@
 # Copyright (c) 2026 The OnQ Authors
 # SPDX-License-Identifier: Apache-2.0
-"""Sample source records with a chosen seed and write calibration token windows and OPD prompt pools.
-
-Seeded random selection of OPD prompts and Block-AP calibration windows from pinned sources.
+"""Sample calibration windows from pinned sources.
 
 For each recipe source: draw a uniform random permutation of ALL eligible source rows
 (seeded per source), scan it in order, reject records that fail a rule, and accept
 until the quota is met (in-order refill). Nothing is ranked by difficulty, length,
 teacher score or answer correctness. A different ``--seed`` gives a different,
 equally valid sample; the same seed and recipe reproduce the same data.
-
-    python -m examples.math_code_data.prepare_benchmark_texts --aime90 AIME_DATA --out BENCH/HELDOUT_QUERIES.jsonl
-    python -m examples.math_code_data.prepare_training_data --stage all --seed 42 --out OUT         --benchmarks BENCH/HELDOUT_QUERIES.jsonl --cache CACHE
 
 The run fails (exit 1, status FAIL) if the independent decontamination/duplicate
 gate (check_data_overlap.py) finds any hit in the written files."""
@@ -30,8 +25,6 @@ import sys
 import time
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-
 from examples.math_code_data import check_data_overlap as decontam
 from examples.math_code_data import format_conversations as render
 from examples.math_code_data import selection_rules as rules
@@ -45,6 +38,7 @@ from examples.math_code_data.dataset_sources import (
     source_seed,
 )
 
+HERE = Path(__file__).resolve().parent
 TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt")
 
 
@@ -98,10 +92,10 @@ def record_id(name, prov):
 
 
 class Selector:
-    """Shared state for one stage: dedup indexes, decontamination and source access."""
+    """Track deduplication, benchmark overlap and source access for one build."""
 
-    def __init__(self, args, tokenizer, bench, near_eval, conflicts):
-        self.args, self.tok, self.bench, self.near_eval, self.conflicts = args, tokenizer, bench, near_eval, conflicts
+    def __init__(self, args, tokenizer, bench, near_eval):
+        self.args, self.tok, self.bench, self.near_eval = args, tokenizer, bench, near_eval
         self.cache = Cache(args.cache, args.readonly_cache)
         self.originals = CodeOriginals(self.cache, args.workers)
         self.pools = {}
@@ -152,13 +146,13 @@ class Selector:
                 return f"test_overlap:{hit[0]}:{hit[1]}"
         return None
 
-    def run_source(self, stage, source, target, evaluate, log):
+    def run_source(self, source, target, evaluate, log):
         pool = self.pool(source["dataset"])
         cohort_spec = source.get("cohort")
         cohort, cohort_counts = pool.cohort(cohort_spec["column"], cohort_spec["values"]) if cohort_spec else (None, {})
         size = pool.size if cohort is None else len(cohort)
-        prefix = "blockap:" if stage == "blockap" else ""  # OnQ per-source seed derivation
-        order = random_order(size, source_seed(self.args.seed, prefix + source["name"]))
+        # Preserve the original per-source seeds.
+        order = random_order(size, source_seed(self.args.seed, f'blockap:{source["name"]}'))
 
         def fetch(coords):
             if cohort is None:
@@ -175,7 +169,7 @@ class Selector:
             self.args.batch,
             prepare=self.resolve if source["kind"] == "code" else None,
             log=log,
-            label=f'{stage}:{source["name"]}',
+            label=source["name"],
         )
         stats = dict(
             target=target,
@@ -191,102 +185,11 @@ class Selector:
         )
         print(
             "SOURCE",
-            stage,
             source["name"],
             json.dumps({k: stats[k] for k in ("accepted", "scanned", "rejections", "seconds")}),
             flush=True,
         )
         return accepted, stats
-
-
-# ---------------------------------------------------------------- OPD
-def build_opd(sel, recipe, out):
-    cfg = recipe["opd"]
-    train, val, raws, rejections, stats = [], [], [], [], {}
-    for source in cfg["sources"]:
-        name, kind = source["name"], source["kind"]
-        n_train, n_val = source["train"], source["val"]
-
-        def evaluate(row, prov, name=name, kind=kind, source=source):
-            if kind in ("chat", "if") and not rules.single_turn(row["messages"]):
-                return "not_single_turn_conversation", None
-            reason, ref_env = sel.identity(kind, row)
-            if reason:
-                return reason, None
-            ref = ref_env and ref_env["record"]
-            try:
-                prompt, out_msgs = render.prompt_messages(kind, row, ref), render.output_prompt(kind, row, ref)
-            except (ValueError, TypeError, KeyError) as exc:
-                return f"unusable_record:{type(exc).__name__}", None
-            text = render.text_of(prompt)
-            key = decontam.normalize(text)
-            question = render.code_statement(row["dataset"], ref) if kind == "code" else text
-            reason = (
-                rules.admission(prompt)
-                or rules.common_reason(kind, [m["content"] for m in prompt + out_msgs])
-                or rules.opd_reason(kind, row, prompt, ref, sel.conflicts, source.get("wildchat", False))
-                or sel.duplicate(key, question)
-            )
-            if reason:
-                return reason, None
-            n_tokens = render.prompt_tokens(sel.tok, out_msgs)
-            if n_tokens > cfg["max_prompt_tokens"]:
-                return f'prompt_over_{cfg["max_prompt_tokens"]}', None
-            turns = [m["content"] for m in prompt + out_msgs if m["role"] == "user"]
-            reason = sel.overlap(turns, [text, render.text_of(out_msgs)], [text, *turns])
-            if reason:
-                return reason, None
-            sel.commit(kind, row, key, question)
-            rid = record_id(name, prov)
-            raw = dict(
-                id=rid, source=name, kind=kind, provenance=prov, record=copy.deepcopy(row), raw_sha256=digest(row)
-            )
-            if ref_env:
-                raw.update(referenced_record=copy.deepcopy(ref_env), reference_sha256=digest(ref_env["record"]))
-            item = dict(
-                id=rid,
-                source=name,
-                domain=source["domain"],
-                category=source.get("category", source["domain"]),
-                source_repo=prov["repo"],
-                revision=prov["revision"],
-                row_index=f'{prov["file"]}:rg{prov["row_group"]}:{prov["row_in_group"]}',
-                messages=out_msgs,
-                prompt_sha256=digest(out_msgs),
-                prompt_tokens=n_tokens,
-                extra=dict(source_kind=kind, raw_sha256=raw["raw_sha256"], selection_prompt_sha256=digest(prompt)),
-            )
-            if out_msgs != prompt:
-                item["extra"]["rendering"] = "codeforces_official_body_without_instructions"
-            return None, (item, raw)
-
-        log = []
-        accepted, stats[name] = sel.run_source("opd", source, n_train + n_val, evaluate, log)
-        stats[name].update(train=n_train, val=n_val)
-        for i, (item, raw) in enumerate(accepted):  # first accepted -> train, the rest -> val
-            item = dict(item, split="train" if i < n_train else "val")
-            (train if i < n_train else val).append(item)
-            raws.append(raw)
-        rejections += [dict(source=name, **r) for r in log]
-    random.Random(sel.args.seed).shuffle(train)
-    random.Random(sel.args.seed + 1).shuffle(val)
-    out.mkdir(parents=True)
-    files = dict(
-        train=write_jsonl(out / "opd_prompts.jsonl", train),
-        val=write_jsonl(out / "opd_val_prompts.jsonl", val),
-        raw=write_jsonl(out / "raw_records.jsonl.gz", raws),
-        rejections=write_jsonl(out / "rejections.jsonl.gz", rejections),
-    )
-    lengths = [r["prompt_tokens"] for r in train + val]
-    return dict(
-        stage="opd",
-        rows=dict(train=len(train), val=len(val)),
-        sources=stats,
-        files=files,
-        max_prompt_tokens=max(lengths),
-        mean_prompt_tokens=round(sum(lengths) / len(lengths), 1),
-        domains=dict(collections.Counter(r["domain"] for r in train)),
-    )
 
 
 # ---------------------------------------------------------------- Block-AP
@@ -357,7 +260,7 @@ def build_blockap(sel, recipe, out):
 
         target = source["windows"]
         log = []
-        accepted, stats[name] = sel.run_source("blockap", source, target, evaluate, log)
+        accepted, stats[name] = sel.run_source(source, target, evaluate, log)
         for i, (ids, raw) in enumerate(accepted):
             if ids[0] != start_id or len(ids) != length:
                 raise AssertionError("Window must be one full dialogue head starting at <|im_start|>")
@@ -434,7 +337,6 @@ def environment():
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--stage", choices=("opd", "blockap", "all"), required=True)
     p.add_argument("--out", type=Path, required=True, help="new directory; never overwritten")
     p.add_argument("--benchmarks", type=Path, required=True, help="prepare_benchmark_texts.py output (JSONL)")
     p.add_argument("--seed", type=int, default=42)
@@ -454,46 +356,36 @@ def main(argv=None):
     if args.out.exists():
         p.error(f"{args.out} exists; use a new output directory")
     recipe = json.loads(args.recipe.read_text())
-    stages = ("opd", "blockap") if args.stage == "all" else (args.stage,)
     args.out.mkdir(parents=True)
     started = time.time()
     tokenizer, tok_pin = load_tokenizer(recipe, args.tokenizer)
     bench_rows = decontam.read_jsonl(args.benchmarks)
     bench = decontam.BenchmarkIndex(bench_rows)
     near_eval = decontam.load_near_matcher(bench_rows)
-    conflicts = rules.ifevalg_conflicts(rules.fetch_ifevalg(args.cache).read_text())
     print("READY", len(bench_rows), "benchmark texts", flush=True)
     build = dict(
         command=sys.argv if argv is None else ["prepare_training_data.py", *argv],
         seed=args.seed,
-        stages=list(stages),
         recipe=recipe,
         recipe_sha256=file_sha256(args.recipe),
         tokenizer=tok_pin,
         benchmarks=dict(file=str(args.benchmarks), rows=len(bench_rows), sha256=file_sha256(args.benchmarks)),
-        ifevalg=dict(url=rules.IFEVALG_URL, sha256=rules.IFEVALG_SHA256),
         environment=environment(),
     )
-    manifests = {}
-    for stage in stages:  # each stage deduplicates independently (cross-stage overlap is allowed)
-        sel = Selector(args, tokenizer, bench, near_eval, conflicts)
-        builder = build_opd if stage == "opd" else build_blockap
-        manifests[stage] = builder(sel, recipe, args.out / stage)
-    gates = decontam.gate(
-        bench, args.out / "opd" if "opd" in stages else None, args.out / "blockap" if "blockap" in stages else None
-    )
-    status = "FAIL" if gates["status"] != "PASS" else "PASS"
-    for stage, manifest in manifests.items():
-        manifest.update(status=status, seed=args.seed, build="../BUILD.json", gates="../GATES.json")
-        (args.out / stage / "MANIFEST.json").write_text(json.dumps(manifest, indent=1, ensure_ascii=False) + "\n")
-    (args.out / "GATES.json").write_text(json.dumps(gates, indent=1, ensure_ascii=False) + "\n")
+    archive = args.out / "blockap"
+    manifest = build_blockap(Selector(args, tokenizer, bench, near_eval), recipe, archive)
+    gates = decontam.gate(bench, archive)
+    status = gates["status"]
+    manifest.update(status=status, seed=args.seed, build="../BUILD.json", gates="../GATES.json")
+    for path, data in ((archive / "MANIFEST.json", manifest), (args.out / "GATES.json", gates)):
+        path.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     build.update(
         status=status,
         seconds=round(time.time() - started),
         gates=dict(status=gates["status"], failures=gates["failures"]),
     )
-    (args.out / "BUILD.json").write_text(json.dumps(build, indent=1, ensure_ascii=False) + "\n")
-    print("BUILD", status, json.dumps({s: m["files"] for s, m in manifests.items()}), flush=True)
+    (args.out / "BUILD.json").write_text(json.dumps(build, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    print("BUILD", status, json.dumps(manifest["files"]), flush=True)
     if status == "FAIL":
         print("GATE FAILURES:", gates["failures"], file=sys.stderr)
         return 1

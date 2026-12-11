@@ -10,6 +10,7 @@ import pytest
 
 from examples import math_code_data
 from examples.math_code_data import build_dataset
+from examples.math_code_data.check_data_overlap import BenchmarkIndex, gate
 from examples.math_code_data.export_calibration_text import export_calibration_text
 from examples.math_code_data.format_conversations import digest, output_dialogue
 
@@ -92,6 +93,11 @@ def test_export_preserves_window_order_and_full_dialogues(tmp_path):
     write_archive(tmp_path / "raw_records.jsonl.gz", raw)
     write_archive(tmp_path / "train_tokens.jsonl.gz", windows)
     output = tmp_path / "text.jsonl"
+
+    assert gate(BenchmarkIndex([]), tmp_path)["status"] == "PASS"
+    report = gate(BenchmarkIndex([{"benchmark": "math500", "id": "test", "text": math["problem"]}]), tmp_path)
+    assert report["status"] == "FAIL"
+    assert report["blockap"]["contamination_hits"][0]["benchmark"] == "math500"
 
     build_dataset.main(["--blockap", str(tmp_path), "--nsamples", "2", "--output", str(output)])
 

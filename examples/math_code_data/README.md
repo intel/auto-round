@@ -32,8 +32,7 @@ the calibration dataset.
 | Other | [HellaSwag](https://huggingface.co/datasets/Rowan/hellaswag), [PIQA](https://storage.googleapis.com/ai2-mosaic/public/physicaliqa/physicaliqa-train-dev.zip), [Social IQa](https://storage.googleapis.com/ai2-mosaic/public/socialiqa/socialiqa-train-dev.zip), [TruthfulQA](https://huggingface.co/datasets/truthfulqa/truthful_qa), [WinoGrande](https://huggingface.co/datasets/allenai/winogrande) |
 
 See [prepare_benchmark_texts.py](prepare_benchmark_texts.py) for exact revisions,
-splits, and fields. The [IFEvalG registry](https://github.com/allenai/open-instruct/tree/99b1ee970490a2d0d5664663eb0b1acc410b944c/open_instruct/IFEvalG)
-is used separately to filter conflicting instruction constraints.
+splits, and fields.
 
 ## Build from scratch
 

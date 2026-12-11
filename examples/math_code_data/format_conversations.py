@@ -135,15 +135,6 @@ def text_of(messages, roles=("system", "user")):
     return "\n".join(m["content"] for m in messages if m["role"] in roles)
 
 
-def prompt_tokens(tokenizer, messages):
-    """Prompt length as the OPD rollout sees it (Qwen3 template, generation prompt, thinking on)."""
-    return len(
-        tokenizer.apply_chat_template(
-            messages, tokenize=True, add_generation_prompt=True, enable_thinking=True, return_dict=False
-        )
-    )
-
-
 def official_render(tokenizer, messages):
     """Pinned Qwen3 ``apply_chat_template(messages, tokenize=False)``, default arguments."""
     for m in messages:

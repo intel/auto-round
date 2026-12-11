@@ -74,7 +74,7 @@ def main(argv=None):
             benchmarks = Path(path) / "benchmarks.jsonl"
             archive = Path(path) / "archive"
             benchmark_options = ["--out", str(benchmarks)]
-            options = ["--stage", "blockap", "--seed", "42", "--benchmarks", str(benchmarks), "--out", str(archive)]
+            options = ["--seed", "42", "--benchmarks", str(benchmarks), "--out", str(archive)]
             recipe = json.loads(RECIPE.read_text(encoding="utf-8"))
             expected_count = configure_recipe(recipe, args.nsamples, args.seqlen)
             if args.nsamples is not None or args.seqlen is not None:

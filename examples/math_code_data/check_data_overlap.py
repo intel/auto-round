@@ -1,27 +1,6 @@
 # Copyright (c) 2026 The OnQ Authors
 # SPDX-License-Identifier: Apache-2.0
-r"""Audit written training files for exact/contained benchmark overlap and duplicate records.
-
-Test-set decontamination and duplicate gates for built OPD / Block-AP data.
-
-Normalization is identical to QAOPD ``_norm``: ``re.sub(r'\s+', ' ', s).strip().lower()``.
-
-Contamination hit (either):
-  exact      a normalized user turn (or whole prompt) equals a normalized benchmark text;
-  contained  a normalized benchmark text of >= 60 characters occurs inside the normalized
-             training text (OPD: the prompt; Block-AP: the whole conversation incl. answers).
-Benchmark texts shorter than 60 characters are checked for equality only.
-
-Other gates: no duplicate normalized prompt inside a split, OPD train and val disjoint,
-Block-AP one window per record. ``prepare_training_data.py`` applies the same checks during selection
-(and additionally the rare-n-gram paraphrase matcher), so a finished build must report
-zero hits; the gate re-reads the written files independently and fails otherwise.
-
-This is verbatim matching. It does not detect paraphrases and is no proof of zero
-contamination.
-
-    python -m examples.math_code_data.check_data_overlap --benchmarks HELDOUT_QUERIES.jsonl --opd OUT/opd --blockap OUT/blockap
-"""
+"""Audit calibration archives for exact/contained benchmark overlap and duplicate records."""
 
 import argparse
 import collections
@@ -39,7 +18,8 @@ def normalize(s):
 
 
 def read_jsonl(path):
-    with gzip.open(path, "rt") if str(path).endswith(".gz") else open(path) as f:
+    opener = gzip.open if str(path).endswith(".gz") else open
+    with opener(path, "rt", encoding="utf-8") as f:
         return [json.loads(line) for line in f if line.strip()]
 
 
@@ -96,11 +76,6 @@ def load_near_matcher(rows):
 
 
 # ---------------------------------------------------------------- views of built files
-def opd_view(row):
-    turns = [m["content"] for m in row["messages"] if m["role"] == "user"]
-    return turns, "\n".join(m["content"] for m in row["messages"] if m["role"] != "assistant")
-
-
 def blockap_view(raw):
     from examples.math_code_data.format_conversations import output_dialogue
 
@@ -116,60 +91,31 @@ def duplicates(keys):
     return {k[:120]: n for k, n in counts.items() if n > 1}
 
 
-def gate(index, opd_dir=None, blockap_dir=None):
+def gate(index, blockap_dir):
     """Independent re-check of written outputs. Returns a report with status PASS/FAIL."""
     report, failures = {}, []
-    if opd_dir:
-        splits = {
-            name: read_jsonl(Path(opd_dir) / f)
-            for name, f in (("train", "opd_prompts.jsonl"), ("val", "opd_val_prompts.jsonl"))
-        }
-        keys = {}
-        for name, rows in splits.items():
-            hits, keys[name] = [], []
-            for r in rows:
-                turns, prompt = opd_view(r)
-                hit = index.check(turns, prompt)
-                if hit:
-                    hits.append(dict(id=r["id"], **hit))
-                keys[name].append(normalize(prompt))
-            dups = duplicates(keys[name])
-            report[f"opd_{name}"] = dict(
-                records=len(rows),
-                contamination_hits=hits,
-                duplicate_prompts=dups,
-                duplicate_ids=len(rows) - len({r["id"] for r in rows}),
-            )
-            failures += [f"opd_{name}: {len(hits)} contamination hits"] * bool(hits)
-            failures += [f"opd_{name}: {len(dups)} duplicate prompts"] * bool(dups)
-            failures += [f"opd_{name}: duplicate ids"] * bool(report[f"opd_{name}"]["duplicate_ids"])
-        overlap = set(keys["train"]) & set(keys["val"])
-        overlap_ids = {r["id"] for r in splits["train"]} & {r["id"] for r in splits["val"]}
-        report["opd_train_val_overlap"] = dict(prompts=len(overlap), ids=len(overlap_ids))
-        failures += ["opd train/val overlap"] * bool(overlap or overlap_ids)
-    if blockap_dir:
-        raws = read_jsonl(Path(blockap_dir) / "raw_records.jsonl.gz")
-        windows = read_jsonl(Path(blockap_dir) / "train_tokens.jsonl.gz")
-        hits, keys = [], []
-        for raw in raws:
-            turns, prompt, full = blockap_view(raw)
-            hit = index.check(turns, [prompt, full])
-            if hit:
-                hits.append(dict(id=raw["id"], **hit))
-            keys.append(normalize(prompt))
-        used = collections.Counter(s["record_id"] for w in windows for s in w["segments"])
-        dups = duplicates(keys)
-        report["blockap"] = dict(
-            records=len(raws),
-            windows=len(windows),
-            contamination_hits=hits,
-            duplicate_prompts=dups,
-            records_not_in_exactly_one_window=sum(used[r["id"]] != 1 for r in raws)
-            + len(set(used) - {r["id"] for r in raws}),
-        )
-        failures += [f"blockap: {len(hits)} contamination hits"] * bool(hits)
-        failures += [f"blockap: {len(dups)} duplicate prompts"] * bool(dups)
-        failures += ["blockap: window/record mismatch"] * bool(report["blockap"]["records_not_in_exactly_one_window"])
+    raws = read_jsonl(Path(blockap_dir) / "raw_records.jsonl.gz")
+    windows = read_jsonl(Path(blockap_dir) / "train_tokens.jsonl.gz")
+    hits, keys = [], []
+    for raw in raws:
+        turns, prompt, full = blockap_view(raw)
+        hit = index.check(turns, [prompt, full])
+        if hit:
+            hits.append(dict(id=raw["id"], **hit))
+        keys.append(normalize(prompt))
+    used = collections.Counter(s["record_id"] for w in windows for s in w["segments"])
+    dups = duplicates(keys)
+    report["blockap"] = dict(
+        records=len(raws),
+        windows=len(windows),
+        contamination_hits=hits,
+        duplicate_prompts=dups,
+        records_not_in_exactly_one_window=sum(used[r["id"]] != 1 for r in raws)
+        + len(set(used) - {r["id"] for r in raws}),
+    )
+    failures += [f"blockap: {len(hits)} contamination hits"] * bool(hits)
+    failures += [f"blockap: {len(dups)} duplicate prompts"] * bool(dups)
+    failures += ["blockap: window/record mismatch"] * bool(report["blockap"]["records_not_in_exactly_one_window"])
     report["benchmark_texts"] = dict(
         rows=index.rows, unique=len(index.labels), containment_patterns=sum(map(len, index.anchors.values()))
     )
@@ -190,16 +136,13 @@ def summary(report):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--benchmarks", type=Path, required=True, help="prepare_benchmark_texts.py output (JSONL)")
-    parser.add_argument("--opd", type=Path, help="directory with opd_prompts.jsonl / opd_val_prompts.jsonl")
-    parser.add_argument("--blockap", type=Path, help="directory with raw_records.jsonl.gz / train_tokens.jsonl.gz")
+    parser.add_argument("--blockap", type=Path, required=True, help="directory with raw and token archives")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args(argv)
-    if not (args.opd or args.blockap):
-        parser.error("give --opd and/or --blockap")
-    report = gate(BenchmarkIndex(read_jsonl(args.benchmarks)), args.opd, args.blockap)
+    report = gate(BenchmarkIndex(read_jsonl(args.benchmarks)), args.blockap)
     text = json.dumps(report, indent=1, ensure_ascii=False)
     if args.report:
-        args.report.write_text(text + "\n")
+        args.report.write_text(text + "\n", encoding="utf-8")
     print(text if report["status"] == "FAIL" else json.dumps(summary(report), indent=1))
     return 0 if report["status"] == "PASS" else 1
 

@@ -29,8 +29,6 @@
 | 其他 | [HellaSwag](https://huggingface.co/datasets/Rowan/hellaswag)、[PIQA](https://storage.googleapis.com/ai2-mosaic/public/physicaliqa/physicaliqa-train-dev.zip)、[Social IQa](https://storage.googleapis.com/ai2-mosaic/public/socialiqa/socialiqa-train-dev.zip)、[TruthfulQA](https://huggingface.co/datasets/truthfulqa/truthful_qa)、[WinoGrande](https://huggingface.co/datasets/allenai/winogrande) |
 
 具体版本、数据划分和字段见 [prepare_benchmark_texts.py](prepare_benchmark_texts.py)。
-[IFEvalG 规则表](https://github.com/allenai/open-instruct/tree/99b1ee970490a2d0d5664663eb0b1acc410b944c/open_instruct/IFEvalG)
-单独用于筛除约束互相冲突的指令。
 
 ## 从零构建
 
