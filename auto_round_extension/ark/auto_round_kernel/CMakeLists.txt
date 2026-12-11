@@ -132,8 +132,8 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 # Build flash_attn_wrapper as a separate static library with sycl-tla flags
 if(ARK_XPU AND ARK_SYCL_TLA)
   # Fetch sycl-tla headers (header-only, don't build)
-  set(SYCL_TLA_GIT_REPOSITORY "https://github.com/luoyu-intel/sycl-tla.git" CACHE STRING "sycl-tla git repository")
-  set(SYCL_TLA_GIT_TAG "260630" CACHE STRING "sycl-tla git tag/commit")
+  set(SYCL_TLA_GIT_REPOSITORY "https://github.com/intel/sycl-tla.git" CACHE STRING "sycl-tla git repository")
+  set(SYCL_TLA_GIT_TAG "8da17e5b6604e9a1d6e671dd2d2ac7bf1dd4950b" CACHE STRING "sycl-tla git tag/commit")
 
   FetchContent_Declare(
     sycl_tla
@@ -179,10 +179,11 @@ if(ARK_XPU AND ARK_SYCL_TLA)
   set(_sycl_tla_include_dirs
     ${CUTLASS_DIR}/include
     ${CUTLASS_DIR}/applications
+    ${CUTLASS_DIR}/applications/flash_attention_v2
     ${CUTLASS_DIR}/tools/util/include
     ${CUTLASS_DIR}/examples/common
     ${CUTLASS_DIR}/examples/06_bmg_flash_attention
-    ${CUTLASS_DIR}/examples/12_xe20_moe_gemm_cute_interface
+    ${CUTLASS_DIR}/examples/12_bmg_moe_gemm_cute_interface
   )
   include(${CMAKE_CURRENT_LIST_DIR}/sdpa_generation.cmake)
   if(NOT ARK_SPARSE_BF16_ONLY)

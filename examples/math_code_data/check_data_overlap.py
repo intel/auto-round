@@ -40,7 +40,7 @@ class BenchmarkIndex:
         self.rows = len(rows)
 
     def _hit(self, kind, text):
-        benchmark, item = sorted(self.labels[text])[0]
+        benchmark, item = min(self.labels[text])
         return dict(match=kind, benchmark=benchmark, benchmark_id=item, benchmark_text=text[:120])
 
     def exact(self, text):

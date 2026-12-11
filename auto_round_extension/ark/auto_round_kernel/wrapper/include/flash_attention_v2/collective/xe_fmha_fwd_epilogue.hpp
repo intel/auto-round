@@ -45,7 +45,7 @@
 // (wrapper/include/flash_attention_v2/collective/) and shadows the copy shipped
 // by the fetched sycl-tla checkout, so the sibling-relative form would not
 // resolve. See the LSE store in operator() for why this file is vendored.
-#include "flash_attention_v2/collective/copy_block_slm.hpp"
+#include "flash_attention_v2/utils/mha_copy_slm.hpp"
 
 namespace cutlass::fmha::collective {
 
@@ -55,8 +55,7 @@ using namespace cute;
 // ARK-local override of sycl-tla's FMHA fwd epilogue.
 //
 // Why this file is vendored:
-//   ARK fetches sycl-tla at tag "260630" (see CMakeLists.txt).  In that
-//   revision the LSE store inside operator() maps query rows incorrectly: it
+//   The previous SYCL-TLA fork's LSE store mapped query rows incorrectly: it
 //   derives the global row as blk_q * tile_q_size + sg_id * q_per_sg + i and
 //   then reads the max/sum fragments with a per-lane index, so a whole group of
 //   16 consecutive query rows ends up holding one value (the last row's) and
@@ -327,14 +326,19 @@ public:
         }
 
         rA_max = rA_kmax[0];
-        for (int kr = 1; kr < ReduceK{}; kr++)
-          cute::transform(rA_max, rA_kmax[kr], rA_max, cute::max_fn{});
+        for (int kr = 1; kr < ReduceK{}; kr++) {
+          CUTLASS_PRAGMA_UNROLL
+          for (int index = 0; index < rA_max.size(); ++index) {
+            rA_max(index) = cute::max(rA_max(index), rA_kmax[kr](index));
+          }
+        }
 
         /* Calculate scale factors for aligning per-block maxima. */
         for (int kr = 0; kr < ReduceK{}; kr++) {
-          cute::transform(rA_max, rA_kmax[kr], rA_kmax[kr], [](auto gmax, auto kmax) {
-            return sycl::native::exp2(kmax - gmax);
-          });
+          CUTLASS_PRAGMA_UNROLL
+          for (int index = 0; index < rA_max.size(); ++index) {
+            rA_kmax[kr](index) = sycl::native::exp2(rA_kmax[kr](index) - rA_max(index));
+          }
         }
       }
 
