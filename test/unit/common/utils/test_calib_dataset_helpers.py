@@ -691,6 +691,95 @@ class TestMixedDatasetSampleAllocation:
         assert len(dataset) == 20
         assert self._count_by_source(dataset) == {1: 4, 2: 8, 3: 8}
 
+    @pytest.mark.parametrize(
+        "ratios,nsamples,expected",
+        [
+            ([0.75, 0.25], 128, [96, 32]),
+            ([0.75, 0.25], 2, [2, 0]),
+            ([0.3333, 0.3333, 0.3333], 8, [3, 3, 2]),
+            ([0.4996, 0.4996], 4096, [2048, 2048]),
+            ([0.5004, 0.5004], 4096, [2048, 2048]),
+        ],
+    )
+    def test_ratio_tolerance_preserves_exact_quotas(self, monkeypatch, ratios, nsamples, expected):
+        import auto_round.calib_dataset as calib_dataset
+
+        names = [f"_ar_ratio_{index}_" for index in range(len(ratios))]
+        for index, name in enumerate(names):
+            self._register(monkeypatch, name, num_rows=nsamples, base=(index + 1) * 10000)
+        dataset_name = ",".join(f"{name}:ratio={ratio}" for name, ratio in zip(names, ratios))
+
+        dataset = calib_dataset._get_dataset_impl(MagicMock(), seqlen=4, dataset_name=dataset_name, nsamples=nsamples)
+
+        counts = [0] * len(ratios)
+        for row in dataset:
+            counts[int(row["input_ids"][0]) // 10000 - 1] += 1
+        assert len(dataset) == nsamples
+        assert counts == expected
+
+    @pytest.mark.parametrize(
+        "ratios",
+        [
+            [0.4995, 0.4995],
+            [0.5005, 0.5005],
+            [0.49, 0.49],
+            [0.51, 0.51],
+            [-0.1, 1.1],
+            [0, 0],
+        ],
+    )
+    def test_invalid_ratio_sum_is_rejected_before_loading(self, monkeypatch, ratios):
+        import auto_round.calib_dataset as calib_dataset
+
+        loader = MagicMock()
+        monkeypatch.setattr(calib_dataset, "_get_generic_dataset", loader)
+        dataset_name = ",".join(f"_ar_ratio_{index}_:ratio={ratio}" for index, ratio in enumerate(ratios))
+
+        with pytest.raises(ValueError, match="Dataset ratios must be between 0 and 1 and sum to 1"):
+            calib_dataset._get_dataset_impl(MagicMock(), seqlen=4, dataset_name=dataset_name, nsamples=128)
+
+        loader.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "dataset_name",
+        [
+            "_ar_ratio_a_:ratio=0.75,_ar_ratio_b_",
+            "_ar_ratio_a_:ratio=0.75:num=3,_ar_ratio_b_:ratio=0.25",
+            "_ar_ratio_a_:ratio=0.75,_ar_ratio_b_:num=1",
+        ],
+    )
+    def test_missing_or_mixed_ratio_is_rejected_before_loading(self, monkeypatch, dataset_name):
+        import auto_round.calib_dataset as calib_dataset
+
+        loader = MagicMock()
+        monkeypatch.setattr(calib_dataset, "_get_generic_dataset", loader)
+
+        with pytest.raises(ValueError, match="Specify ratio for every dataset, without mixing ratio and num"):
+            calib_dataset._get_dataset_impl(MagicMock(), seqlen=4, dataset_name=dataset_name, nsamples=4)
+
+        loader.assert_not_called()
+
+    def test_ratio_quota_shortage_after_filtering(self, monkeypatch):
+        import auto_round.calib_dataset as calib_dataset
+
+        dataset = Dataset.from_dict(
+            {
+                "input_ids": [[1, 2, 3, 4], [1, 2], [1, 2]],
+                "attention_mask": [[1] * 4, [1] * 2, [1] * 2],
+            }
+        )
+        loader = MagicMock(return_value=dataset)
+        monkeypatch.setitem(calib_dataset.CALIB_DATASETS, "_ar_ratio_short_", loader)
+        self._register(monkeypatch, "_ar_ratio_other_", num_rows=4, base=2000)
+
+        with pytest.raises(ValueError, match="requested 3 samples, found 1 after filtering"):
+            calib_dataset._get_dataset_impl(
+                MagicMock(),
+                seqlen=4,
+                dataset_name="_ar_ratio_short_:ratio=0.75,_ar_ratio_other_:ratio=0.25",
+                nsamples=4,
+            )
+
 
 # ---------------------------------------------------------------------------
 # get_opencode_instruct_dataset packing
