@@ -60,14 +60,33 @@ def test_sagev1_matches_contiguous_for_fused_qkv_views(layout, dtype):
 
 
 @pytest.mark.parametrize("layout", ["HND", "NHD"])
-def test_sagev1_strided_matches_contiguous_copy(layout):
-    # The strided path and the previously-required .contiguous() path must agree bit-for-bit
-    # closely, proving the fix removes the copies without changing results.
+@pytest.mark.parametrize("attention", [auto_round_kernel.sagev1, auto_round_kernel.sagev1_pvi8])
+def test_sagev1_strided_matches_contiguous_copy(layout, attention):
+    # Both APIs must agree with their contiguous-input path: the strided path and
+    # the previously-required .contiguous() path must match bit-for-bit, proving
+    # the fix removes the staging copies without changing results. sagev1_pvi8 has
+    # a separate strided V-quantization path, so it needs its own coverage.
     q, k, v = _make_fused(2, 4, 4, 512, 128, layout, torch.float16, seed=7)
-    out_strided = auto_round_kernel.sagev1(q, k, v, tensor_layout=layout)
-    out_contig = auto_round_kernel.sagev1(q.contiguous(), k.contiguous(), v.contiguous(), tensor_layout=layout)
+    out_strided = attention(q, k, v, tensor_layout=layout)
+    out_contig = attention(q.contiguous(), k.contiguous(), v.contiguous(), tensor_layout=layout)
     torch.xpu.synchronize()
     torch.testing.assert_close(out_strided, out_contig, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("layout", ["HND", "NHD"])
+def test_sagev1_independently_strided_qkv_views(layout):
+    # Q/K/V with DIFFERENT valid stride tuples (independent backing buffers):
+    # catches per-tensor stride mis-wiring that identical fused views cannot.
+    q, k, v = _make_fused(1, 8, 8, 465, 128, layout, torch.float16, seed=3)
+    q = q.contiguous()  # packed strides for Q
+    v = v.contiguous()  # packed strides for V; K stays a strided fused view
+    assert q.stride() != k.stride(), "Q and K must use different stride tuples"
+    assert k.stride() != v.stride(), "K and V must use different stride tuples"
+
+    out = auto_round_kernel.sagev1(q, k, v, tensor_layout=layout)
+    expected = auto_round_kernel.sagev1(q.contiguous(), k.contiguous(), v.contiguous(), tensor_layout=layout)
+    torch.xpu.synchronize()
+    torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
 
 
 def test_sagev1_real_h3_contract():
