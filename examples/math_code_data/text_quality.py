@@ -11,9 +11,7 @@ import re
 _THOUSANDS = re.compile(r"(?<=\d),(?=\d{3}(?!\d))")
 # LaTeX/formatting words that carry no content ("\frac{1}{2}" vs "1/2", "\le" vs "≤", "\dots" vs "...").
 _DROP = frozenset(
-    "frac dfrac tfrac left right cdot cdots ldots dots text textbf textit mathrm mathbf mathit mathbb "
-    "operatorname displaystyle quad qquad begin end align aligned array le leq ge geq ne neq times sqrt "
-    "hspace vspace mbox boxed".split()
+    ["frac", "dfrac", "tfrac", "left", "right", "cdot", "cdots", "ldots", "dots", "text", "textbf", "textit", "mathrm", "mathbf", "mathit", "mathbb", "operatorname", "displaystyle", "quad", "qquad", "begin", "end", "align", "aligned", "array", "le", "leq", "ge", "geq", "ne", "neq", "times", "sqrt", "hspace", "vspace", "mbox", "boxed"]
 )
 
 
@@ -32,7 +30,7 @@ def _h(s):
 
 # ----------------------------------------------------------------------------- decontamination
 MATH_FAMILY = ("math", "gsm8k", "aime", "amc")
-_MATH_SPAN = re.compile(r"\$\$(.+?)\$\$|\$(.+?)\$|\\\((.+?)\\\)|\\\[(.+?)\\\]", re.S)
+_MATH_SPAN = re.compile(r"\$\$(.+?)\$\$|\$(.+?)\$|\\\((.+?)\\\)|\\\[(.+?)\\\]", re.DOTALL)
 
 
 def numbers(text):
