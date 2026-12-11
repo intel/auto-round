@@ -778,8 +778,6 @@ void moe_prefill_int_dpas_per_tensor_dispatch_policy(
     int E, int N, int K, int total_tokens) {
   if (E == 0 || N == 0 || K == 0 || total_tokens == 0) return;
 
-  compat::set_default_queue(*q);
-
   using ElementA = cute_scalar_t<ScalarT>;
   const auto* activations_ca =
       reinterpret_cast<const ElementA*>(activations);
@@ -799,8 +797,6 @@ void moe_prefill_int_dpas_per_tensor_dispatch(
     const float* scales_e, ScalarT* outputs, const int* num_tokens_per_expert,
     int E, int N, int K, int total_tokens) {
   if (E == 0 || N == 0 || K == 0 || total_tokens == 0) return;
-
-  compat::set_default_queue(*q);
 
   using ElementB = int8_t;
   // Map the caller-facing SYCL native half/bfloat16 to the CUTLASS type CUTE
@@ -857,8 +853,6 @@ void moe_prefill_int_dpas_per_group_dispatch_policy(
         "moe_prefill_int_dpas(per-group): K must be a multiple of group_size");
   }
 
-  compat::set_default_queue(*q);
-
   using ElementA = cute_scalar_t<ScalarT>;
   const auto* activations_ca =
       reinterpret_cast<const ElementA*>(activations);
@@ -884,8 +878,6 @@ void moe_prefill_int_dpas_per_group_dispatch(
     throw std::invalid_argument(
         "moe_prefill_int_dpas(per-group): K must be a multiple of group_size");
   }
-
-  compat::set_default_queue(*q);
 
   // Map the caller-facing SYCL native half/bfloat16 to the CUTLASS type CUTE
   // has DPAS-atom specializations for. See `cute_scalar` in the FP8 header.

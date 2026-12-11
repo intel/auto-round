@@ -16,6 +16,7 @@ pr:
       - test/unit/common
       - setup.py
       - .azure-pipelines/template/ut-template.yml
+      - .azure-pipelines/template/docker-template.yml
       - .azure-pipelines/unit-test-xpu.yml
       - .azure-pipelines/scripts/ut/run_ut_xpu.sh
       - .azure-pipelines/scripts/ut/detect_changed_tests.sh
@@ -54,7 +55,7 @@ stages:
   - stage: Unit_test
     displayName: Unit Test
     dependsOn: [DetectArkChanges, BuildArkWheel]
-    condition: and(succeeded('DetectArkChanges'), in(dependencies.BuildArkWheel.result, 'Succeeded', 'Skipped'))
+    condition: and(not(canceled()), succeeded('DetectArkChanges'), in(dependencies.BuildArkWheel.result, 'Succeeded', 'Skipped'))
     variables:
       BUILD_ARK_WHEEL: $[ stageDependencies.DetectArkChanges.Detect.outputs['SetArkWheelFlag.BUILD_ARK_WHEEL'] ]
     jobs:

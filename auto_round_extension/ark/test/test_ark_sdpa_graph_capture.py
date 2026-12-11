@@ -212,9 +212,8 @@ class TestSDPAVarlenGraphCapture:
 # ---------------------------------------------------------------------------
 # GEMM graph-capture smoke tests
 #
-# ``matmul_sycl_tla`` (dense float GEMM) shares the same
-# ``compat::set_default_queue`` code path as SDPA, so it must also be
-# graph-capture safe.  Verify capture → mutate input in-place → replay →
+# ``matmul_sycl_tla`` (dense float GEMM) must also submit to the capture stream.
+# Verify capture → mutate input in-place → replay →
 # output matches a fresh eager call on the mutated inputs.
 # ---------------------------------------------------------------------------
 
@@ -254,6 +253,30 @@ class TestGEMMGraphCapture:
         atol = 2e-2 if dtype == torch.bfloat16 else 1e-3
         diff = (out.float() - eager.float()).abs().max().item()
         assert diff < atol, f"GEMM graph replay mismatch: max_abs_diff={diff:.6f}"
+
+
+@requires_graph
+def test_grouped_moe_captures_two_launches():
+    activations = torch.ones(16, 128, dtype=torch.float16, device="xpu")
+    identity = torch.eye(128)
+    reference_weights = torch.stack((identity.roll(1, dims=1), 2 * identity.roll(-3, dims=1)))
+    weights = reference_weights.to(device="xpu", dtype=activations.dtype)
+    counts = torch.tensor([7, 9], dtype=torch.int32, device="xpu")
+
+    def call():
+        intermediate = ark.moe_gemm(activations, weights, counts)
+        return ark.moe_gemm(intermediate, weights, counts)
+
+    graph, output = _capture_graph(call)
+    replay_input = torch.arange(128, dtype=torch.float32).expand(16, -1) / 128
+    activations.copy_(replay_input)
+    graph.replay()
+    torch.xpu.synchronize()
+
+    expected = torch.cat(
+        [tokens @ weight @ weight for tokens, weight in zip(replay_input.split([7, 9]), reference_weights)]
+    )
+    torch.testing.assert_close(output.cpu().float(), expected)
 
 
 # ---------------------------------------------------------------------------
