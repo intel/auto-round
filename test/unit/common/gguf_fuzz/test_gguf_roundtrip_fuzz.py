@@ -52,13 +52,6 @@ FP16_SMALLEST_NORMAL = 2.0**-14
 FP16_MAX = 65504.0
 NOT_TINY = tuple(p for p in TENSOR_PATTERNS if p != "tiny")
 
-_FLOAT_ZP_EXPORT_REASON = (
-    "fuzz-found: int_asym_float_zp QDQ computes s * clamp(round(x / s + v) + zp, 0, maxq) - s * zp, so "
-    "interior values sit on the s * k grid while q4_1/q5_1 store d * q + m with m = -zp * d; packing "
-    "re-rounds every value to round(k + zp), so the exported weights differ from the tuned ones by up to "
-    "half a step whenever zp is not an integer (it should be s * (clamp(round(x / s + zp + v), 0, maxq) - zp))"
-)
-
 
 def _qtype(scheme):
     return scheme.split(":")[1]
@@ -129,13 +122,7 @@ def _exports(draw, scheme, mode):
 
 
 def _export_params():
-    params = []
-    for scheme in SCHEMES:
-        marks = ()
-        if GGUF_SCHEME_FACTS[scheme]["data_type"] == "int_asym_float_zp":
-            marks = pytest.mark.xfail(strict=True, reason=_FLOAT_ZP_EXPORT_REASON)
-        params += [pytest.param(scheme, mode, marks=marks, id=f"{scheme}-{mode}") for mode in MODES]
-    return params
+    return [pytest.param(scheme, mode, id=f"{scheme}-{mode}") for scheme in SCHEMES for mode in MODES]
 
 
 def _export_tolerance(scheme, x, ref, attrs):
