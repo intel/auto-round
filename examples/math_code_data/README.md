@@ -1,10 +1,38 @@
 # Math and code calibration dataset
 
-This example reproduces the Block-AP sampling recipe used for the packed QAD
-calibration pool. The 4,096-record mix contains 1,229 math, 1,229 code,
-614 science, 819 general chat, and 205 instruction-following records. The
-recipe pins the upstream revisions and tokenizer, uses seed 42, and checks
-for overlap with held-out benchmarks before exporting.
+This example builds a 4,096-record calibration dataset using seed 42.
+
+## Calibration sources
+
+| Domain | Records | Upstream dataset and subset |
+|---|---:|---|
+| Math | 1,229 | [OpenMathReasoning](https://huggingface.co/datasets/nvidia/OpenMathReasoning), `data/cot-*` |
+| Code | 1,229 | [OpenCodeReasoning-2](https://huggingface.co/datasets/nvidia/OpenCodeReasoning-2), Python training rows |
+| Science | 614 | [OpenScienceReasoning-2](https://huggingface.co/datasets/nvidia/OpenScienceReasoning-2), train |
+| General chat | 819 | [Dolci-Think-SFT-7B](https://huggingface.co/datasets/allenai/Dolci-Think-SFT-7B), WildChat cohorts |
+| Instruction following | 205 | [Dolci-Think-SFT-7B](https://huggingface.co/datasets/allenai/Dolci-Think-SFT-7B), `if_qwq_reasoning_verified_filtered_decontam_v2` cohort |
+
+Original code statements are resolved from [TACO](https://huggingface.co/datasets/BAAI/TACO), [APPS](https://huggingface.co/datasets/codeparrot/apps), [Code Contests](https://huggingface.co/datasets/deepmind/code_contests), and [Codeforces](https://huggingface.co/datasets/open-r1/codeforces). Source revisions, cohort selectors, and the [Qwen3-1.7B](https://huggingface.co/Qwen/Qwen3-1.7B) tokenizer revision are pinned in [sampling_recipe.json](sampling_recipe.json) and [dataset_sources.py](dataset_sources.py).
+
+## Deduplication and evaluation overlap
+
+The builder rejects exact and near-duplicate prompts within the calibration
+pool. It separately screens candidates against the same pinned public
+evaluation sources used in the original build, using normalized exact,
+containment, and near-match checks. Evaluation rows are not sampled into
+the calibration dataset.
+
+| Domain | Evaluation sources checked by default |
+|---|---|
+| Math | [MATH-500](https://huggingface.co/datasets/HuggingFaceH4/MATH-500), [MATH test](https://huggingface.co/datasets/EleutherAI/hendrycks_math), [GSM8K test](https://huggingface.co/datasets/openai/gsm8k), [AMC 2023](https://huggingface.co/datasets/math-ai/amc23), public [AIME 2024](https://huggingface.co/datasets/HuggingFaceH4/aime_2024) and [AIME 2025](https://huggingface.co/datasets/opencompass/AIME2025) |
+| Science and knowledge | [GPQA Diamond](https://github.com/idavidrein/gpqa), [MMLU](https://huggingface.co/datasets/cais/mmlu), [MMLU-Redux 2.0](https://huggingface.co/datasets/edinburgh-dawg/mmlu-redux-2.0), [ARC Easy/Challenge](https://huggingface.co/datasets/allenai/ai2_arc), [OpenBookQA](https://huggingface.co/datasets/allenai/openbookqa) |
+| Code | [HumanEval](https://huggingface.co/datasets/openai/openai_humaneval), [MBPP](https://huggingface.co/datasets/google-research-datasets/mbpp), [LiveCodeBench v6](https://huggingface.co/datasets/livecodebench/code_generation_lite) |
+| Instruction following | [IFEval](https://huggingface.co/datasets/google/IFEval), [IFBench](https://huggingface.co/datasets/allenai/IFBench_test) |
+| Other | [HellaSwag](https://huggingface.co/datasets/Rowan/hellaswag), [PIQA](https://storage.googleapis.com/ai2-mosaic/public/physicaliqa/physicaliqa-train-dev.zip), [Social IQa](https://storage.googleapis.com/ai2-mosaic/public/socialiqa/socialiqa-train-dev.zip), [TruthfulQA](https://huggingface.co/datasets/truthfulqa/truthful_qa), [WinoGrande](https://huggingface.co/datasets/allenai/winogrande) |
+
+See [prepare_benchmark_texts.py](prepare_benchmark_texts.py) for exact revisions,
+splits, and fields. The [IFEvalG registry](https://github.com/allenai/open-instruct/tree/99b1ee970490a2d0d5664663eb0b1acc410b944c/open_instruct/IFEvalG)
+is used separately to filter conflicting instruction constraints.
 
 ## Rebuild or export
 
@@ -18,10 +46,11 @@ python -m pip install -r examples/math_code_data/requirements.txt
 python -m examples.math_code_data.build_dataset --output calibration.jsonl
 ```
 
-For AIME 2024–2026 overlap checks as well, obtain the questions under their
-source terms as JSONL with `id`, `year`, `problem`, and `answer` fields. These
-inputs are not calibration examples. Omitting them means the resulting
-selection may differ from a build that checks AIME.
+To reproduce the original build's additional overlap check against its local
+AIME 2024–2026 evaluation set, obtain those questions under their source terms
+as JSONL with `id`, `year`, `problem`, and `answer` fields. Omitting this input
+does not disable the public AIME 2024/2025 checks, but the selected calibration
+records may differ from the original build.
 
 ```shell
 python -m examples.math_code_data.prepare_aime90 --input aime2024.jsonl aime2025.jsonl aime2026.jsonl --output aime90
