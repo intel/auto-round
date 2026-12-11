@@ -51,7 +51,7 @@ It integrates with popular ecosystems including Transformers, vLLM, and SGLang, 
 
 ## 🆕 What's New
 
-* [2026/12] We show that **quantization-aware distillation (QAD)** recovers accuracy lost to 2-bit quantization on complex reasoning and coding tasks. On Qwen3-8B W2A16G64, adding QAD to AutoRound V2 with the same Pile-10k calibration data raises mean MATH-500 accuracy from **25.00% to 52.13%**. See the [benchmark results and quantization command](./docs/qad_acc.md).
+* [WIP] [2026/12] We show that **quantization-aware distillation (QAD)** recovers accuracy lost to 2-bit quantization on complex reasoning and coding tasks. On Qwen3-8B W2A16G64, adding QAD to AutoRound V2 with the same Pile-10k calibration data raises mean MATH-500 accuracy from **25.00% to 52.13%**. With experimental **code/math calibration**, V2 + QAD reaches **86.10% on MATH-500** and **75.31% on HumanEval+**, averaged over two runs. We do not recommend this dataset for general-purpose calibration because it may substantially overfit to the evaluated task types; this remains a hypothesis. See the [full results and commands](./docs/qad_acc.md).
 
 * [WIP] For quantization at 4 bits and above, we currently recommend mixing 75% UltraChat with 25% OpenCode to improve reasoning capabilities and agent compatibility. With the default `nsamples=128`, use `--dataset "HuggingFaceH4/ultrachat_200k:num=96,nvidia/OpenCodeInstruct:num=32"`. See the [doc](./docs/calibration_acc.md) for details. We will update the default calibration dataset after the evaluation is complete.
 
