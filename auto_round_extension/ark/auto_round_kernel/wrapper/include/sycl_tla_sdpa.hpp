@@ -244,7 +244,7 @@ struct KernelRunner {
 
   // Note that the GemmUniversalAdapter currently doesn't support flash attention, which is why this
   // secondary `run` function is required to launch the kernel.
-  static void run(typename FMHAKernel::Params params, sycl::queue queue) {
+  static void run(typename FMHAKernel::Params params, sycl::queue& queue) {
     namespace syclex = sycl::ext::oneapi::experimental;
     namespace intelex = sycl::ext::intel::experimental;
 
@@ -414,7 +414,12 @@ struct KernelRunner {
           workspace.get());
     }
 
-    run(params, options.queue ? *options.queue : compat::get_default_queue());
+    if (options.queue) {
+      run(params, *options.queue);
+    } else {
+      auto queue = compat::get_default_queue();
+      run(params, queue);
+    }
 
     return cutlass::Status::kSuccess;
   }
@@ -606,7 +611,7 @@ struct SageKernelRunner {
 
   // Note that the GemmUniversalAdapter currently doesn't support flash attention, which is why this
   // secondary `run` function is required to launch the kernel.
-  static void run(typename FMHAKernel::Params params, sycl::queue queue) {
+  static void run(typename FMHAKernel::Params params, sycl::queue& queue) {
     namespace syclex = sycl::ext::oneapi::experimental;
     namespace intelex = sycl::ext::intel::experimental;
 
@@ -763,7 +768,12 @@ struct SageKernelRunner {
     // Convert host-side arguments to device-side arguments to be passed to the kernel
     auto params = FMHAKernel::to_underlying_arguments(arguments, workspace.get());
 
-    run(params, options.queue ? *options.queue : compat::get_default_queue());
+    if (options.queue) {
+      run(params, *options.queue);
+    } else {
+      auto queue = compat::get_default_queue();
+      run(params, queue);
+    }
 
     return cutlass::Status::kSuccess;
   }

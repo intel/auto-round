@@ -39,6 +39,7 @@
 #include "cute/algorithm/functional.hpp"
 #include "cute/algorithm/gemm.hpp"
 #include "cute/algorithm/subgroup_algorithms.hpp"
+#include "sage_row_max.hpp"
 #include "cute/atom/mma_atom.hpp"
 #include <cmath>
 #include <type_traits>
@@ -619,7 +620,7 @@ struct SAGEV1FwdMainloop<sage::XeDefault<Stages>, CausalMask_, FullMask_, Cached
                    FragARow& tS_sum) {   // Softmax row-wise sum accumulator
                                          /* Compute row-wise maxima for this block */
 
-    auto tS_bmax = reduce<1>(tS, sycl::maximum{});
+              auto tS_bmax = cute::sage_max::row_max(tS);
     FragARow rescale;
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < tS_max.size(); i++) {
