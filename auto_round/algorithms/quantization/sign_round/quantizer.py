@@ -26,6 +26,15 @@ from auto_round.algorithms.quantization.base import BaseQuantizer
 from auto_round.algorithms.quantization.sign_round.config import SignRoundConfig
 from auto_round.algorithms.quantization.sign_round.lfq import LFQMixin
 from auto_round.algorithms.quantization.sign_round.sign_sgd import SignSGD
+from auto_round.algorithms.quantization.sign_round.vsraq import (
+    VSRAQ_SCHEMES,
+    capture_router,
+    probe_objectives,
+    probe_rounding_parameter,
+    qwen_router,
+    register_router_capture,
+    router_loss,
+)
 from auto_round.algorithms.registry import register_quantizer
 from auto_round.compressors.utils import (
     BestParamsSlot,
@@ -153,6 +162,9 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
         self.not_use_best_mse = config.not_use_best_mse
         self.enable_quanted_input = config.enable_quanted_input
         self.dynamic_max_gap = config.dynamic_max_gap
+        self.vsraq_lambda = config.vsraq_lambda
+        self.vsraq_alpha = config.vsraq_alpha
+        self.vsraq_probe_steps = config.vsraq_probe_steps
         self.enable_lfq = config.enable_lfq
         self.lfq_loss_type = getattr(config, "lfq_loss", "ce")
         self.lfq_top_k = getattr(config, "lfq_top_k", 32)
@@ -185,6 +197,51 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
         self.minmax_lr_is_auto = getattr(config, "minmax_lr_is_auto", False)
         # Emit the low-bit lr notice at most once across all blocks/layers.
         self._logged_low_bit_lr = False
+
+    def prepare_run(self, composer=None):
+        super().prepare_run(composer)
+        if self.vsraq_lambda is None:
+            return
+        from auto_round.utils import check_to_quantized, get_module
+
+        run = composer._orchestrator
+        if self.calibration_context.batch_size != 1 or run.enable_torch_compile or len(device_manager.device_list) != 1:
+            raise ValueError("VSRAQ requires eager single-device tuning with batch_size=1")
+        if len(run._alg_configs) != 1 or torch.distributed.is_initialized():
+            raise ValueError("VSRAQ requires standalone SignRound without distributed execution")
+        text = self.model.config.get_text_config()
+        if text.model_type != "qwen3_5_moe_text" or not run.quant_block_list:
+            raise ValueError("VSRAQ requires selected Qwen3.5/3.6 MoE text blocks")
+        preset = next(
+            (
+                spec
+                for spec in VSRAQ_SCHEMES.values()
+                if all(getattr(self.scheme, key, None) == value for key, value in spec.items())
+            ),
+            None,
+        )
+        if preset is None:
+            raise ValueError("VSRAQ requires the W4A16, MXFP4 or NVFP4 preset")
+        blocks = tuple(name for group in run.quant_block_list for name in group)
+        prefixes = tuple(name + "." for name in blocks)
+        for name in blocks:
+            if check_to_quantized(qwen_router(get_module(self.model, name), name)):
+                raise ValueError(f"VSRAQ requires an unquantized router in {name}")
+        for name, spec in run.layer_config.items():
+            if check_to_quantized(spec) and (
+                not name.startswith(prefixes)
+                or name.endswith((".gate", ".router", ".shared_expert_gate"))
+                or any(spec.get(key) != value for key, value in preset.items())
+            ):
+                raise ValueError(f"Unexpected VSRAQ quantization target or scheme: {name}")
+
+    def register_fp_input_forward_hooks(self, block):
+        handles = super().register_fp_input_forward_hooks(block)
+        if self.vsraq_lambda is not None:
+            self._vsraq_reference = []
+            gate = qwen_router(block, type(block).__name__)
+            handles.append(register_router_capture(gate, self._vsraq_reference, reference=True))
+        return handles
 
     def _configure_lora_scaling(self, module: torch.nn.Module, optimizer: torch.optim.Optimizer) -> None:
         """Bound the new SignSGD rounding offset by +/-4 over the tuning budget.
@@ -401,6 +458,14 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
         # Use quantized inputs if available and enabled
         active_inputs = q_inputs if (q_inputs is not None and self.enable_quanted_input) else fp_inputs
         nsamples = len(active_inputs) if isinstance(active_inputs, list) else self._count_samples(active_inputs)
+        if self.vsraq_lambda is not None:
+            router = qwen_router(block, block_ctx.block_name)
+            references = self._vsraq_reference
+            self._vsraq_reference = None
+            if len(references) != nsamples or router.weight.requires_grad:
+                raise ValueError(
+                    f"VSRAQ requires one FP reference per sample and a frozen router in {block_ctx.block_name}"
+                )
 
         _perf = _PerfCounters()
         _perf.start("wrap")
@@ -415,6 +480,8 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
             lora_alpha=getattr(self.config, "lora_alpha", None),
         )
         _perf.stop("wrap")
+        if self.vsraq_probe_steps:
+            probe_name, probe_parameter = probe_rounding_parameter(block)
         _perf.start("prepare")
 
         round_params = []
@@ -735,7 +802,19 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
                 for batch_start in range(0, len(global_indices), batch_size):
                     indices = global_indices[batch_start : batch_start + batch_size]
                     _perf.start("s_fwd")
-                    pred_output, ref_output = tuning.forward(indices)
+                    if self.vsraq_lambda is None:
+                        pred_output, ref_output = tuning.forward(indices)
+                    else:
+                        captured = []
+                        with capture_router(router, captured):
+                            pred_output, ref_output = tuning.forward(indices)
+                        if len(captured) != 1 or not captured[0].requires_grad:
+                            raise ValueError(f"Expected differentiable routing logits in {block_ctx.block_name}")
+                        index = int(indices[0])
+                        mask = valid_token_mask[index] if valid_token_mask else None
+                        alignment = router_loss(
+                            captured[0], references[index], router.top_k, mask, alpha=self.vsraq_alpha
+                        )
                     if loss_device is not None:
                         pred_output = pred_output.to(loss_device)
                     _perf.stop("s_fwd")
@@ -773,6 +852,23 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
                         # on (loss_device, which card-0-risk relocation may move off
                         # the primary), not on the primary unconditionally
                         loss = self._get_loss(pred_output, ref_output, indices, mse_loss, loss_device, valid_token_mask)
+                        if self.vsraq_lambda is not None:
+                            multiplier = num_elm * pred_output.shape[-1] if mse_reduction == "sum" else 1
+                            weighted_router = self.vsraq_lambda * multiplier * alignment.to(loss.device)
+                            if i < self.vsraq_probe_steps:
+                                metrics = probe_objectives(loss, weighted_router, probe_parameter, max(1, multiplier))
+                                logger.info(
+                                    "VSRAQ probe block=%s step=%d sample=%d parameter=%s lambda=%g alpha=%g "
+                                    "recon=%g grad_recon=%g weighted_router=%g grad_weighted_router=%g",
+                                    block_ctx.block_name,
+                                    i,
+                                    index,
+                                    probe_name,
+                                    self.vsraq_lambda,
+                                    self.vsraq_alpha,
+                                    *metrics,
+                                )
+                            loss = loss + weighted_router
                     num_elm = 1 if num_elm <= 0 else num_elm
                     total_loss += loss.item() / num_elm
                     _perf.stop("s_loss")
@@ -1317,7 +1413,7 @@ class SignRoundQuantizer(LFQMixin, BaseQuantizer):
 
     def finalize_run(self) -> None:
         """Clear per-run caches (``_cached_valid_token_mask``, LFQ components)."""
-        for attr in ("_cached_valid_token_mask", "_lm_head", "_post_block_modules"):
+        for attr in ("_cached_valid_token_mask", "_lm_head", "_post_block_modules", "_vsraq_reference"):
             if hasattr(self, attr):
                 delattr(self, attr)
 
