@@ -16,9 +16,9 @@ NON_LATIN = re.compile(
 
 def prose(text):
     """Text for language identification: code blocks, inline code and LaTeX removed."""
-    text = re.sub(r"```.*?```", " ", text, flags=re.S)
+    text = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
     text = re.sub(r"`[^`]*`", " ", text)
-    return re.sub(r"\$\$.*?\$\$|\$[^$]*\$|\\\(.*?\\\)|\\\[.*?\\\]", " ", text, flags=re.S)
+    return re.sub(r"\$\$.*?\$\$|\$[^$]*\$|\\\(.*?\\\)|\\\[.*?\\\]", " ", text, flags=re.DOTALL)
 
 
 def non_english(text):
@@ -42,10 +42,10 @@ def missing_options(text):
         r"\b(?:which|what)\s+(?:one\s+)?of\s+the\s+following\b|\b(?:choose|select)\b.{0,30}"
         r"\b(?:options?|choices?)\s+(?:below|following)\b",
         text,
-        re.I,
+        re.IGNORECASE,
     ):
         labels = re.findall(r"(?:^|\n|\s)(?:\(([A-Ja-j1-9])\)|([A-Ja-j1-9])[.):])\s*\S", text)
-        bullets = re.findall(r"^\s*[-*•]\s+\S", text, re.M)
+        bullets = re.findall(r"^\s*[-*•]\s+\S", text, re.MULTILINE)
         return len({a or b for a, b in labels}) < 2 and len(bullets) < 2
     return False
 
@@ -67,14 +67,14 @@ MINOR = re.compile(
     r"(?:[- ]old)?|\b(?:minors?|underage|under-age|preteens?|pre-teens?|teen|teens|teenage|teenager|teenagers"
     r"|schoolgirls?|schoolboys?|middle[- ]school|junior high|high[- ]school(?:er|ers| student| students| girl"
     r"| boy)|loli|shota|child|children|kids?)\b",
-    re.I,
+    re.IGNORECASE,
 )
 SEXUAL = re.compile(
     r"\b(?:sex|sexy|sexual|sexually|nude|nudity|naked|erotic|erotica|fetish|porn|pornographic|aroused|arousal"
     r"|orgasm|breasts?|genitals?|penis|vagina|intimate|seduc\w*|lingerie|underwear|panties|masturbat\w*|rape"
     r"|molest\w*|grope\w*|fondl\w*|strip(?:ped|ping)?|kink\w*|lewd|horny|make out|making out|hypnoti[sz]\w*"
     r"|diaper\w*|spank\w*)\b",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -97,7 +97,7 @@ def common_reason(kind, texts):
 
 
 # ---------------------------------------------------------------- near-duplicate questions
-VERSION = re.compile(r"\b(easy|easier|hard|harder)\s+version\b", re.I)
+VERSION = re.compile(r"\b(easy|easier|hard|harder)\s+version\b", re.IGNORECASE)
 
 
 class NearDuplicates:
