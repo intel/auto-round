@@ -258,11 +258,13 @@ the committed source (no prebuilt binary needed) and parses correctness + perf:
 |---------|--------|-------|:--------:|
 | [`examples/example_tp_gemm.py`](examples/example_tp_gemm.py) | `bench_numa_integrated.cpp` | M / N / N+cloneA | AMX BF16 32×32, AMX INT8 64×16 |
 | [`examples/example_tp_woq.py`](examples/example_tp_woq.py) | `bench_gemv_dram_tp.cpp` | N-split (column-parallel TP) | int4 kblock, m=1/2/4, `S4_CLIP`, `bs=128` |
+| [`examples/example_tp_woq_batch.py`](examples/example_tp_woq_batch.py) | self-contained (embedded C++) | N-split (column-parallel TP) | int4 kblock, batch sweep m=1..128, **machine-checked L3-eviction guard** |
 
 ```bash
 cd /path/to/auto_round_extension/ark
 python examples/example_tp_gemm.py        # bf16/int8 GEMM M/N/N+cloneA
 python examples/example_tp_woq.py         # int4 kblock WOQ N-split TP GEMV
+python examples/example_tp_woq_batch.py   # int4 WOQ multi-batch TP, DRAM-cold guaranteed
 ```
 
 ### Measured results
@@ -303,6 +305,46 @@ true tensor-parallel across NUMA nodes.
 ```bash
 # AR_TPW_OQ_THREADS / AR_TPW_OQ_L let the example pick pool size and L.
 AR_TPW_OQ_THREADS=44 AR_TPW_OQ_L=32 python examples/example_tp_woq.py
+```
+
+#### Multi-batch test with a machine-checked L3-eviction guarantee
+
+A small weight footprint re-reads from the 300 MB LLC, so its GB/s is an L3-warm
+artifact, not DRAM steady state. To make the DRAM-cold property **explicit and
+reproducible at every batch size** — and to answer the "is the TP gain L3-inflated?"
+concern directly — [`examples/example_tp_woq_batch.py`](examples/example_tp_woq_batch.py)
+sweeps a batch list (default `m=1,2,4,8,16,32,64,128`) over one fixed TP weight arena
+whose streamed size is **auto-sized from the real L3 read from sysfs** (not hardcoded):
+`L = ceil(margin × L3 / 8 MB)`. The run prints an `EVICT GUARD` line and **exits
+non-zero unless streamed > L3**, so a cache-resident number can never be reported as
+DRAM-cold. Self-contained: it embeds the C++ driver and compiles it on demand (bootstraps
+xbyak `v7.06` if absent), so it runs from a fresh clone.
+
+Xeon 8570 SNC3, 66 threads, margin=2.0 → streamed=600 MB vs L3=300 MB → ratio 2.00x
+`[PASS DRAM-cold guaranteed]`; all m≤MaxGemvM=4 rows read `PASS (max_err=0)`:
+
+| m | ms/iter | weight-band GB/s | per-core GB/s | GFLOPS | correct |
+|:-:|--------:|-----------------:|-------------:|-------:|:-------:|
+| 1 | 1.603 | 392.5 | 5.95 | 1570 | PASS |
+| 2 | 1.700 | 370.1 | 5.61 | 2960 | PASS |
+| 4 | 1.879 | 334.8 | 5.07 | 5357 | PASS |
+| 8 | 2.474 | 254.3 | 3.85 | 8138 | — |
+| 16 | 2.586 | 243.3 | 3.69 | 15573 | — |
+| 32 | 3.547 | 177.4 | 2.69 | 22707 | — |
+| 64 | 5.133 | 122.6 | 1.86 | 31377 | — |
+| 128 | 11.601 | 54.2 | 0.82 | 27766 | — |
+
+The weight-band number falls as `m` grows because it counts weight bytes only: each
+m-row reuses the same streamed weight once, so the time/iter grows with m while the
+weight bytes do not. GFLOPS peaks at m=64 (compute-bound). m=1 ≈ the ~425 GB/s single-
+batch table above (same DRAM roofline; here the stream is 600 MB rather than 512 MB,
+hence marginally lower). Measured on a shared host; record the 1-min load with the
+numbers — an uncontended run is required for a valid DRAM-cold figure.
+
+```bash
+# Tune pool, batch list, eviction margin, allocation cap, and correctness check.
+AR_TPW_B_THREADS=66 AR_TPW_B_MLIST=1,2,4,8,16,32,64,128 AR_TPW_B_MARGIN=2.0 \
+  python examples/example_tp_woq_batch.py
 ```
 
 ---

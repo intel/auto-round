@@ -227,11 +227,13 @@ NUMA 分段/分配/调度逻辑全部在 `bestla`：
 |------|------|------|:----:|
 | [`examples/example_tp_gemm.py`](examples/example_tp_gemm.py) | `bench_numa_integrated.cpp` | M / N / N+cloneA | AMX BF16 32×32, AMX INT8 64×16 |
 | [`examples/example_tp_woq.py`](examples/example_tp_woq.py) | `bench_gemv_dram_tp.cpp` | N-split（列并行 TP） | int4 kblock, m=1/2/4, `S4_CLIP`, `bs=128` |
+| [`examples/example_tp_woq_batch.py`](examples/example_tp_woq_batch.py) | 自包含（内嵌 C++） | N-split（列并行 TP） | int4 kblock，批量扫描 m=1..128，**机器校验的 L3 驱离护栏** |
 
 ```bash
 cd /path/to/auto_round_extension/ark
 python examples/example_tp_gemm.py        # bf16/int8 GEMM M/N/N+cloneA
 python examples/example_tp_woq.py         # int4 kblock WOQ N-split TP GEMV
+python examples/example_tp_woq_batch.py   # int4 WOQ 多批量 TP，保证 DRAM 冷态
 ```
 
 ### 实测结果
@@ -270,6 +272,44 @@ m=1 时权重带宽为 **~425 GB/s**（3 插槽）——即每个节点的 DRAM 
 ```bash
 # AR_TPW_OQ_THREADS / AR_TPW_OQ_L 可指定线程池大小与 L。
 AR_TPW_OQ_THREADS=44 AR_TPW_OQ_L=32 python examples/example_tp_woq.py
+```
+
+#### 带机器校验 L3 驱离护栏的多批量测试
+
+较小的权重足迹会从 300 MB 的 LLC 重读，因此其 GB/s 是 L3 预热的人工产物，而非
+DRAM 稳定态。为了让 DRAM 冷态属性在**每个批量大小下都显式且可复现**——并直接
+回应“TP 加速比是否被 L3 抬高”的质疑——
+[`examples/example_tp_woq_batch.py`](examples/example_tp_woq_batch.py) 在一份固定的
+TP 权重区上扫描批量列表（默认 `m=1,2,4,8,16,32,64,128`），其流式大小**依据从
+sysfs 读到的真实 L3 自动定尺**（而非硬编码）：`L = ceil(margin × L3 / 8 MB)`。
+运行会打印一行 `EVICT GUARD`，**且除非 streamed > L3 就以非零退出**，因此
+一个常驻缓存的数字绝不会被当作 DRAM 冷态报告。自包含：内嵌 C++ 驱动并按需
+编译（缺失时自动拉取 xbyak `v7.06`），从全新克隆即可运行。
+
+Xeon 8570 SNC3，66 线程，margin=2.0 → streamed=600 MB 对 L3=300 MB → 比值 2.00x
+`[PASS 保证 DRAM 冷态]`；所有 m≤MaxGemvM=4 的行均读作 `PASS (max_err=0)`：
+
+| m | ms/iter | 权重带宽 GB/s | 每核 GB/s | GFLOPS | 校验 |
+|:-:|--------:|--------------:|----------:|-------:|:----:|
+| 1 | 1.603 | 392.5 | 5.95 | 1570 | PASS |
+| 2 | 1.700 | 370.1 | 5.61 | 2960 | PASS |
+| 4 | 1.879 | 334.8 | 5.07 | 5357 | PASS |
+| 8 | 2.474 | 254.3 | 3.85 | 8138 | — |
+| 16 | 2.586 | 243.3 | 3.69 | 15573 | — |
+| 32 | 3.547 | 177.4 | 2.69 | 22707 | — |
+| 64 | 5.133 | 122.6 | 1.86 | 31377 | — |
+| 128 | 11.601 | 54.2 | 0.82 | 27766 | — |
+
+权重带宽随 `m` 增大而下降，因为它只计权重字节：每一 m 行把同一份流式权重复用
+一次，因此 ms/iter 随 m 增长而权重字节不变。GFLOPS 在 m=64 达到峰值（计算
+受限）。m=1 ≈ 上方 ~425 GB/s 的单批量表（同一 DRAM 屋顶线；此处流为 600 MB
+而非 512 MB，故略低）。在共享主机上测得；须连同 1 分钟负载记录数字——有效的
+DRAM 冷态数字需要一次无争抢的运行。
+
+```bash
+# 可调线程池、批量列表、驱离裕度、分配上限与正确性校验。
+AR_TPW_B_THREADS=66 AR_TPW_B_MLIST=1,2,4,8,16,32,64,128 AR_TPW_B_MARGIN=2.0 \
+  python examples/example_tp_woq_batch.py
 ```
 
 ---
