@@ -147,7 +147,9 @@ class Avx2N8P1 : protected bestla::xbyak::JitAvx2 {
   static int constexpr RegLen = 8, PackRow = 1;
   static_assert(_NTILE % RegLen == 0);
   static int constexpr NRegs = _NTILE / RegLen;
-  static int constexpr MRegs = _MTILE == 0 ? (RegCount - 1) / NRegs : _MTILE;
+  // auto-MRegs reserves NRegs for B + 1 for A so the B-register path is available;
+  // explicit _MTILE may still fall back to the memory path (handled in assign_regs).
+  static int constexpr MRegs = _MTILE == 0 ? (RegCount - 1 - NRegs) / NRegs : _MTILE;
   static_assert(NRegs * MRegs <= RegCount - 1);
   static int constexpr NTILE = RegLen * NRegs, MTILE = MRegs, KTILE = 1;
   static int constexpr KUNROLL = 2;
@@ -367,7 +369,9 @@ class Avx512fN16P1 : protected bestla::xbyak::JitAvx512f {
   static int constexpr RegLen = 16, PackRow = 1;
   static_assert(_NTILE % RegLen == 0);
   static int constexpr NRegs = _NTILE / RegLen;
-  static int constexpr MRegs = _MTILE == 0 ? (RegCount - 1) / NRegs : _MTILE;
+  // auto-MRegs reserves NRegs for B + 1 for A so the B-register path is available;
+  // explicit _MTILE may still fall back to the memory path (handled in assign_regs).
+  static int constexpr MRegs = _MTILE == 0 ? (RegCount - 1 - NRegs) / NRegs : _MTILE;
   static_assert(NRegs * MRegs <= RegCount - 1);
   static int constexpr NTILE = RegLen * NRegs, MTILE = MRegs, KTILE = 1;
   static int constexpr KUNROLL = 2;
@@ -587,7 +591,9 @@ class Avx512fp16N32P1 : protected bestla::xbyak::JitAvx512_fp16 {
   static int constexpr RegLen = 32, PackRow = 1;
   static_assert(_NTILE % RegLen == 0);
   static int constexpr NRegs = _NTILE / RegLen;
-  static int constexpr MRegs = _MTILE == 0 ? (RegCount - 1) / NRegs : _MTILE;
+  // auto-MRegs reserves NRegs for B + 1 for A so the B-register path is available;
+  // explicit _MTILE may still fall back to the memory path (handled in assign_regs).
+  static int constexpr MRegs = _MTILE == 0 ? (RegCount - 1 - NRegs) / NRegs : _MTILE;
   static_assert(NRegs * MRegs <= RegCount - 1);
   static int constexpr NTILE = RegLen * NRegs, MTILE = MRegs, KTILE = 1;
   static int constexpr KUNROLL = 2;
@@ -807,7 +813,9 @@ class Avx512bf16N16P2 : protected bestla::xbyak::JitAvx512_bf16 {
   static int constexpr RegLen = 16, PackRow = 2;
   static_assert(_NTILE % RegLen == 0);
   static int constexpr NRegs = _NTILE / RegLen;
-  static int constexpr MRegs = _MTILE == 0 ? (RegCount - 1) / NRegs : _MTILE;
+  // auto-MRegs reserves NRegs for B + 1 for A so the B-register path is available;
+  // explicit _MTILE may still fall back to the memory path (handled in assign_regs).
+  static int constexpr MRegs = _MTILE == 0 ? (RegCount - 1 - NRegs) / NRegs : _MTILE;
   static_assert(NRegs * MRegs <= RegCount - 1);
   static int constexpr NTILE = RegLen * NRegs, MTILE = MRegs, KTILE = 2;
   static int constexpr KUNROLL = 2;
@@ -1027,8 +1035,9 @@ class Avx512vnniN16P4 : protected bestla::xbyak::JitAvx512vnni {
   static int constexpr RegLen = 16, PackRow = 4;
   static_assert(_NTILE % RegLen == 0);
   static int constexpr NRegs = _NTILE / RegLen;
-  static int constexpr MRegs = _MTILE == 0 ? (RegCount - 1) / NRegs : _MTILE;
-  static_assert(NRegs * MRegs <= RegCount - 1);
+  static int constexpr KeepRegs = 3;
+  static int constexpr MRegs = _MTILE == 0 ? (RegCount - KeepRegs) / NRegs : _MTILE;
+  static_assert(NRegs * MRegs <= RegCount - KeepRegs);
   static int constexpr NTILE = RegLen * NRegs, MTILE = MRegs, KTILE = 4;
   static int constexpr KUNROLL = 2;
   static auto constexpr ISA = BTLA_ISA::AVX512_VNNI;
@@ -1083,7 +1092,9 @@ class Avx512vnniN16P4 : protected bestla::xbyak::JitAvx512vnni {
   void assign_regs() {
     CRegCount = MRegs * NRegs;
     ARegCount = 1;
-    BRegCount = RegCount - ARegCount - CRegCount;
+    TmpRegCount = 2;
+
+    BRegCount = RegCount - ARegCount - CRegCount - TmpRegCount;
     if (BRegCount < NRegs) {
       BRegCount = 0;
       ARegCount = BRegCount + 1;
@@ -1095,8 +1106,7 @@ class Avx512vnniN16P4 : protected bestla::xbyak::JitAvx512vnni {
     BReg = CReg + CRegCount;
     AReg = BReg + BRegCount;
     TmpReg = AReg + ARegCount;
-    assert(TmpReg <= RegCount);
-    TmpRegCount = RegCount - TmpReg;
+    assert(TmpReg + TmpRegCount <= RegCount);
   }
 
   void generate_mtile(int _mtile) {

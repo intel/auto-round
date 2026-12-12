@@ -307,6 +307,7 @@ struct f4x2 : bit4x2 {
 struct GemmProblem {
   int n;
   int dims[8];  // batch, m, n, k, kblock, ... reserved
+  GemmProblem() : n(0) { dims[0] = dims[1] = dims[2] = dims[3] = dims[4] = dims[5] = dims[6] = dims[7] = 0; }
   GemmProblem(int _n, int* _dims) {
     n = _n;
     for (size_t i = 0; i < n; i++) {

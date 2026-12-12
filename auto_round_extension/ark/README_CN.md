@@ -189,6 +189,146 @@ ARK 在 XPU 上提供完整的缩放点积注意力内核族，从原生 FP16 SD
 
 ---
 
+## 4. NUMA 感知 TP / GEMV（CPU）
+
+多插槽 CPU（SNC / 多路服务器）可以跨 NUMA 节点张量并行（TP）运行大型 GEMM/GEMV
+内核：每个权重字节都从本节点 DRAM 读取，整体带宽随插槽数线性增加，而不是被
+单节点的内存控制器带宽封顶。这是经典 LLM 张量并行（TP）推理范式，区别只是它
+由单个 CPU 进程完成。
+
+两种切分模式，由 `split_m` 一个标志控制：
+
+| 模式 | 切分维 | 共享操作数 | `split_m` |
+|------|:------:|:----------:|:---------:|
+| 行并行 | M（A 行、C 行） | B（权重），node 0 | `true` |
+| 列并行 / TP | N（B 列、C 列） | A（激活），node 0 | `false` |
+
+**N-split**（`split_m=false`）下每个节点持有权重列的一个切片及对应的 C 列，
+不跨 NUMA 读 B；唯一共享读的是小型激活。可选的 **cloneA** 变体把 A 在每个节点
+各复制一份，A/B/C 三者完全无跨节点流量。`int4 kblock WOQ` GEMV 路径
+（`bench_gemv_dram_tp.cpp`）是全量 N-split：每节点 B 分片 + 每节点 C + 每节点
+克隆并量化的 A → 零 UPI，DRAM 冷态稳定态。
+
+### API（C++）
+
+NUMA 分段/分配/调度逻辑全部在 `bestla`：
+
+| 符号 | 文件 | 作用 |
+|------|------|------|
+| `device::NumaSegments` / `compute_numa_segments(total, step, thread_nodes)` | `bestla_device.h` | 在运行线程所属的节点间切 M（step=MTILE）或 N（step=NTILE）；节点 id 取首次出现顺序 |
+| `device::NumaAllocator<SplitT, SharedT, CType>::allocate(...)` | `bestla_numa.h` | 切分操作数 + C + 共享操作数的 NUMA 本地缓冲（`libnuma.so.1` 经 dlopen 加载） |
+| `SchedulerBase::set_numa(thread_nodes, split_m, resolved)` | `bestla_parallel.h` | 每节点子调度器（`ThreadProblem::node` / `thread_seg_` / `thread_ordinal_`），压缩索引，节点 id 无需是 0/1/2 |
+| `parallel::GemmRun<Parallel, Launcher>(args, th, split_m)` | `bestla_parallel.h` | 仅当 `args.node_params != nullptr` 时激活 TP |
+| `parallel::GemmRunWithA<Parallel, Launcher>(args, th, split_m)` | `bestla_parallel.h` | 前导 A 量化 + 调度；`split_m=false` 是 int4 kblock WOQ 路径 |
+| `IThreading::get_thread_numa_node(t)` | `bestla_parallel.h` | 每线程 OS NUMA 节点（StdThreading 固定 worker 并精确映射，OMP 读亲和） |
+
+每节点操作数布局（`node_params` 数组）就是激活 TP 调度器的开关；当它为 null
+时走原有的单节点调度器。
+
+### 参考驱动与 Python 包装
+
+已提交的 C++ 驱动是 [`bestla/ut/bench_numa_integrated.cpp`]（GEMM M/N/N+cloneA）
+和 [`bestla/ut/bench_gemv_dram_tp.cpp`]（int4 kblock WOQ N-split），二者都通过
+单线程全 M×N 参考逐元素校验。Python 包装从已提交源码构建（无需预编译二进制），
+解析正确性与性能：
+
+| 示例 | 驱动 | 切分 | 校验 |
+|------|------|------|:----:|
+| [`examples/example_tp_gemm.py`](examples/example_tp_gemm.py) | `bench_numa_integrated.cpp` | M / N / N+cloneA | AMX BF16 32×32, AMX INT8 64×16 |
+| [`examples/example_tp_woq.py`](examples/example_tp_woq.py) | `bench_gemv_dram_tp.cpp` | N-split（列并行 TP） | int4 kblock, m=1/2/4, `S4_CLIP`, `bs=128` |
+| [`examples/example_tp_woq_batch.py`](examples/example_tp_woq_batch.py) | 自包含（内嵌 C++） | N-split（列并行 TP） | int4 kblock，批量扫描 m=1..128，**机器校验的 L3 驱离护栏** |
+
+```bash
+cd /path/to/auto_round_extension/ark
+python examples/example_tp_gemm.py        # bf16/int8 GEMM M/N/N+cloneA
+python examples/example_tp_woq.py         # int4 kblock WOQ N-split TP GEMV
+python examples/example_tp_woq_batch.py   # int4 WOQ 多批量 TP，保证 DRAM 冷态
+```
+
+### 实测结果
+
+Xeon Platinum 8570（EMR）VM，3 插槽 × 22 核（node0=0-21, node1=22-43,
+node2=44-65），L3=300 MB，StdThreading 线程池 = 66 线程（一核一线程）。
+所有正确性行均输出 `PASS (max_err=0)`。GEMM 数字为共享主机上 **11 次全新进程的
+中位数**（须记录 1 分钟负载——争抢主机上的单次采样会低估吞吐；观测区间 BF16
+28.9–57.1、INT8 77.4–138.7 TFLOPS）。
+
+GEMM（M=8192, N=4096, K=4096, iters=5）：
+
+| 族 | 模式 | TFLOPS | 每核 | ms |
+|----|------|-------:|-----:|----:|
+| AMX-BF16 | M | ~49100 | ~744 | 5.60 |
+| AMX-BF16 | N | ~49500 | ~750 | 5.55 |
+| AMX-BF16 | N+cloneA | ~51800 | ~785 | 5.31 |
+| AMX-INT8 | M | ~135500 | ~2053 | 2.03 |
+| AMX-INT8 | N | ~126000 | ~1909 | 2.18 |
+| AMX-INT8 | N+cloneA | ~125200 | ~1897 | 2.20 |
+
+BF16 上 N+cloneA（激活在每个节点各复制一份，零 UPI）最快；INT8 三种模式彼此
+相差约 8%，中位数下 M-split 最高。INT8 吞吐约为 BF16 的 2.7 倍（相同占用率下，
+int8 AMX tile <64,16> 每周期完成的 MAC 数是 bf16 <32,32> 的 2 倍）。较早的单次
+采样值（BF16 N ~25000、INT8 M ~104400）是在他人负载下测得，已被上述中位数取代；
+在这些中位数下 M/N-split 近乎打平（此 tile 尺寸下 B 可驻留 L3），因此该 tile 表
+身不足以支持将生产默认切到 N-split（N-split 已被证实的收益是下方的 DRAM 冷态
+int4 WOQ GEMV）。
+
+INT4 kblock WOQ GEMV（n=4096, k=4096, bs=128, L=64 → 512 MB > L3；DRAM 冷态）：
+
+| m | ms/iter | 权重带宽 GB/s | 每核 GB/s | GFLOPS |
+|:-:|--------:|--------------:|----------:|-------:|
+| 1 | 1.263 | 425.16 | 6.44 | 1700.7 |
+| 2 | 1.323 | 405.73 | 6.15 | 3245.8 |
+| 4 | 1.520 | 353.28 | 5.35 | 5652.5 |
+
+m=1 时权重带宽为 **~425 GB/s**（3 插槽）——即每个节点的 DRAM 控制器贡献自己
+的字节份额，关键路径上没有 UPI。这就是已部署的 int4 解码 GEMV 路径
+（m≤MaxGemvM）在 NUMA 节点间真实张量并行的结果。
+
+```bash
+# AR_TPW_OQ_THREADS / AR_TPW_OQ_L 可指定线程池大小与 L。
+AR_TPW_OQ_THREADS=44 AR_TPW_OQ_L=32 python examples/example_tp_woq.py
+```
+
+#### 带机器校验 L3 驱离护栏的多批量测试
+
+较小的权重足迹会从 300 MB 的 LLC 重读，因此其 GB/s 是 L3 预热的人工产物，而非
+DRAM 稳定态。为了让 DRAM 冷态属性在**每个批量大小下都显式且可复现**——并直接
+回应“TP 加速比是否被 L3 抬高”的质疑——
+[`examples/example_tp_woq_batch.py`](examples/example_tp_woq_batch.py) 在一份固定的
+TP 权重区上扫描批量列表（默认 `m=1,2,4,8,16,32,64,128`），其流式大小**依据从
+sysfs 读到的真实 L3 自动定尺**（而非硬编码）：`L = ceil(margin × L3 / 8 MB)`。
+运行会打印一行 `EVICT GUARD`，**且除非 streamed > L3 就以非零退出**，因此
+一个常驻缓存的数字绝不会被当作 DRAM 冷态报告。自包含：内嵌 C++ 驱动并按需
+编译（缺失时自动拉取 xbyak `v7.06`），从全新克隆即可运行。
+
+Xeon 8570 SNC3，66 线程，margin=2.0 → streamed=600 MB 对 L3=300 MB → 比值 2.00x
+`[PASS 保证 DRAM 冷态]`；所有 m≤MaxGemvM=4 的行均读作 `PASS (max_err=0)`：
+
+| m | ms/iter | 权重带宽 GB/s | 每核 GB/s | GFLOPS | 校验 |
+|:-:|--------:|--------------:|----------:|-------:|:----:|
+| 1 | 1.603 | 392.5 | 5.95 | 1570 | PASS |
+| 2 | 1.700 | 370.1 | 5.61 | 2960 | PASS |
+| 4 | 1.879 | 334.8 | 5.07 | 5357 | PASS |
+| 8 | 2.474 | 254.3 | 3.85 | 8138 | — |
+| 16 | 2.586 | 243.3 | 3.69 | 15573 | — |
+| 32 | 3.547 | 177.4 | 2.69 | 22707 | — |
+| 64 | 5.133 | 122.6 | 1.86 | 31377 | — |
+| 128 | 11.601 | 54.2 | 0.82 | 27766 | — |
+
+权重带宽随 `m` 增大而下降，因为它只计权重字节：每一 m 行把同一份流式权重复用
+一次，因此 ms/iter 随 m 增长而权重字节不变。GFLOPS 在 m=64 达到峰值（计算
+受限）。m=1 ≈ 上方 ~425 GB/s 的单批量表（同一 DRAM 屋顶线；此处流为 600 MB
+而非 512 MB，故略低）。在共享主机上测得；须连同 1 分钟负载记录数字——有效的
+DRAM 冷态数字需要一次无争抢的运行。
+
+```bash
+# 可调线程池、批量列表、驱离裕度、分配上限与正确性校验。
+AR_TPW_B_THREADS=66 AR_TPW_B_MLIST=1,2,4,8,16,32,64,128 AR_TPW_B_MARGIN=2.0 \
+  python examples/example_tp_woq_batch.py
+```
+
+---
+
 ## 安装
 
 ### 通过 pip 安装

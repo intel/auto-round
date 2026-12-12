@@ -217,7 +217,154 @@ The patching logic (in [`auto_round_kernel/torch_sdpa_patch.py`](auto_round_kern
 | quant_block_size | N/A | 1 (per-token) or ≥32 |
 
 ---
+## 4. NUMA-aware TP / GEMV (CPU)
 
+Multi-socket CPUs (SNC / multi-socket servers) can run large GEMM/GEMV kernels
+tensor-parallel across NUMA nodes: every weight byte is read from node-local
+DRAM, so aggregate bandwidth scales with the number of sockets instead of
+being capped by one node's memory-controller bandwidth. This is the same
+pattern as classical LLM tensor parallelism (TP) in an inference server, but
+executed by a single CPU process.
+
+Two split modes, driven by one `split_m` flag:
+
+| Mode | Split dim | Shared operand | `split_m` |
+|------|:---------:|:--------------:|:---------:|
+| Row-parallel | M (A rows, C rows) | B (weights), node 0 | `true` |
+| Column-parallel / TP | N (B columns, C columns) | A (activations), node 0 | `false` |
+
+With **N-split** (`split_m=false`) each node owns a slice of weight columns and
+the corresponding C columns and never reads B across NUMA; the small activation
+is the only shared read. An optional **cloneA** variant replicates A locally on
+every node, giving zero cross-node traffic for A/B/C. The `int4 kblock WOQ`
+GEMV path (`bench_gemv_dram_tp.cpp`) is fully N-split: per-node B shards +
+per-node C + per-node cloned & quantized A → zero UPI, DRAM-cold steady state.
+
+### API (C++)
+
+The NUMA segmentation / allocation / dispatch lives in `bestla`:
+
+| Symbol | File | Role |
+|--------|------|------|
+| `device::NumaSegments` / `compute_numa_segments(total, step, thread_nodes)` | `bestla_device.h` | Split M (step=MTILE) or N (step=NTILE) across the nodes the pooled threads run on; first-see order of OS node ids |
+| `device::NumaAllocator<SplitT, SharedT, CType>::allocate(...)` | `bestla_numa.h` | NUMA-local buffers for the split operand + C + shared operand (`numa_alloc_onnode` via dlopen'd `libnuma.so.1`) |
+| `SchedulerBase::set_numa(thread_nodes, split_m, resolved)` | `bestla_parallel.h` | Per-node sub-schedulers (ThreadProblem::node / thread_seg_ / thread_ordinal_), compressed-indexed so node ids need not be 0/1/2 |
+| `parallel::GemmRun<Parallel, Launcher>(args, th, split_m)` | `bestla_parallel.h` | Dispatch; activates TP only when `args.node_params != nullptr` |
+| `parallel::GemmRunWithA<Parallel, Launcher>(args, th, split_m)` | `bestla_parallel.h` | Prologue-A quantize + dispatch; `split_m=false` is the int4 kblock WOQ path |
+| `IThreading::get_thread_numa_node(t)` | `bestla_parallel.h` | Per-thread OS NUMA node (StdThreading pins workers and maps exactly; OMP reads affinity) |
+
+The per-node operand layout (the `node_params` array) is what enables the TP
+scheduler; when the array is null the plain single-node scheduler is unchanged.
+
+### Reference driver & Python wrapper
+
+The committed C++ driver is [`bestla/ut/bench_numa_integrated.cpp`] (GEMM M/N/N+cloneA)
+and [`bestla/ut/bench_gemv_dram_tp.cpp`] (int4 kblock WOQ N-split); both verify
+against a single-thread full M×N reference. The Python wrapper builds each from
+the committed source (no prebuilt binary needed) and parses correctness + perf:
+
+| Example | Driver | Split | Verified |
+|---------|--------|-------|:--------:|
+| [`examples/example_tp_gemm.py`](examples/example_tp_gemm.py) | `bench_numa_integrated.cpp` | M / N / N+cloneA | AMX BF16 32×32, AMX INT8 64×16 |
+| [`examples/example_tp_woq.py`](examples/example_tp_woq.py) | `bench_gemv_dram_tp.cpp` | N-split (column-parallel TP) | int4 kblock, m=1/2/4, `S4_CLIP`, `bs=128` |
+| [`examples/example_tp_woq_batch.py`](examples/example_tp_woq_batch.py) | self-contained (embedded C++) | N-split (column-parallel TP) | int4 kblock, batch sweep m=1..128, **machine-checked L3-eviction guard** |
+
+```bash
+cd /path/to/auto_round_extension/ark
+python examples/example_tp_gemm.py        # bf16/int8 GEMM M/N/N+cloneA
+python examples/example_tp_woq.py         # int4 kblock WOQ N-split TP GEMV
+python examples/example_tp_woq_batch.py   # int4 WOQ multi-batch TP, DRAM-cold guaranteed
+```
+
+### Measured results
+
+Xeon Platinum 8570 (EMR) VM, 3 sockets × 22 cores (node0=0-21, node1=22-43,
+node2=44-65), L3=300 MB, StdThreading pool = 66 threads (one per core). All
+correctness lines read `PASS (max_err=0)`. GEMM figures are the **median of 11
+fresh processes** on this shared host (record the 1-min load — a single sample on
+a contended box understates throughput; observed ranges BF16 28.9–57.1, INT8
+77.4–138.7 TFLOPS).
+
+GEMM (M=8192, N=4096, K=4096, iters=5):
+
+| Family | Mode | TFLOPS | per-core | ms |
+|--------|------|-------:|---------:|----:|
+| AMX-BF16 | M | ~49100 | ~744 | 5.60 |
+| AMX-BF16 | N | ~49500 | ~750 | 5.55 |
+| AMX-BF16 | N+cloneA | ~51800 | ~785 | 5.31 |
+| AMX-INT8 | M | ~135500 | ~2053 | 2.03 |
+| AMX-INT8 | N | ~126000 | ~1909 | 2.18 |
+| AMX-INT8 | N+cloneA | ~125200 | ~1897 | 2.20 |
+
+N+cloneA (activation replicated to every node, zero UPI) is the fastest BF16
+config; the three INT8 modes sit within ~8% of each other and M-split is highest
+at the medians. INT8 out-throughputs BF16 ~2.7x at equal occupancy (the int8 AMX
+tile <64,16> retires 2x the MACs/cycle of the bf16 <32,32> tile). Earlier
+single-sample figures (BF16 N ~25000, INT8 M ~104400) were taken under co-tenant
+load and are superseded by the medians above; at these medians M/N-split are near
+parity because B fits L3 at this tile size, so the tile table alone does not
+justify defaulting production to N-split (N-split's demonstrated win is the
+DRAM-cold int4 WOQ GEMV below).
+
+INT4 kblock WOQ GEMV (n=4096, k=4096, bs=128, L=64 → 512 MB > L3; DRAM-cold):
+
+| m | ms/iter | weight-band GB/s | per-core GB/s | GFLOPS |
+|:-:|--------:|-----------------:|-------------:|-------:|
+| 1 | 1.263 | 425.16 | 6.44 | 1700.7 |
+| 2 | 1.323 | 405.73 | 6.15 | 3245.8 |
+| 4 | 1.520 | 353.28 | 5.35 | 5652.5 |
+
+The weight-band bandwidth at m=1 is **~425 GB/s** across all 3 sockets — i.e.
+each node's DRAM controller contributes its own share of bytes, no UPI on the
+critical path. This is the deployed int4 decode GEMV path (m≤MaxGemvM) executed
+true tensor-parallel across NUMA nodes.
+
+```bash
+# AR_TPW_OQ_THREADS / AR_TPW_OQ_L let the example pick pool size and L.
+AR_TPW_OQ_THREADS=44 AR_TPW_OQ_L=32 python examples/example_tp_woq.py
+```
+
+#### Multi-batch test with a machine-checked L3-eviction guarantee
+
+A small weight footprint re-reads from the 300 MB LLC, so its GB/s is an L3-warm
+artifact, not DRAM steady state. To make the DRAM-cold property **explicit and
+reproducible at every batch size** — and to answer the "is the TP gain L3-inflated?"
+concern directly — [`examples/example_tp_woq_batch.py`](examples/example_tp_woq_batch.py)
+sweeps a batch list (default `m=1,2,4,8,16,32,64,128`) over one fixed TP weight arena
+whose streamed size is **auto-sized from the real L3 read from sysfs** (not hardcoded):
+`L = ceil(margin × L3 / 8 MB)`. The run prints an `EVICT GUARD` line and **exits
+non-zero unless streamed > L3**, so a cache-resident number can never be reported as
+DRAM-cold. Self-contained: it embeds the C++ driver and compiles it on demand (bootstraps
+xbyak `v7.06` if absent), so it runs from a fresh clone.
+
+Xeon 8570 SNC3, 66 threads, margin=2.0 → streamed=600 MB vs L3=300 MB → ratio 2.00x
+`[PASS DRAM-cold guaranteed]`; all m≤MaxGemvM=4 rows read `PASS (max_err=0)`:
+
+| m | ms/iter | weight-band GB/s | per-core GB/s | GFLOPS | correct |
+|:-:|--------:|-----------------:|-------------:|-------:|:-------:|
+| 1 | 1.603 | 392.5 | 5.95 | 1570 | PASS |
+| 2 | 1.700 | 370.1 | 5.61 | 2960 | PASS |
+| 4 | 1.879 | 334.8 | 5.07 | 5357 | PASS |
+| 8 | 2.474 | 254.3 | 3.85 | 8138 | — |
+| 16 | 2.586 | 243.3 | 3.69 | 15573 | — |
+| 32 | 3.547 | 177.4 | 2.69 | 22707 | — |
+| 64 | 5.133 | 122.6 | 1.86 | 31377 | — |
+| 128 | 11.601 | 54.2 | 0.82 | 27766 | — |
+
+The weight-band number falls as `m` grows because it counts weight bytes only: each
+m-row reuses the same streamed weight once, so the time/iter grows with m while the
+weight bytes do not. GFLOPS peaks at m=64 (compute-bound). m=1 ≈ the ~425 GB/s single-
+batch table above (same DRAM roofline; here the stream is 600 MB rather than 512 MB,
+hence marginally lower). Measured on a shared host; record the 1-min load with the
+numbers — an uncontended run is required for a valid DRAM-cold figure.
+
+```bash
+# Tune pool, batch list, eviction margin, allocation cap, and correctness check.
+AR_TPW_B_THREADS=66 AR_TPW_B_MLIST=1,2,4,8,16,32,64,128 AR_TPW_B_MARGIN=2.0 \
+  python examples/example_tp_woq_batch.py
+```
+
+---
 ## Installation
 
 ### Install via pip
