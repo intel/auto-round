@@ -521,7 +521,15 @@ struct SAGEV1FwdMainloop<sage::XeDefault<Stages>, CausalMask_, FullMask_, Cached
       /* Apply softmax and scaling (tA rescaling fused into GEMM2 VTile loop) */
       auto rescale = softmax(K == blk_k0, tPrS, tA_max, tA_sum);
       if constexpr (!UseInt8PV) {
-        reorder(tPrS, tArP);
+        using Probability = typename decltype(tArP)::value_type;
+        if constexpr (is_same_v<Probability, half_t>) {
+          auto converted = make_fragment_like<Probability>(tPrS.tensor());
+          auto src_layout = project_strides(tPrS.tv_layout());
+          reorder_impl(Universal_Reorder_UU<ElementP, Probability>{}, tPrS.tensor(), converted, src_layout, src_layout);
+          reorder(converted, tArP, tPrS.tv_layout(), tArP.tv_layout());
+        } else {
+          reorder(tPrS, tArP);
+        }
       } else {
         reorder(tPrS, tArP_i8);
       }
