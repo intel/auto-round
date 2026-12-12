@@ -240,22 +240,28 @@ python examples/example_tp_woq_batch.py   # int4 WOQ 多批量 TP，保证 DRAM 
 
 Xeon Platinum 8570（EMR）VM，3 插槽 × 22 核（node0=0-21, node1=22-43,
 node2=44-65），L3=300 MB，StdThreading 线程池 = 66 线程（一核一线程）。
-所有正确性行均输出 `PASS (max_err=0)`。
+所有正确性行均输出 `PASS (max_err=0)`。GEMM 数字为共享主机上 **11 次全新进程的
+中位数**（须记录 1 分钟负载——争抢主机上的单次采样会低估吞吐；观测区间 BF16
+28.9–57.1、INT8 77.4–138.7 TFLOPS）。
 
 GEMM（M=8192, N=4096, K=4096, iters=5）：
 
-| 族 | 模式 | GFLOPS | 每核 | ms |
+| 族 | 模式 | TFLOPS | 每核 | ms |
 |----|------|-------:|-----:|----:|
-| AMX-BF16 | M | ~49600 | ~751 | 5.54 |
-| AMX-BF16 | N | ~25000 | ~379 | 11.00 |
-| AMX-BF16 | N+cloneA | ~49984 | ~757 | 5.50 |
-| AMX-INT8 | M | ~104400 | ~1583 | 2.63 |
-| AMX-INT8 | N | ~127150 | ~1927 | 2.16 |
-| AMX-INT8 | N+cloneA | ~123600 | ~1873 | 2.22 |
+| AMX-BF16 | M | ~49100 | ~744 | 5.60 |
+| AMX-BF16 | N | ~49500 | ~750 | 5.55 |
+| AMX-BF16 | N+cloneA | ~51800 | ~785 | 5.31 |
+| AMX-INT8 | M | ~135500 | ~2053 | 2.03 |
+| AMX-INT8 | N | ~126000 | ~1909 | 2.18 |
+| AMX-INT8 | N+cloneA | ~125200 | ~1897 | 2.20 |
 
-BF16 上 N+cloneA（激活在每个节点各复制一份，零 UPI）最快，INT8 与 N 相当。
-INT8 M-split 最高是因为 int8 AMX tile 在相同占用率下做的是 bf16 两倍 FLOPs；
-N-split int8 的降速来自每节点子调度器对共享 A 的逐子问题重读。
+BF16 上 N+cloneA（激活在每个节点各复制一份，零 UPI）最快；INT8 三种模式彼此
+相差约 8%，中位数下 M-split 最高。INT8 吞吐约为 BF16 的 2.7 倍（相同占用率下，
+int8 AMX tile <64,16> 每周期完成的 MAC 数是 bf16 <32,32> 的 2 倍）。较早的单次
+采样值（BF16 N ~25000、INT8 M ~104400）是在他人负载下测得，已被上述中位数取代；
+在这些中位数下 M/N-split 近乎打平（此 tile 尺寸下 B 可驻留 L3），因此该 tile 表
+身不足以支持将生产默认切到 N-split（N-split 已被证实的收益是下方的 DRAM 冷态
+int4 WOQ GEMV）。
 
 INT4 kblock WOQ GEMV（n=4096, k=4096, bs=128, L=64 → 512 MB > L3；DRAM 冷态）：
 

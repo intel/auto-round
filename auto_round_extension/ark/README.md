@@ -271,23 +271,31 @@ python examples/example_tp_woq_batch.py   # int4 WOQ multi-batch TP, DRAM-cold g
 
 Xeon Platinum 8570 (EMR) VM, 3 sockets × 22 cores (node0=0-21, node1=22-43,
 node2=44-65), L3=300 MB, StdThreading pool = 66 threads (one per core). All
-correctness lines read `PASS (max_err=0)`.
+correctness lines read `PASS (max_err=0)`. GEMM figures are the **median of 11
+fresh processes** on this shared host (record the 1-min load — a single sample on
+a contended box understates throughput; observed ranges BF16 28.9–57.1, INT8
+77.4–138.7 TFLOPS).
 
 GEMM (M=8192, N=4096, K=4096, iters=5):
 
-| Family | Mode | GFLOPS | per-core | ms |
+| Family | Mode | TFLOPS | per-core | ms |
 |--------|------|-------:|---------:|----:|
-| AMX-BF16 | M | ~49600 | ~751 | 5.54 |
-| AMX-BF16 | N | ~25000 | ~379 | 11.00 |
-| AMX-BF16 | N+cloneA | ~49984 | ~757 | 5.50 |
-| AMX-INT8 | M | ~104400 | ~1583 | 2.63 |
-| AMX-INT8 | N | ~127150 | ~1927 | 2.16 |
-| AMX-INT8 | N+cloneA | ~123600 | ~1873 | 2.22 |
+| AMX-BF16 | M | ~49100 | ~744 | 5.60 |
+| AMX-BF16 | N | ~49500 | ~750 | 5.55 |
+| AMX-BF16 | N+cloneA | ~51800 | ~785 | 5.31 |
+| AMX-INT8 | M | ~135500 | ~2053 | 2.03 |
+| AMX-INT8 | N | ~126000 | ~1909 | 2.18 |
+| AMX-INT8 | N+cloneA | ~125200 | ~1897 | 2.20 |
 
-N+cloneA (activation replicated to every node, zero UPI) is fastest at BF16 and
-competes with N for INT8. INT8 M-split is highest because the int8 AMX tile does
-16x the FLOPs of bf16 at the same occupancy; the N-split int8 slowdown comes
-from each node's sub-scheduler re-reading the shared A per sub-problem.
+N+cloneA (activation replicated to every node, zero UPI) is the fastest BF16
+config; the three INT8 modes sit within ~8% of each other and M-split is highest
+at the medians. INT8 out-throughputs BF16 ~2.7x at equal occupancy (the int8 AMX
+tile <64,16> retires 2x the MACs/cycle of the bf16 <32,32> tile). Earlier
+single-sample figures (BF16 N ~25000, INT8 M ~104400) were taken under co-tenant
+load and are superseded by the medians above; at these medians M/N-split are near
+parity because B fits L3 at this tile size, so the tile table alone does not
+justify defaulting production to N-split (N-split's demonstrated win is the
+DRAM-cold int4 WOQ GEMV below).
 
 INT4 kblock WOQ GEMV (n=4096, k=4096, bs=128, L=64 → 512 MB > L3; DRAM-cold):
 
