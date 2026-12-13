@@ -529,7 +529,11 @@ BackendInfos["auto_round:torch"] = BackendInfo(
 
 BackendInfos["auto_round:torch_zp"] = BackendInfo(
     device=["cuda", "xpu", "cpu"],
-    sym=[True],
+    # The dequant reads the stored ``zp - 1`` from qzeros for every group, so it
+    # serves asymmetric GPTQ checkpoints as well. Without asym here, an asym
+    # auto_gptq checkpoint with no optional kernel for its bit width fell back
+    # to ``auto_round:fake``, which cannot hold packed weights.
+    sym=[True, False],
     packing_format=GPTQ_FORMAT,
     compute_dtype=["float16", "bfloat16"],
     data_type=["int"],
