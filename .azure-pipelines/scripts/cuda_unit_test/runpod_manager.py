@@ -25,7 +25,7 @@ TARGET_GPUS = [
     "NVIDIA H200",
 ]
 DATA_CENTER_BAN_LIST = ["EUR-IS-1", "EUR-IS-2", "US-IL-1", "EU-CZ-1", "EUR-NO-1"]
-CU130_IMAGES_NAME = "ghcr.io/xuehaosun/azure-agent:13.0"
+CU130_IMAGES_NAME = "ghcr.io/autoroundbot/azure-agent:13.0"
 MIN_CUDA_VERSION = "13.0"
 
 
