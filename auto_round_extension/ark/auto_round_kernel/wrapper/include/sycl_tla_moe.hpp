@@ -1,5 +1,5 @@
 // SYCL-TLA MOE GEMM Wrapper
-// Based on sycl-tla/examples/12_xe20_moe_gemm_cute_interface
+// Based on sycl-tla/examples/12_bmg_moe_gemm_cute_interface
 //
 // Copyright (C) 2026 Intel Corporation
 // SPDX-License-Identifier: MIT
@@ -87,9 +87,10 @@ template <char layoutA, char layoutB, class WGTile, class SGLayout, typename Ele
 void moe_gemm_launcher(sycl::queue* q, const ElementA* activations, const ElementB* weights, const ElementS* scales,
                        ElementD* outputs, const int gemm_n, const int gemm_k, int* num_rows_per_expert_device,
                        const int num_experts) {
-  compat::set_default_queue(*q);
-
-  int sm_count = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(0);
+  auto device = q->get_device();
+  namespace device_info = sycl::ext::intel::info::device;
+  int sm_count = static_cast<int>(device.get_info<device_info::gpu_slices>() *
+                                  device.get_info<device_info::gpu_subslices_per_slice>());
   cutlass::KernelHardwareInfo hw_info{0, sm_count};
 
   auto dummy_problem_shape = cute::Shape<int, int, int>{1, gemm_k, gemm_n};
@@ -122,9 +123,11 @@ void moe_gemm_launcher(sycl::queue* q, const ElementA* activations, const Elemen
 
   auto event = q->parallel_for<MoEGemmKernel<ElementA, ElementB, ElementD, layoutA, layoutB, WGTile, SGLayout>>(
       sycl::nd_range<3>(global, local), kernel_props, [=](auto) {
-        MoE::MoEGEMM<XE_LOAD_2D<16, 32, 32, 16>, XE_LOAD_2D_VNNI<16, 32, 16, 16>, XE_STORE_2D<16, 8, 32>, 'R', 'R',
-                     'R'>(activations, weights, scales, outputs, mma, num_rows_per_expert_device, num_experts, gemm_n,
-                          gemm_k, scheduler_params);
+        using RowMajor = cutlass::layout::RowMajor;
+        using ColumnMajor = cutlass::layout::ColumnMajor;
+        MoE::MoEGEMM<XE_LOAD_2D<16, 32, 32, 16>, XE_LOAD_2D_VNNI<16, 32, 16, 16>, XE_STORE_2D<16, 8, 32>, RowMajor,
+                     ColumnMajor, RowMajor>(activations, weights, scales, outputs, mma, num_rows_per_expert_device,
+                                            num_experts, gemm_n, gemm_k, scheduler_params);
       });
 }
 
