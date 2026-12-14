@@ -1154,8 +1154,6 @@ template <class Policy, typename ElementD>
 void moe_w4a8_prefill_launch(const moe_w4a8_detail::W4A8PrefillParams& p) {
   if (p.num_experts == 0 || p.N == 0 || p.K == 0 || p.total_tokens == 0) return;
 
-  compat::set_default_queue(*p.q);
-
   auto* outputs = static_cast<ElementD*>(p.outputs);
 
   MoEFusedReduce reduce{};
