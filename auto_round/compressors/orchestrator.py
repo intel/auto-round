@@ -1360,6 +1360,9 @@ class CompressionOrchestrator(BaseOrchestrator):
                 clear_memory(q_layer_input)
                 clear_memory()
                 continue
+            del layer_input
+            clear_memory(q_layer_input)
+            clear_memory()
             _layer_cfg_names = self.layer_config  # hoisted: property rebuilds per read
             if self.compress_context.is_immediate_packing:
                 immediate_pack(layer_name, _layer_cfg_names)
@@ -1367,8 +1370,6 @@ class CompressionOrchestrator(BaseOrchestrator):
             if self.compress_context.is_immediate_saving:
                 m = get_module(self.model, layer_name)
                 self.shard_writer.write(m, name=layer_name, is_finalize=False)
-            del layer_input
-            clear_memory(q_layer_input)
             memory_monitor.log_summary()
 
     def _decide_tail_fed_lane(self, layer_names, all_blocks) -> None:

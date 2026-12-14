@@ -401,3 +401,46 @@ def test_nvfp4_quantlinear_from_original_and_forward(scheme):
 
     # Assert that the outputs are close within a tolerance
     assert diff_amax < 5e-1, f"Outputs differ too much for scheme {scheme}!"
+
+
+def test_fp_quantlinear_chunked_pack_matches_unchunked_and_oom_fallback(monkeypatch):
+    import auto_round.export.formats.autoround.qlinear_fp as qfp_mod
+
+    torch.manual_seed(0)
+    in_features, out_features = 64, 128
+    orig = torch.nn.Linear(in_features, out_features, bias=False)
+    w_gs = calculate_gparam(orig.weight, 16)
+    _, w_scale, _ = nv_fp4(orig.weight, bits=4, group_size=16, global_scale=w_gs)
+    w_scale = w_scale.reshape(out_features, in_features // 16)
+    in_gs = torch.tensor([1.5], dtype=torch.float32)
+
+    ref_q = _FPLinear(4, 16, in_features, out_features, bias=False, data_type="nv_fp4", act_bits=4)
+    ref_q.pack(orig, w_scale.clone(), global_scale=w_gs.clone(), input_global_scale=in_gs.clone(), device="cpu")
+
+    monkeypatch.setattr(qfp_mod, "_FP_PACK_MAX_CHUNK_ELEMS", 64)
+    chunk_q = _FPLinear(4, 16, in_features, out_features, bias=False, data_type="nv_fp4", act_bits=4)
+    chunk_q.pack(orig, w_scale.clone(), global_scale=w_gs.clone(), input_global_scale=in_gs.clone(), device="cpu")
+
+    assert torch.equal(ref_q.weight_packed, chunk_q.weight_packed)
+    assert torch.equal(ref_q.weight_scale.view(torch.uint8), chunk_q.weight_scale.view(torch.uint8))
+    assert torch.equal(ref_q.weight_global_scale, chunk_q.weight_global_scale)
+    assert torch.equal(ref_q.input_global_scale, chunk_q.input_global_scale)
+
+    orig_pack_on_device = _FPLinear._pack_on_device
+    seen_devices = []
+
+    def fail_first_on_xpu(self, linear, scales, *, global_scale=None, input_global_scale=None, device="cpu"):
+        seen_devices.append(str(device))
+        if str(device) != "cpu":
+            raise RuntimeError("level_zero backend failed with error: 39 (UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY)")
+        return orig_pack_on_device(
+            self, linear, scales, global_scale=global_scale, input_global_scale=input_global_scale, device=device
+        )
+
+    monkeypatch.setattr(qfp_mod, "get_packing_device", lambda dev: "xpu:0")
+    monkeypatch.setattr(_FPLinear, "_pack_on_device", fail_first_on_xpu)
+    oom_q = _FPLinear(4, 16, in_features, out_features, bias=False, data_type="nv_fp4", act_bits=4)
+    oom_q.pack(orig, w_scale.clone(), global_scale=w_gs.clone(), input_global_scale=in_gs.clone(), device="xpu:0")
+
+    assert seen_devices == ["xpu:0", "cpu"]
+    assert torch.equal(ref_q.weight_packed, oom_q.weight_packed)

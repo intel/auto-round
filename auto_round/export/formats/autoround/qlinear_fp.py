@@ -44,11 +44,12 @@ from auto_round.data_type.nvfp import (
 )
 from auto_round.data_type.utils import reshape_pad_tensor_by_group_size, revert_tensor_by_pad
 from auto_round.schemes import is_nvfp4_e5m3_gs
-from auto_round.utils import get_packing_device, logger
+from auto_round.utils import clear_memory, get_packing_device, logger
 
 # from auto_round.utils import get_weight_compress_dtype
 E8M0_EXPONENT_BIAS = 127
 E8M0_EXPONENT_NAN_VAL = 255
+_FP_PACK_MAX_CHUNK_ELEMS = 1 << 23  # 8M elements (~256 MB for [chunk, 8] float32 lookup)
 
 __all__ = ["QuantLinear"]
 
@@ -148,6 +149,33 @@ class QuantLinear(nn.Module):
 
     def pack(self, linear, scales, zeros=None, g_idx=None, global_scale=None, input_global_scale=None, device=None):
         device = get_packing_device(device)
+        try:
+            self._pack_on_device(
+                linear,
+                scales,
+                global_scale=global_scale,
+                input_global_scale=input_global_scale,
+                device=device,
+            )
+        except Exception as exc:
+            is_oom = isinstance(exc, torch.OutOfMemoryError) or (
+                isinstance(exc, RuntimeError)
+                and any(tok in str(exc) for tok in ("out of memory", "OUT_OF_DEVICE_MEMORY"))
+            )
+            if not is_oom or str(device) == "cpu":
+                raise
+            logger.warning("FP QuantLinear.pack ran out of memory on %s; falling back to CPU.", device)
+            self.to("cpu")
+            clear_memory()
+            self._pack_on_device(
+                linear,
+                scales,
+                global_scale=global_scale,
+                input_global_scale=input_global_scale,
+                device="cpu",
+            )
+
+    def _pack_on_device(self, linear, scales, *, global_scale=None, input_global_scale=None, device="cpu"):
         if getattr(linear, "bias", None) is not None:
             self.bias = linear.bias.detach().to(torch.float16)
 
@@ -158,6 +186,7 @@ class QuantLinear(nn.Module):
             W = W.t()
 
         tensor, orig_shape, pad_len = reshape_pad_tensor_by_group_size(W, self.group_size)
+        del W
         scales = scales.to(device)
         if self.has_global_scale:
             validate_nvfp_global_scale(global_scale, "weight_global_scale")
@@ -165,17 +194,16 @@ class QuantLinear(nn.Module):
                 validate_nvfp_global_scale(input_global_scale, "input_global_scale")
             global_scale = global_scale.reshape([1])
             global_scale = global_scale.to(device)
-            scaled_tensor = tensor.to(global_scale.dtype) * get_reciprocal(
-                scales.reshape(tensor.shape[0], -1) * get_reciprocal(global_scale)
-            )
-            scaled_tensor.clamp_(-6.0, 6.0)
-            scaled_tensor = cast_to_fp4(scaled_tensor)
+            inv_scale = get_reciprocal(scales.reshape(tensor.shape[0], -1) * get_reciprocal(global_scale))
+            scaled_tensor = _scale_clamp_cast_fp4_chunked(tensor, inv_scale, dtype=global_scale.dtype)
+            del inv_scale
         elif self.is_nvfp4_e5m3:
-            scaled_tensor = tensor / scales.reshape(tensor.shape[0], -1)
-            scaled_tensor.clamp_(-6.0, 6.0)
-            scaled_tensor = cast_to_fp4(scaled_tensor)
+            inv_scale = 1.0 / scales.reshape(tensor.shape[0], -1)
+            scaled_tensor = _scale_clamp_cast_fp4_chunked(tensor, inv_scale, dtype=tensor.dtype)
+            del inv_scale
         else:
             scaled_tensor = tensor / (2 ** scales.reshape(tensor.shape[0], -1))
+        del tensor
         scaled_tensor = revert_tensor_by_pad(scaled_tensor, orig_shape=orig_shape, pad_len=pad_len)
         if self.is_mx:
             final_scale = (scales + E8M0_EXPONENT_BIAS).clamp(0, E8M0_EXPONENT_NAN_VAL).to(torch.uint8)
@@ -185,6 +213,7 @@ class QuantLinear(nn.Module):
             final_scale = scales.to(torch.float8_e4m3fn)
 
         self.weight_scale = final_scale
+        del scales, final_scale
         # self.weight =  get_compressed_weight(scaled_tensor, self.bits, self.data_type) ## TODO
         if self.bits == 8:
             compress_dtype = torch.float8_e4m3fn
@@ -193,6 +222,7 @@ class QuantLinear(nn.Module):
         else:
             compress_dtype = torch.uint8
             self.weight_packed = pack_fp4_to_uint8(scaled_tensor)
+        del scaled_tensor
 
         if global_scale is not None:
             self.weight_global_scale = global_scale.to(torch.float32).to(device)
@@ -202,11 +232,32 @@ class QuantLinear(nn.Module):
             self.input_global_scale = input_global_scale.to(torch.float32).to(device).reshape([1])
 
 
+def _scale_clamp_cast_fp4_chunked(tensor: torch.Tensor, inv_scale: torch.Tensor, *, dtype: torch.dtype) -> torch.Tensor:
+    num_groups, group_len = tensor.shape
+    if tensor.numel() <= _FP_PACK_MAX_CHUNK_ELEMS or num_groups <= 1:
+        out = tensor.to(dtype) * inv_scale
+        out.clamp_(-6.0, 6.0)
+        return cast_to_fp4(out)
+    chunk_groups = max(1, _FP_PACK_MAX_CHUNK_ELEMS // max(1, group_len))
+    out = torch.empty((num_groups, group_len), dtype=dtype, device=tensor.device)
+    for start in range(0, num_groups, chunk_groups):
+        end = min(start + chunk_groups, num_groups)
+        chunk = tensor[start:end].to(dtype) * inv_scale[start:end]
+        chunk.clamp_(-6.0, 6.0)
+        out[start:end] = cast_to_fp4(chunk)
+    return out
+
+
 def pack_fp4_to_uint8(scaled_tensor: torch.Tensor):
-    if scaled_tensor.device.type == "cuda":
-        return pack_fp4_to_uint8_cuda(scaled_tensor)
-    else:
-        return pack_fp4_to_uint8_cpu(scaled_tensor)
+    pack_fn = pack_fp4_to_uint8_cuda if scaled_tensor.device.type == "cuda" else pack_fp4_to_uint8_cpu
+    m, n = scaled_tensor.shape
+    if scaled_tensor.numel() <= _FP_PACK_MAX_CHUNK_ELEMS or m <= 1 or (n % 2 != 0):
+        return pack_fn(scaled_tensor)
+    chunk_rows = max(1, _FP_PACK_MAX_CHUNK_ELEMS // max(1, n))
+    return torch.cat(
+        [pack_fn(scaled_tensor[start : start + chunk_rows]) for start in range(0, m, chunk_rows)],
+        dim=0,
+    )
 
 
 # The torch.compile with dynamic=True is incompatible with multiple threads
