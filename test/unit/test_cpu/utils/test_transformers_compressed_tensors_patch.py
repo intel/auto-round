@@ -22,6 +22,7 @@ import torch
 from ...envs import require_compressed_tensors
 
 _ORIGINAL_QWEN3_MOE_BLOCK = None
+_ORIGINAL_QWEN3_MOE_CONVERSION_MAPPING = None
 
 
 def test_get_moe_router_names_supports_gate_and_router_attributes():
@@ -80,9 +81,21 @@ def _build_nvfp4_moe_checkpoint(path, dequantize, quant_method="compressed-tenso
     from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
     from transformers.models.qwen3_moe import modeling_qwen3_moe
 
-    global _ORIGINAL_QWEN3_MOE_BLOCK
+    global _ORIGINAL_QWEN3_MOE_BLOCK, _ORIGINAL_QWEN3_MOE_CONVERSION_MAPPING
     if _ORIGINAL_QWEN3_MOE_BLOCK is None:
         _ORIGINAL_QWEN3_MOE_BLOCK = modeling_qwen3_moe.Qwen3MoeSparseMoeBlock
+
+    try:
+        from transformers.conversion_mapping import (
+            get_checkpoint_conversion_mapping,
+            register_checkpoint_conversion_mapping,
+        )
+    except ImportError:
+        get_checkpoint_conversion_mapping = None
+        register_checkpoint_conversion_mapping = None
+
+    if get_checkpoint_conversion_mapping is not None and _ORIGINAL_QWEN3_MOE_CONVERSION_MAPPING is None:
+        _ORIGINAL_QWEN3_MOE_CONVERSION_MAPPING = list(get_checkpoint_conversion_mapping("qwen3_moe") or [])
 
     torch.manual_seed(0)
     config = Qwen3MoeConfig(
@@ -98,16 +111,25 @@ def _build_nvfp4_moe_checkpoint(path, dequantize, quant_method="compressed-tenso
         num_experts_per_tok=2,
     )
     current_block = modeling_qwen3_moe.Qwen3MoeSparseMoeBlock
+    current_mapping = (
+        list(get_checkpoint_conversion_mapping("qwen3_moe") or [])
+        if get_checkpoint_conversion_mapping is not None
+        else None
+    )
     modeling_qwen3_moe.Qwen3MoeSparseMoeBlock = _ORIGINAL_QWEN3_MOE_BLOCK
+    if register_checkpoint_conversion_mapping is not None and _ORIGINAL_QWEN3_MOE_CONVERSION_MAPPING is not None:
+        register_checkpoint_conversion_mapping("qwen3_moe", _ORIGINAL_QWEN3_MOE_CONVERSION_MAPPING, overwrite=True)
     try:
         model = Qwen3MoeForCausalLM(config).to(torch.bfloat16)
-    finally:
-        modeling_qwen3_moe.Qwen3MoeSparseMoeBlock = _ORIGINAL_QWEN3_MOE_BLOCK
-    if quant_method == "auto-round":
-        from auto_round.modeling.unfused_moe import apply_modeling_patch
+        if quant_method == "auto-round":
+            from auto_round.modeling.unfused_moe import apply_modeling_patch
 
-        assert apply_modeling_patch(model)
-    model.save_pretrained(path)
+            assert apply_modeling_patch(model)
+        model.save_pretrained(path)
+    finally:
+        modeling_qwen3_moe.Qwen3MoeSparseMoeBlock = current_block
+        if register_checkpoint_conversion_mapping is not None and current_mapping is not None:
+            register_checkpoint_conversion_mapping("qwen3_moe", current_mapping, overwrite=True)
     weights_file = os.path.join(path, "model.safetensors")
     state_dict = load_file(weights_file)
     scheme = preset_name_to_scheme("NVFP4", ["Linear"])

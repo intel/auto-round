@@ -487,6 +487,8 @@ def _patch_nvfp4_compressed_tensors_quantizer():
         model, _ = convert_hf_model(model, target_device=get_major_device())
         self.run_compressed = True
         self._auto_round_converted = True
+        if hasattr(self.quantization_config, "dequantize"):
+            self.quantization_config.dequantize = False
         return model
 
     def patched_after(self, model, **kwargs):
@@ -497,6 +499,36 @@ def _patch_nvfp4_compressed_tensors_quantizer():
     patched_before._auto_round_nvfp4_quantizer_patch = True
     CompressedTensorsHfQuantizer._process_model_before_weight_loading = patched_before
     CompressedTensorsHfQuantizer._process_model_after_weight_loading = patched_after
+
+    if hasattr(CompressedTensorsHfQuantizer, "get_load_operations"):
+        original_get_load_operations = CompressedTensorsHfQuantizer.get_load_operations
+
+        def patched_get_load_operations(self):
+            if getattr(self, "_auto_round_converted", False):
+                return {}
+            return original_get_load_operations(self)
+
+        CompressedTensorsHfQuantizer.get_load_operations = patched_get_load_operations
+
+    if hasattr(CompressedTensorsHfQuantizer, "get_weight_conversions"):
+        original_get_weight_conversions = CompressedTensorsHfQuantizer.get_weight_conversions
+
+        def patched_get_weight_conversions(self):
+            if getattr(self, "_auto_round_converted", False):
+                return []
+            return original_get_weight_conversions(self)
+
+        CompressedTensorsHfQuantizer.get_weight_conversions = patched_get_weight_conversions
+
+    if hasattr(CompressedTensorsHfQuantizer, "update_weight_conversions"):
+        original_update_weight_conversions = CompressedTensorsHfQuantizer.update_weight_conversions
+
+        def patched_update_weight_conversions(self, weight_conversions, model):
+            if getattr(self, "_auto_round_converted", False):
+                return weight_conversions
+            return original_update_weight_conversions(self, weight_conversions, model)
+
+        CompressedTensorsHfQuantizer.update_weight_conversions = patched_update_weight_conversions
 
 
 def _patch_nvfp4_auto_round_quantizer():
