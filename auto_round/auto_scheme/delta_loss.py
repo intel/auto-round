@@ -204,15 +204,20 @@ class AutoSchemeWrapperLinear(WrapperLinear):
                 qdq_x.register_hook(save_grad)
         return qdq_x, scale, zp
 
+    def _compute_qdq_weight(self, device):
+        """Compute the quant-dequantized weight tensor on ``device``."""
+        qdq_w, _, _ = super()._qdq_weight(
+            torch.tensor(0, device=device), torch.tensor(1.0, device=device), torch.tensor(1.0, device=device)
+        )
+        return qdq_w
+
     def _ensure_score_cache(self):
         """Build the per-visit CPU cache of the dequantized weight (scoring layers only)."""
         if self._score_qdq_cpu is not None:
             return
         device = self.device
         with torch.no_grad():
-            qdq_w, _, _ = super()._qdq_weight(
-                torch.tensor(0, device=device), torch.tensor(1.0, device=device), torch.tensor(1.0, device=device)
-            )
+            qdq_w = self._compute_qdq_weight(device)
         self._score_qdq_cpu = qdq_w.detach().to("cpu")
 
     def _score_weight_for_device(self, device):
@@ -262,9 +267,7 @@ class AutoSchemeWrapperLinear(WrapperLinear):
             # one-shot layers (capture pass, non-grad phases) never reuse the
             # result, so do not grow a CPU-side cache for them
             with torch.no_grad():
-                return super()._qdq_weight(
-                    torch.tensor(0, device=device), torch.tensor(1.0, device=device), torch.tensor(1.0, device=device)
-                )
+                return self._compute_qdq_weight(device), 1.0, None
 
         self._ensure_score_cache()
         qdq_w = self._score_qdq_cpu.to(device)
@@ -409,117 +412,36 @@ class AutoSchemeWrapperLinearIMatrix(WrapperLinear):
 
 
 class AutoSchemeWrapperLinearForGGUFK(AutoSchemeWrapperLinear):
-    """GGUF-K wrapper (no imatrix): scores a layer using the plain GGUF K-quant search."""
+    """GGUF-K wrapper (no imatrix): scores a layer using the plain GGUF K-quant search.
 
-    def __init__(
-        self,
-        orig_layer,
-        enable_minmax_tuning=True,
-        enable_norm_bias_tuning=False,
-        device="cpu",
-        enable_round_tuning=True,
-        need_weight_grad=False,
-        **kwargs,
-    ):
-        """Wrap ``orig_layer`` and eagerly run the GGUF K-quant search to build ``qdq_w``."""
-        super().__init__(
-            orig_layer,
-            enable_minmax_tuning,
-            enable_norm_bias_tuning,
-            device,
-            enable_round_tuning,
-            need_weight_grad,
-            **kwargs,
-        )
-        self._custom_score_forward = False
-        self.post_init_qdqw(device)
-
-    @torch.no_grad()
-    def post_init_qdqw(self, device):
-        """Run the GGUF K-quant search once and cache the result as buffer ``qdq_w``,
-        registering a backward hook on it to accumulate ``weight_score``.
-        """
-        qdq_w, scale, zp = self.super_qdq_func(
-            torch.tensor(0).to(device), torch.tensor(1.0).to(device), torch.tensor(1.0).to(device)
-        )
-        self.register_buffer("qdq_w", qdq_w.detach().clone().to(self.orig_layer.weight.device))
-
-        def save_grad(grad):
-            """Backward hook: accumulate weight score from grad * (weight - qdq_w)."""
-            w_diff = self.orig_layer.weight - self.qdq_w.to(self.orig_layer.weight.device)
-            # TODO strange, grad could be in CPU
-            self.weight_score += torch.abs(grad.to(w_diff.device).to(torch.float32) * w_diff).sum().item()
-            self.mix_score = self.weight_score + self.act_score
-
-        self.qdq_w.requires_grad_(True)
-        self.orig_layer.weight.requires_grad_(False)
-        self.qdq_w.register_hook(save_grad)
-
-    def _qdq_weight(self, value, min_scale, max_scale):
-        """Return the cached ``qdq_w`` computed eagerly in ``__init__`` (via ``post_init_qdqw``)."""
-        return self.qdq_w, 1.0, None
+    Inherits ``AutoSchemeWrapperLinear``'s lazy per-visit CPU score cache and
+    ``_ScoreLinear`` replay path so ``qdq_w`` is bounded to the active block
+    instead of holding a full-model buffer copy in host RAM.
+    """
 
 
 class AutoSchemeWrapperLinearForGGUFKImatrix(AutoSchemeWrapperLinear):
     """GGUF-K wrapper (with imatrix): scores a layer using the imatrix-weighted GGUF K-quant
-    search (``_init_scale``).
+    search (``_init_scale``), computed lazily per block visit via ``_compute_qdq_weight``.
     """
 
-    def __init__(
-        self,
-        orig_layer,
-        enable_minmax_tuning=True,
-        enable_norm_bias_tuning=False,
-        device="cpu",
-        enable_round_tuning=True,
-        need_weight_grad=False,
-        enable_torch_compile=True,
-        **kwargs,
-    ):
-        """Wrap ``orig_layer`` and eagerly run the imatrix-weighted GGUF K-quant search to
-        build ``qdq_w``.
-        """
-        super().__init__(
-            orig_layer,
-            enable_minmax_tuning,
-            enable_norm_bias_tuning,
-            device,
-            enable_round_tuning,
-            need_weight_grad,
-            enable_torch_compile=enable_torch_compile,
-            **kwargs,
-        )
-        self._custom_score_forward = False
-        self.post_init_qdqw(device)
-
-    @torch.no_grad()
-    def post_init_qdqw(self, device):  # Could not place in qdq_w, otherwise vram is much higher
-        """Run the imatrix-weighted GGUF K-quant search once and cache the result as buffer
-        ``qdq_w``, registering a backward hook on it to accumulate ``weight_score``.
-        """
-        qdq_w = self._init_scale(device).detach()
-        self.register_buffer("qdq_w", qdq_w.detach().clone().to(self.orig_layer.weight.device))
-
-        def save_grad(grad):
-            """Backward hook: accumulate weight score from grad * (weight - qdq_w)."""
-            w_diff = self.orig_layer.weight - self.qdq_w.to(self.orig_layer.weight.device)
-            self.weight_score += torch.abs(grad.to(torch.float32) * w_diff.to(grad.device)).sum().item()
-            self.mix_score = self.weight_score + self.act_score
-
-        self.qdq_w.requires_grad_(True)
-        self.orig_layer.weight.requires_grad_(False)
-
-        self.qdq_w.register_hook(save_grad)
+    def _compute_qdq_weight(self, device):
+        """Compute the imatrix-weighted GGUF K-quant dequantized weight on ``device``."""
+        return self._init_scale(device).detach()
 
     @torch.no_grad()
     def _init_scale(self, device):
         """Compute the imatrix-weighted GGUF K-quant quant-dequant weight for ``bits`` in
         [2,3,4,5,6], returned in the original weight dtype.
         """
-        tensor = self.orig_layer.weight.data.to(device)
+        weight = self.orig_layer.weight
+        if weight.device.type == "meta":
+            weight = self.orig_layer.get_weight()
+        tensor = weight.data.to(device)
         bits = self.orig_layer.bits
         scale_dtype = self.orig_layer.scale_dtype
-        imatrix = self.orig_layer.imatrix.to(tensor.device)
+        raw_imatrix = getattr(self.orig_layer, "imatrix", None)
+        imatrix = raw_imatrix.to(tensor.device) if raw_imatrix is not None else None
         orig_dtype = tensor.dtype
         if self.orig_layer.bits in [2, 4, 5]:
             group_size = 16 if bits == 2 else 32
@@ -549,10 +471,6 @@ class AutoSchemeWrapperLinearForGGUFKImatrix(AutoSchemeWrapperLinear):
             raise ValueError("bits must be in [2,3,4,5,6]")
         return qdq_w.to(orig_dtype)
 
-    def _qdq_weight(self, value, min_scale, max_scale):
-        """Return the cached ``qdq_w`` computed eagerly in ``__init__`` (via ``post_init_qdqw``)."""
-        return self.qdq_w, 1.0, None
-
 
 def register_imatrix_hook(model):
     """Registers hooks to accumulate activation squared norms into `imatrix`."""
@@ -577,13 +495,13 @@ def register_imatrix_hook(model):
 
 
 @torch.no_grad()
-def cal_imatrix(model, dataloader, major_device, low_gpu_mem_usage):
+def cal_imatrix(model, dataloader, major_device, low_gpu_mem_usage, disk_index=None):
     """Accumulate an activation-based imatrix on every supported layer by running the
     calibration ``dataloader`` through ``model`` once (dispatches to the low-GPU-memory or
     full-forward variant based on ``low_gpu_mem_usage``).
     """
     if low_gpu_mem_usage:
-        cal_imatrix_low_gpu(model, dataloader, major_device)
+        cal_imatrix_low_gpu(model, dataloader, major_device, disk_index=disk_index)
     else:
         hooks = register_imatrix_hook(model)
         model = model.to(model.device)
@@ -593,45 +511,55 @@ def cal_imatrix(model, dataloader, major_device, low_gpu_mem_usage):
             hook.remove()
 
 
-def cal_imatrix_low_gpu(model, dataloader, major_device):
+def cal_imatrix_low_gpu(model, dataloader, major_device, disk_index=None):
     """Low-GPU-memory variant of ``cal_imatrix``: moves each block to ``major_device`` only
-    for the duration of its own forward pass (via pre/post forward hooks), then back to CPU.
+    for the duration of its own forward pass (via pre/post forward hooks), then back to CPU
+    (or materializes/frees it from ``disk_index`` when disk streaming is enabled).
     """
     imatrix_hooks = register_imatrix_hook(model)
     block_names = get_block_names(model, quant_vision=True)
     block_names = flatten_list(block_names)
 
-    def move_to_gpu_hook(module, inputs):
-        """Pre-forward hook: move this block (and its inputs) to ``major_device``."""
-        module.to(major_device)
-        to_device(inputs, major_device)
+    def _make_move_to_gpu_hook(block_name):
+        def move_to_gpu_hook(module, args, kwargs):
+            """Pre-forward hook: move or materialize this block (and its inputs) on ``major_device``."""
+            if disk_index is not None:
+                from auto_round.utils.disk_stream_util import materialize_module
+
+                materialize_module(module, block_name, disk_index, device=major_device)
+            else:
+                module.to(major_device)
+            return to_device(args, major_device), to_device(kwargs, major_device)
+
+        return move_to_gpu_hook
 
     def move_to_cpu(module, inputs, outputs):
-        """Forward hook: move this block back to CPU once its forward pass is done."""
-        module.to("cpu")
+        """Forward hook: move this block back to CPU (or free to meta) once its forward pass is done."""
+        if disk_index is not None:
+            from auto_round.utils.disk_stream_util import free_module
 
-    def move_to_cpu_clear_memory(module, inputs, outputs):
-        """Forward hook: move this block back to CPU and free the device memory it used."""
-        module.to("cpu")
-        clear_memory(device_list=major_device)
+            free_module(module)
+        else:
+            module.to("cpu")
 
     all_move_device_hooks = []
     for block_name in block_names:
         block_module = get_module(model, block_name)
-        hook_move_gpu = block_module.register_forward_pre_hook(move_to_gpu_hook)
+        hook_move_gpu = block_module.register_forward_pre_hook(_make_move_to_gpu_hook(block_name), with_kwargs=True)
 
         hook_move_cpu = block_module.register_forward_hook(move_to_cpu)
 
         all_move_device_hooks.append(hook_move_gpu)
         all_move_device_hooks.append(hook_move_cpu)
 
-    for data in dataloader:
-        model.forward(**to_device(data, model.device))
-
-    for hook in imatrix_hooks:
-        hook.remove()
-    for hook in all_move_device_hooks:
-        hook.remove()
+    try:
+        for data in dataloader:
+            model.forward(**to_device(data, model.device))
+    finally:
+        for hook in imatrix_hooks:
+            hook.remove()
+        for hook in all_move_device_hooks:
+            hook.remove()
     clear_memory(device_list=major_device)
 
 
@@ -678,37 +606,37 @@ def prepare_model_low_gpu(model, block_inputs: dict | None = None, pbar=None, ma
             """Move the block to device, run its original forward, cache its (CPU) inputs
             for later replay, then move the block back to CPU.
             """
-            if disk_index is not None:
-                from auto_round.utils.disk_stream_util import materialize_module
-
-                materialize_module(module, module_name, disk_index, device=major_device)
-            move_module_to_tuning_device(module, major_device=major_device)
-            # The block now sits on major_device; its incoming tensors may have
-            # been emitted on another device (e.g. CPU-resident embeddings, or
-            # CPU-recorded replay inputs), so align them before the forward --
-            # a same-device .to() is a no-op reference return.
-            args = tuple(a.to(major_device) if isinstance(a, torch.Tensor) else a for a in args)
-            kwargs = {k: v.to(major_device) if isinstance(v, torch.Tensor) else v for k, v in kwargs.items()}
-
-            # Call the original forward
             with torch.no_grad():
+                if disk_index is not None:
+                    from auto_round.utils.disk_stream_util import materialize_module
+
+                    materialize_module(module, module_name, disk_index, device=major_device)
+                move_module_to_tuning_device(module, major_device=major_device)
+                # The block now sits on major_device; its incoming tensors may have
+                # been emitted on another device (e.g. CPU-resident embeddings, or
+                # CPU-recorded replay inputs), so align them before the forward --
+                # a same-device .to() is a no-op reference return.
+                args = tuple(a.to(major_device) if isinstance(a, torch.Tensor) else a for a in args)
+                kwargs = {k: v.to(major_device) if isinstance(v, torch.Tensor) else v for k, v in kwargs.items()}
+
+                # Call the original forward
                 result = original_forward(*args, **kwargs)
 
-            # Save input information and ensure tensors are on CPU
-            input_info = {
-                "args": [arg.detach().clone().to("cpu") if isinstance(arg, torch.Tensor) else arg for arg in args],
-                "kwargs": {
-                    k: v.detach().clone().to("cpu") if isinstance(v, torch.Tensor) else v for k, v in kwargs.items()
-                },
-            }
-            block_inputs[module_name] = input_info
+                # Save input information and ensure tensors are on CPU
+                input_info = {
+                    "args": [arg.detach().clone().to("cpu") if isinstance(arg, torch.Tensor) else arg for arg in args],
+                    "kwargs": {
+                        k: v.detach().clone().to("cpu") if isinstance(v, torch.Tensor) else v for k, v in kwargs.items()
+                    },
+                }
+                block_inputs[module_name] = input_info
 
-            if disk_index is not None:
-                from auto_round.utils.disk_stream_util import free_module
+                if disk_index is not None:
+                    from auto_round.utils.disk_stream_util import free_module
 
-                free_module(module)
-            else:
-                module.to("cpu")
+                    free_module(module)
+                else:
+                    module.to("cpu")
             memory_monitor.update(device_list=major_device)
             # clear_memory(device_list=major_device) #slow
             # memory_monitor.log_summary()
@@ -1114,12 +1042,13 @@ def model_forward_low_gpu(
                     m.grad_mode = True
             materialized = False
             try:
-                if disk_index is not None:
-                    from auto_round.utils.disk_stream_util import materialize_module
+                with torch.no_grad():
+                    if disk_index is not None:
+                        from auto_round.utils.disk_stream_util import materialize_module
 
-                    materialize_module(block_module, block_name, disk_index, device=major_device)
-                    materialized = True
-                move_module_to_tuning_device(block_module, major_device=major_device)
+                        materialize_module(block_module, block_name, disk_index, device=major_device)
+                        materialized = True
+                    move_module_to_tuning_device(block_module, major_device=major_device)
 
                 block_module.eval()
                 block_output = block_module(*block_input_args, **block_input_kwargs)
@@ -1146,13 +1075,17 @@ def model_forward_low_gpu(
             finally:
                 for parameter in block_module.parameters():
                     parameter.grad = None
+                for buffer in block_module.buffers():
+                    if buffer is not None and buffer.grad is not None:
+                        buffer.grad = None
                 _clear_wrapper_score_caches(block_module)
-                if disk_index is not None and materialized:
-                    from auto_round.utils.disk_stream_util import free_module
+                with torch.no_grad():
+                    if disk_index is not None and materialized:
+                        from auto_round.utils.disk_stream_util import free_module
 
-                    free_module(block_module)
-                elif disk_index is None:
-                    block_module.to("cpu")
+                        free_module(block_module)
+                    elif disk_index is None:
+                        block_module.to("cpu")
 
             # clear_memory(device_list=major_device) # this one is very slow and seems does not affect max ram usage
             memory_monitor.update()
@@ -2851,7 +2784,13 @@ def _gen_layer_config(
                 nsamples=min(nsamples, 128),
             )
             logger.info("start to compute imatrix in AutoScheme")
-            cal_imatrix(model, dataloader, major_device, low_gpu_mem_usage=auto_scheme.low_gpu_mem_usage)
+            cal_imatrix(
+                model,
+                dataloader,
+                major_device,
+                low_gpu_mem_usage=auto_scheme.low_gpu_mem_usage,
+                disk_index=disk_index,
+            )
             memory_monitor.update()
             memory_monitor.log_summary()
             logger.info("finish calculating imatrix")

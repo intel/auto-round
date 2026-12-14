@@ -405,3 +405,45 @@ class TestBuildWeightMap:
         index_path.write_text(json.dumps({"weight_map": weight_map}))
 
         assert _build_weight_map(str(tmp_path)) == weight_map
+
+
+class TestCleanModeWrappedLayerClear:
+    def test_clear_strips_orig_layer_prefix_for_wrapped_modules(self, tmp_path):
+        """In clean mode, OffloadManager._clear must clear orig_layer.weight even when
+        the module is wrapped (exposing `<name>.orig_layer` instead of `<name>`)."""
+        from safetensors.torch import save_file
+
+        from auto_round.utils.offload import OffloadManager
+
+        class _Wrapper(nn.Module):
+            def __init__(self, orig_layer):
+                super().__init__()
+                self.orig_layer = orig_layer
+
+        class _Block(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj = _Wrapper(nn.Linear(4, 4, bias=False))
+
+        class _Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = nn.ModuleList([_Block()])
+
+        model = _Model()
+        save_file(
+            {"layers.0.proj.weight": model.layers[0].proj.orig_layer.weight.detach().clone()},
+            str(tmp_path / "model.safetensors"),
+        )
+
+        manager = OffloadManager(enabled=True, mode="clean", model_dir=str(tmp_path), cache_numel=True)
+        manager._model_ref = model
+        manager._clear(model.layers[0], block_name="layers.0")
+
+        assert model.layers[0].proj.orig_layer.weight.numel() == 0
+        assert model.layers[0].proj.orig_layer._cached_weight_numel == 16
+        assert manager._needs_loading(model.layers[0]) is True
+
+        manager.reload(model, "layers.0")
+        assert model.layers[0].proj.orig_layer.weight.numel() == 16
+        assert manager._needs_loading(model.layers[0]) is False
