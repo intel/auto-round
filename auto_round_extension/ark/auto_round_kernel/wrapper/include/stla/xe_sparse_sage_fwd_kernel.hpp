@@ -39,16 +39,15 @@
 #include "cutlass/kernel_hardware_info.hpp"
 
 #include "cute/util/type_traits.hpp"
-#include "flash_attention_v2/collective/fmha_fusion.hpp"
-#include "flash_attention_v2/collective/xe_fmha_fwd_epilogue.hpp"
-#include "flash_attention_v2/collective/xe_fmha_fwd_mainloop.hpp"
+#include "flash_attention_v2/utils/mha_varlen.hpp"
 #include "xe_sparse_sagev1_fwd_mainloop.hpp"
-#include "flash_attention_v2/kernel/xe_tile_scheduler.hpp"
 #include <type_traits>
 
 namespace cutlass::fmha::kernel {
 
 using namespace cute;
+
+namespace sparse_varlen = cutlass::mha;
 
 template <class T, class = void>
 struct has_canonical_nhd_k : std::false_type {};
@@ -64,7 +63,7 @@ struct has_sparse_q_block_size<T, std::void_t<decltype(std::declval<T&>().sparse
 
 template <bool IsVarLen_ = false>
 struct SparseSageProblemShape {
-  using SeqLenType = cute::conditional_t<IsVarLen_, cutlass::fmha::collective::VariableLength, int>;
+  using SeqLenType = cute::conditional_t<IsVarLen_, sparse_varlen::VariableLength, int>;
   int batch;
   int num_heads_q, num_heads_kv;
   SeqLenType seq_len_qo, seq_len_kv, seq_len_kv_cache;
@@ -75,8 +74,8 @@ template <class ProblemShape_, class CollectiveMainloop_, class CollectiveEpilog
 class XeSparseSageFwdKernel {
  public:
   using ProblemShape = ProblemShape_;
-  using VariableLength = cutlass::fmha::collective::VariableLength;
-  static constexpr bool is_var_len = cutlass::fmha::collective::is_variable_length_v<typename ProblemShape::SeqLenType>;
+  using VariableLength = sparse_varlen::VariableLength;
+  static constexpr bool is_var_len = sparse_varlen::is_variable_length_v<typename ProblemShape::SeqLenType>;
   using CollectiveMainloop = CollectiveMainloop_;
   using MainloopArguments = typename CollectiveMainloop::Arguments;
   using MainloopParams = typename CollectiveMainloop::Params;
@@ -169,7 +168,7 @@ class XeSparseSageFwdKernel {
   CUTLASS_DEVICE
   Shape<int, int, int> get_sequence_length_shape(ProblemShape const& problem_shape, int const& batch) {
     if constexpr (is_var_len) {
-      return cutlass::fmha::collective::apply_variable_length(
+      return sparse_varlen::apply_variable_length(
           Shape<VariableLength, VariableLength, VariableLength>{problem_shape.seq_len_qo, problem_shape.seq_len_kv,
                                                                 problem_shape.seq_len_kv_cache},
           batch);
