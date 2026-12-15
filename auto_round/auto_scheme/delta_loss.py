@@ -415,8 +415,8 @@ class AutoSchemeWrapperLinearForGGUFK(AutoSchemeWrapperLinear):
     """GGUF-K wrapper (no imatrix): scores a layer using the plain GGUF K-quant search.
 
     Inherits ``AutoSchemeWrapperLinear``'s lazy per-visit CPU score cache and
-    ``_ScoreLinear`` replay path so ``qdq_w`` is bounded to the active block
-    instead of holding a full-model buffer copy in host RAM.
+    ``_ScoreLinear`` replay path so ``qdq_w`` is bounded to the active block in
+    low-GPU block-replay mode instead of holding a full-model buffer copy from ``__init__``.
     """
 
 
@@ -498,9 +498,10 @@ def register_imatrix_hook(model):
 def cal_imatrix(model, dataloader, major_device, low_gpu_mem_usage, disk_index=None):
     """Accumulate an activation-based imatrix on every supported layer by running the
     calibration ``dataloader`` through ``model`` once (dispatches to the low-GPU-memory or
-    full-forward variant based on ``low_gpu_mem_usage``).
+    full-forward variant based on ``low_gpu_mem_usage``; always uses the block-streaming
+    variant when ``disk_index`` is set so meta-device blocks are materialized on demand).
     """
-    if low_gpu_mem_usage:
+    if low_gpu_mem_usage or disk_index is not None:
         cal_imatrix_low_gpu(model, dataloader, major_device, disk_index=disk_index)
     else:
         hooks = register_imatrix_hook(model)
@@ -527,6 +528,15 @@ def cal_imatrix_low_gpu(model, dataloader, major_device, disk_index=None):
                 from auto_round.utils.disk_stream_util import materialize_module
 
                 materialize_module(module, block_name, disk_index, device=major_device)
+                target_device = torch.device(major_device)
+                for buf_name in getattr(module, "_disk_stream_runtime_buffers", ()):
+                    parts = buf_name.split(".")
+                    parent = module
+                    for part in parts[:-1]:
+                        parent = getattr(parent, part)
+                    buf = parent._buffers.get(parts[-1])
+                    if buf is not None and buf.device.type != "meta" and buf.device != target_device:
+                        parent._buffers[parts[-1]] = buf.to(target_device)
             else:
                 module.to(major_device)
             return to_device(args, major_device), to_device(kwargs, major_device)
@@ -1537,6 +1547,8 @@ def get_score_for_scheme(
                 # works on leaf tensors.
                 m.qdq_w.detach_()
                 m.qdq_w = None
+            if hasattr(m, "_score_qdq_cpu"):
+                m._score_qdq_cpu = None
             if hasattr(m, "x_diff"):
                 m.x_diff = None
             if hasattr(m, "super_qdq_func"):
