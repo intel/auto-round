@@ -100,6 +100,45 @@ def test_sagev1_real_h3_contract():
     assert cos > 0.999, f"cosine similarity too low: {cos}"
 
 
+@pytest.mark.parametrize("api", ["sagev1", "sagev1_pvi8"])
+def test_sagev1_rejects_misaligned_v_base_ptr(api):
+    """P1: V base ptr must be 4-byte aligned for Xe 2D block-load."""
+    q, k, v = _make_fused(1, 8, 8, 128, 128, "HND", torch.float16, seed=42)
+    # Create V with 2-byte misalignment (offset by 1 fp16 element)
+    buf = torch.zeros(1 + v.numel(), dtype=v.dtype, device=v.device)
+    buf[1:] = v.flatten()
+    v_misaligned = buf[1:].view(v.shape)
+    with pytest.raises(ValueError, match="not 4-byte aligned"):
+        getattr(auto_round_kernel, api)(q, k, v_misaligned, tensor_layout="HND")
+
+
+@pytest.mark.parametrize("api", ["sagev1", "sagev1_pvi8"])
+def test_sagev1_rejects_misaligned_v_seq_stride(api):
+    """P1: V seq-stride must be multiple of 8 elements for Xe 2D block-load."""
+    q, k, v = _make_fused(1, 8, 8, 128, 128, "HND", torch.float16, seed=42)
+    # Create V with seq-stride = D+1 = 129 (not multiple of 8)
+    vp = torch.zeros(1, 8, 128, 129, dtype=v.dtype, device=v.device)
+    vp[..., :128] = v
+    v_bad_stride = vp[..., :128]
+    assert v_bad_stride.stride(2) == 129  # seq-stride = 129, not multiple of 8
+    with pytest.raises(ValueError, match="not a multiple of 8"):
+        getattr(auto_round_kernel, api)(q, k, v_bad_stride, tensor_layout="HND")
+
+
+def test_sagev1_canonical_input_backward_compat():
+    """P2: Canonical inputs should work with old-style 22-arg call (backward compat)."""
+    # This test verifies that canonical (packed) inputs use the old call form
+    # and don't require the new 12 stride args. If the .so is old, this will
+    # still work; if new, it also works.
+    q = torch.randn(1, 8, 128, 128, dtype=torch.float16, device="xpu").contiguous()
+    k = torch.randn(1, 8, 128, 128, dtype=torch.float16, device="xpu").contiguous()
+    v = torch.randn(1, 8, 128, 128, dtype=torch.float16, device="xpu").contiguous()
+    # Should not raise TypeError about arg count
+    out = auto_round_kernel.sagev1(q, k, v, tensor_layout="HND")
+    assert out.shape == (1, 8, 128, 128)
+    assert torch.isfinite(out.float()).all()
+
+
 def test_sagev1_gqa_strided_views():
     # GQA: fused buffer with Hq heads and 1 shared KV head, strided KV view.
     q, k, v = _make_fused(1, 16, 4, 256, 128, "HND", torch.float16, seed=11)

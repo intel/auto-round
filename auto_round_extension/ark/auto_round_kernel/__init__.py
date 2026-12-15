@@ -277,6 +277,56 @@ def _validate_canonical_strides(tensor: torch.Tensor, name: str, tensor_layout: 
         )
 
 
+_V_STRIDE_ELEM_ALIGN = 8  # Xe 2D block-load requires seq-stride in multiples of 8 elements
+_V_BASE_PTR_ALIGN_BYTES = 4  # Xe 2D block-load requires base address aligned to 4 bytes
+
+
+def _validate_v_strided_layout(tensor: torch.Tensor, tensor_layout: str) -> None:
+    """Validate that V's layout satisfies the Xe 2D block-load alignment constraints.
+
+    The PV-half kernel reads V directly via 2D block loads (not through the
+    quantization kernels like Q/K), which require:
+    - Base pointer aligned to 4 bytes
+    - Sequence stride to be a multiple of 8 elements (16 bytes for fp16/bf16)
+
+    These are hardware constraints of the Xe 2D block-load instructions used by
+    the SAGE attention kernel. Violations cause silent wrong results.
+    """
+    # Check base pointer alignment
+    base_addr = tensor.data_ptr()
+    if base_addr % _V_BASE_PTR_ALIGN_BYTES != 0:
+        raise ValueError(
+            f"V base pointer {base_addr:#x} is not {_V_BASE_PTR_ALIGN_BYTES}-byte aligned. "
+            f"The PV-half kernel uses Xe 2D block loads which require 4-byte alignment. "
+            f"Call V.contiguous() to fix this."
+        )
+
+    # Check sequence stride alignment
+    layout = _normalize_tensor_layout(tensor_layout)
+    if layout == "HND":
+        seq_stride = tensor.stride(2)  # stride along S dimension
+    else:  # NHD
+        seq_stride = tensor.stride(1)  # stride along S dimension
+
+    if seq_stride % _V_STRIDE_ELEM_ALIGN != 0:
+        raise ValueError(
+            f"V sequence stride {seq_stride} is not a multiple of {_V_STRIDE_ELEM_ALIGN} elements. "
+            f"The PV-half kernel uses Xe 2D block loads which require seq-stride alignment to "
+            f"{_V_STRIDE_ELEM_ALIGN} elements ({_V_STRIDE_ELEM_ALIGN * tensor.element_size()} bytes). "
+            f"Current alignment: {seq_stride % _V_STRIDE_ELEM_ALIGN} elements off. "
+            f"Call V.contiguous() to fix this."
+        )
+
+
+def _is_canonical_strided(tensor: torch.Tensor, tensor_layout: str) -> bool:
+    """Check if tensor has canonical (packed) strides for the given layout."""
+    try:
+        _validate_canonical_strides(tensor, "check", tensor_layout)
+        return True
+    except ValueError:
+        return False
+
+
 def _validate_attention_tensor(
     tensor: torch.Tensor,
     name: str,
@@ -1545,14 +1595,16 @@ def sagev1(
     lib = get_lib(query)
     stream = get_stream(query)
 
-    # Forward the real tensor strides instead of requiring canonical (packed) layouts:
-    # the strided quantization + attention kernels handle non-contiguous Q/K/V views
-    # (e.g. fused-QKV projections) directly, avoiding three BF16 staging copies.
-    # ``_validate_attention_geometry`` already enforces the invariants the kernels need:
-    # head-dim stride == 1 and all strides strictly positive.
-    q_stride_s, q_stride_d, q_stride_h, q_stride_b = _attention_strides_qko(query, tensor_layout)
-    k_stride_s, k_stride_d, k_stride_h, k_stride_b = _attention_strides_qko(key, tensor_layout)
-    v_stride_d, v_stride_s, v_stride_h, v_stride_b = _attention_strides_v(value, tensor_layout)
+    # Validate V layout for the PV-half kernel's Xe 2D block-load constraints
+    # (P1 fix: prevent silent wrong results from misaligned V).
+    _validate_v_strided_layout(value, tensor_layout)
+
+    # Check if any input is non-canonical (strided). If all are canonical, use the
+    # old 22-arg call form for backward compatibility with older .so builds (P2 fix).
+    q_canonical = _is_canonical_strided(query, tensor_layout)
+    k_canonical = _is_canonical_strided(key, tensor_layout)
+    v_canonical = _is_canonical_strided(value, tensor_layout)
+    all_canonical = q_canonical and k_canonical and v_canonical
 
     O = _empty_attention_output(
         B,
@@ -1567,42 +1619,76 @@ def sagev1(
     LSE = torch.empty(B, Hq, Sq, dtype=torch.float32, device=query.device) if return_lse else None
 
     layout_code = LAYOUT_HND if _normalize_tensor_layout(tensor_layout) == "HND" else LAYOUT_NHD
-    lib.sagev1(
-        stream,
-        query.data_ptr(),
-        key.data_ptr(),
-        value.data_ptr(),
-        O.data_ptr(),
-        attn_mask.data_ptr() if attn_mask is not None else 0,
-        quant_block_size,
-        cvt_dtype(query.dtype),
-        cvt_dtype(key.dtype),
-        cvt_dtype(value.dtype),
-        cvt_dtype(O.dtype),
-        B,
-        Hq,
-        Hkv,
-        Sq,
-        Skv,
-        D,
-        float(scale) if scale is not None else 1.0 / (D**0.5),
-        bool(is_causal),
-        layout_code,
-        bool(smooth_k),
-        LSE.data_ptr() if LSE is not None else 0,
-        q_stride_s,
-        q_stride_d,
-        q_stride_h,
-        q_stride_b,
-        k_stride_s,
-        k_stride_d,
-        k_stride_h,
-        k_stride_b,
-        v_stride_d,
-        v_stride_s,
-        v_stride_h,
-        v_stride_b,
-    )
+
+    if all_canonical:
+        # Canonical (packed) inputs: use old-style call without stride args.
+        lib.sagev1(
+            stream,
+            query.data_ptr(),
+            key.data_ptr(),
+            value.data_ptr(),
+            O.data_ptr(),
+            attn_mask.data_ptr() if attn_mask is not None else 0,
+            quant_block_size,
+            cvt_dtype(query.dtype),
+            cvt_dtype(key.dtype),
+            cvt_dtype(value.dtype),
+            cvt_dtype(O.dtype),
+            B,
+            Hq,
+            Hkv,
+            Sq,
+            Skv,
+            D,
+            float(scale) if scale is not None else 1.0 / (D**0.5),
+            bool(is_causal),
+            layout_code,
+            bool(smooth_k),
+            LSE.data_ptr() if LSE is not None else 0,
+        )
+    else:
+        # Non-canonical (strided) inputs: forward real tensor strides to enable
+        # zero-copy fused-QKV views. Requires .so built with stride support.
+        q_stride_s, q_stride_d, q_stride_h, q_stride_b = _attention_strides_qko(query, tensor_layout)
+        k_stride_s, k_stride_d, k_stride_h, k_stride_b = _attention_strides_qko(key, tensor_layout)
+        v_stride_d, v_stride_s, v_stride_h, v_stride_b = _attention_strides_v(value, tensor_layout)
+
+        lib.sagev1(
+            stream,
+            query.data_ptr(),
+            key.data_ptr(),
+            value.data_ptr(),
+            O.data_ptr(),
+            attn_mask.data_ptr() if attn_mask is not None else 0,
+            quant_block_size,
+            cvt_dtype(query.dtype),
+            cvt_dtype(key.dtype),
+            cvt_dtype(value.dtype),
+            cvt_dtype(O.dtype),
+            B,
+            Hq,
+            Hkv,
+            Sq,
+            Skv,
+            D,
+            float(scale) if scale is not None else 1.0 / (D**0.5),
+            bool(is_causal),
+            layout_code,
+            bool(smooth_k),
+            LSE.data_ptr() if LSE is not None else 0,
+            q_stride_s,
+            q_stride_d,
+            q_stride_h,
+            q_stride_b,
+            k_stride_s,
+            k_stride_d,
+            k_stride_h,
+            k_stride_b,
+            v_stride_d,
+            v_stride_s,
+            v_stride_h,
+            v_stride_b,
+        )
 
     if return_lse:
         # smooth_k subtracts mean(k) from K, so the kernel LSE is computed from
@@ -1669,11 +1755,15 @@ def sagev1_pvi8(
     lib = get_lib(query)
     stream = get_stream(query)
 
-    # See ``sagev1``: forward the real tensor strides so strided fused-QKV views are
-    # read directly by the strided quantization + attention kernels.
-    q_stride_s, q_stride_d, q_stride_h, q_stride_b = _attention_strides_qko(query, tensor_layout)
-    k_stride_s, k_stride_d, k_stride_h, k_stride_b = _attention_strides_qko(key, tensor_layout)
-    v_stride_d, v_stride_s, v_stride_h, v_stride_b = _attention_strides_v(value, tensor_layout)
+    # Validate V layout for the PV kernel's Xe 2D block-load constraints.
+    _validate_v_strided_layout(value, tensor_layout)
+
+    # Check if any input is non-canonical (strided). If all are canonical, use the
+    # old 22-arg call form for backward compatibility with older .so builds (P2 fix).
+    q_canonical = _is_canonical_strided(query, tensor_layout)
+    k_canonical = _is_canonical_strided(key, tensor_layout)
+    v_canonical = _is_canonical_strided(value, tensor_layout)
+    all_canonical = q_canonical and k_canonical and v_canonical
 
     O = _empty_attention_output(
         B,
@@ -1688,42 +1778,75 @@ def sagev1_pvi8(
     LSE = torch.empty(B, Hq, Sq, dtype=torch.float32, device=query.device) if return_lse else None
 
     layout_code = LAYOUT_HND if _normalize_tensor_layout(tensor_layout) == "HND" else LAYOUT_NHD
-    lib.sagev1_pvi8(
-        stream,
-        query.data_ptr(),
-        key.data_ptr(),
-        value.data_ptr(),
-        O.data_ptr(),
-        attn_mask.data_ptr() if attn_mask is not None else 0,
-        quant_block_size,
-        cvt_dtype(query.dtype),
-        cvt_dtype(key.dtype),
-        cvt_dtype(value.dtype),
-        cvt_dtype(O.dtype),
-        B,
-        Hq,
-        Hkv,
-        Sq,
-        Skv,
-        D,
-        float(scale) if scale is not None else 1.0 / (D**0.5),
-        bool(is_causal),
-        layout_code,
-        bool(smooth_k),
-        LSE.data_ptr() if LSE is not None else 0,
-        q_stride_s,
-        q_stride_d,
-        q_stride_h,
-        q_stride_b,
-        k_stride_s,
-        k_stride_d,
-        k_stride_h,
-        k_stride_b,
-        v_stride_d,
-        v_stride_s,
-        v_stride_h,
-        v_stride_b,
-    )
+
+    if all_canonical:
+        # Canonical (packed) inputs: use old-style call without stride args.
+        lib.sagev1_pvi8(
+            stream,
+            query.data_ptr(),
+            key.data_ptr(),
+            value.data_ptr(),
+            O.data_ptr(),
+            attn_mask.data_ptr() if attn_mask is not None else 0,
+            quant_block_size,
+            cvt_dtype(query.dtype),
+            cvt_dtype(key.dtype),
+            cvt_dtype(value.dtype),
+            cvt_dtype(O.dtype),
+            B,
+            Hq,
+            Hkv,
+            Sq,
+            Skv,
+            D,
+            float(scale) if scale is not None else 1.0 / (D**0.5),
+            bool(is_causal),
+            layout_code,
+            bool(smooth_k),
+            LSE.data_ptr() if LSE is not None else 0,
+        )
+    else:
+        # Non-canonical (strided) inputs: forward real tensor strides.
+        q_stride_s, q_stride_d, q_stride_h, q_stride_b = _attention_strides_qko(query, tensor_layout)
+        k_stride_s, k_stride_d, k_stride_h, k_stride_b = _attention_strides_qko(key, tensor_layout)
+        v_stride_d, v_stride_s, v_stride_h, v_stride_b = _attention_strides_v(value, tensor_layout)
+
+        lib.sagev1_pvi8(
+            stream,
+            query.data_ptr(),
+            key.data_ptr(),
+            value.data_ptr(),
+            O.data_ptr(),
+            attn_mask.data_ptr() if attn_mask is not None else 0,
+            quant_block_size,
+            cvt_dtype(query.dtype),
+            cvt_dtype(key.dtype),
+            cvt_dtype(value.dtype),
+            cvt_dtype(O.dtype),
+            B,
+            Hq,
+            Hkv,
+            Sq,
+            Skv,
+            D,
+            float(scale) if scale is not None else 1.0 / (D**0.5),
+            bool(is_causal),
+            layout_code,
+            bool(smooth_k),
+            LSE.data_ptr() if LSE is not None else 0,
+            q_stride_s,
+            q_stride_d,
+            q_stride_h,
+            q_stride_b,
+            k_stride_s,
+            k_stride_d,
+            k_stride_h,
+            k_stride_b,
+            v_stride_d,
+            v_stride_s,
+            v_stride_h,
+            v_stride_b,
+        )
 
     if return_lse:
         # smooth_k subtracts mean(k) from K, so the kernel LSE is computed from
