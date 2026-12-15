@@ -41,6 +41,12 @@ python -m pip install -r examples/math_code_data/requirements.txt
 python -m examples.math_code_data.build_dataset --nsamples 1024 --seqlen 2048 --output calibration.jsonl
 ```
 
+当前流程仅验证过 `transformers==4.51.3`；如果新版出现兼容性问题，请先安装该验证版本后重试：
+
+```shell
+python -m pip install "transformers==4.51.3"
+```
+
 `--seqlen` 指定对话渲染后的最少 token 数（默认 2,048）。
 构建器使用配方固定的 Qwen3 tokenizer 和对话模板做长度检查，不加载模型权重。
 可以用 `--tokenizer` 指定带兼容 Qwen3 对话模板的本地 tokenizer。
