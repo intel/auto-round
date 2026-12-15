@@ -643,8 +643,6 @@ void moe_prefill_s4_dpas_per_group_dispatch_policy(
         "moe_prefill_s4_dpas(per-group): K must be even (packed nibbles)");
   }
 
-  compat::set_default_queue(*q);
-
   using ElementA = cute_scalar_t<ScalarT>;
   const auto* activations_ca =
       reinterpret_cast<const ElementA*>(activations);
@@ -678,8 +676,6 @@ void moe_prefill_s4_dpas_per_group_dispatch(
     throw std::invalid_argument(
         "moe_prefill_s4_dpas(per-group): K must be even (packed nibbles)");
   }
-
-  compat::set_default_queue(*q);
 
   // Map the caller-facing SYCL native half/bfloat16 to the CUTLASS type CUTE
   // has DPAS-atom specializations for. See `cute_scalar` in the FP8 header.
@@ -787,8 +783,6 @@ void moe_decode_s4_dpas_per_group_dispatch(
     throw std::invalid_argument(
         "moe_decode_s4_dpas(per-group): K must be even (packed nibbles)");
   }
-
-  compat::set_default_queue(*q);
 
   using ElementA = cute_scalar_t<ScalarT>;
   const auto* activations_ca =

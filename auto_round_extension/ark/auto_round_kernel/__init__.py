@@ -1055,6 +1055,12 @@ def sdpa(
         LSE.data_ptr() if LSE is not None else 0,
     )
 
+    if is_causal and Sq > Skv:
+        masked_rows = Sq - Skv
+        O.narrow(2 if layout_code == LAYOUT_HND else 1, 0, masked_rows).zero_()
+        if LSE is not None:
+            LSE[..., :masked_rows].fill_(-torch.inf)
+
     if return_lse:
         return O, LSE
     return O

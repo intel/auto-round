@@ -143,7 +143,7 @@ def evaluate_accuracy(
 # Automatic choose local path or model name.
 def get_model_path(model_name: str) -> str:
     model_name = model_name.rstrip("/")
-    ut_path = f"/tf_dataset/auto_round/models/{model_name}"
+    ut_path = f"/data/auto_round/models/{model_name}"
     local_path = f"/models/{model_name.split('/')[-1]}"
     local_path_1 = f"/dataset/{model_name.split('/')[-1]}"
 
