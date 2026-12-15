@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+
 // SYCL MoE Prefill — S4 (sym) mixed-input DPAS Grouped GEMM (Variant B)
 // (Fork of `sycl_tla_moe_prefill_int_dpas.hpp` per-group mainloop)
 //
@@ -596,7 +599,7 @@ void MoEGEMMLauncher_s4(sycl::queue& stream, const ElementA* activations,
   using GmemTiledCopyB = typename policy::GmemTiledCopyB;
   using GmemTiledCopyD = typename policy::GmemTiledCopyD;
 
-  auto event = stream.submit([&](sycl::handler& cgh) {
+  stream.submit([&](sycl::handler& cgh) {
     sycl::local_accessor<int32_t, 1> local_mem(sycl::range<1>(1), cgh);
     cgh.parallel_for<DpasGemmS4Name<ElementA, ElementB, ElementS, ElementD,
                                     layoutA, layoutB, policy>>(
@@ -608,9 +611,6 @@ void MoEGEMMLauncher_s4(sycl::queue& stream, const ElementA* activations,
               atomic_buffer, local_mem);
         });
   });
-
-  EventManager::getInstance().addEvent(event);
-  event.wait();
 }
 
 // ---------------------------------------------------------------------------
@@ -642,8 +642,6 @@ void moe_prefill_s4_dpas_per_group_dispatch_policy(
     throw std::invalid_argument(
         "moe_prefill_s4_dpas(per-group): K must be even (packed nibbles)");
   }
-
-  compat::set_default_queue(*q);
 
   using ElementA = cute_scalar_t<ScalarT>;
   const auto* activations_ca =
@@ -678,8 +676,6 @@ void moe_prefill_s4_dpas_per_group_dispatch(
     throw std::invalid_argument(
         "moe_prefill_s4_dpas(per-group): K must be even (packed nibbles)");
   }
-
-  compat::set_default_queue(*q);
 
   // Map the caller-facing SYCL native half/bfloat16 to the CUTLASS type CUTE
   // has DPAS-atom specializations for. See `cute_scalar` in the FP8 header.
@@ -787,8 +783,6 @@ void moe_decode_s4_dpas_per_group_dispatch(
     throw std::invalid_argument(
         "moe_decode_s4_dpas(per-group): K must be even (packed nibbles)");
   }
-
-  compat::set_default_queue(*q);
 
   using ElementA = cute_scalar_t<ScalarT>;
   const auto* activations_ca =
