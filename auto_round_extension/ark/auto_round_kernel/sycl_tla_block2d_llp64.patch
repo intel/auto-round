@@ -1,0 +1,23 @@
+diff --git a/include/cute/util/xe_2d_payload.hpp b/include/cute/util/xe_2d_payload.hpp
+--- a/include/cute/util/xe_2d_payload.hpp
++++ b/include/cute/util/xe_2d_payload.hpp
+@@ -48,3 +48,3 @@
+ // 2D block payload intrinsics
+-SYCL_EXTERNAL extern "C" int* __builtin_IB_subgroup_createBlock2DAddressPayload(long base, int width_minus_one, int height_minus_one, int pitch_minus_one,
++SYCL_EXTERNAL extern "C" int* __builtin_IB_subgroup_createBlock2DAddressPayload(uint64_t base, int width_minus_one, int height_minus_one, int pitch_minus_one,
+                                                                                 int blockX, int blockY, int blockWidth, int blockHeight, int numBlocks);
+@@ -56,3 +56,3 @@
+ SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadBlockY(int* addrPayload, int blockY);
+-SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadBase(int* addrPayload, long base);
++SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadBase(int* addrPayload, uint64_t base);
+ SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_setBlock2DAddressPayloadWidth(int* addrPayload, int width_minus_one);
+@@ -73,3 +73,3 @@
+   return __builtin_IB_subgroup_createBlock2DAddressPayload(
+-      reinterpret_cast<long>(base), width_bytes - 1, height - 1, pitch_bytes - 1, x, y,
++      reinterpret_cast<uint64_t>(base), width_bytes - 1, height - 1, pitch_bytes - 1, x, y,
+       block_width, block_height, num_blocks);
+@@ -129,3 +129,3 @@
+ #ifdef __SYCL_DEVICE_ONLY__
+-  __builtin_IB_subgroup_setBlock2DAddressPayloadBase(p, reinterpret_cast<long>(base));
++  __builtin_IB_subgroup_setBlock2DAddressPayloadBase(p, reinterpret_cast<uint64_t>(base));
+ #endif
