@@ -274,6 +274,38 @@ def _expert_replay_safe(expert: nn.Module) -> bool:
     return True
 
 
+def _expert_mlp_eager(experts: nn.Module, expert: nn.Module, expert_input: torch.Tensor) -> torch.Tensor:
+    """``_expert_mlp`` with each WrapperLinear's quantisation functions uncompiled, for the checkpointed call.
+
+    Under ``enable_torch_compile`` the compiled weight / activation QDQ keeps one dynamo cache per code
+    object, shared by every wrapper; with each expert's own routed row count in it, the replay in backward
+    can select another compiled graph than its forward did and save tensors of other shapes
+    (``CheckpointError``). The eager callables (the ones the grouped path already uses for router-sized
+    tails) give forward and replay the same ops.
+    """
+    swapped = []
+    for name in ("gate_proj", "up_proj", "down_proj"):
+        proj = getattr(expert, name, None)
+        if proj is None or not getattr(proj, "enable_torch_compile", False):
+            continue
+        eager = {}
+        weight_eager = getattr(proj, "weight_quant_func_eager", None)
+        if weight_eager is not None:
+            eager["weight_quant_func"] = weight_eager
+        act = getattr(proj, "act_quant_func", None)
+        if act is not None:
+            eager["act_quant_func"] = getattr(act, "_torchdynamo_orig_callable", act)
+        swapped.append((proj, {key: proj.__dict__.get(key, getattr(proj, key)) for key in eager}))
+        for key, func in eager.items():
+            setattr(proj, key, func)
+    try:
+        return _expert_mlp(experts, expert, expert_input)
+    finally:
+        for proj, saved in swapped:
+            for key, func in saved.items():
+                setattr(proj, key, func)
+
+
 @_opaque_to_dynamo
 def linear_loop_experts_forward(
     self: nn.Module,
@@ -346,7 +378,7 @@ def linear_loop_experts_forward(
                 # backward instead: the same ops on the same inputs, the same gradients. Experts whose
                 # projections are not replay-safe keep their intermediates (_expert_replay_safe).
                 expert_out = torch.utils.checkpoint.checkpoint(
-                    _expert_mlp, self, expert, expert_input, use_reentrant=False
+                    _expert_mlp_eager, self, expert, expert_input, use_reentrant=False
                 )
             else:
                 expert_out = _expert_mlp(self, expert, expert_input)

@@ -397,7 +397,7 @@ def test_apply_custom_replacements_skips_linearized_moe_and_logs_reason(monkeypa
     assert any("skipped because linearize_moe" in msg for msg in messages)
 
 
-@pytest.mark.parametrize("wrap", ["plain", "weight", "weight_act_dynamic", "weight_act_static"])
+@pytest.mark.parametrize("wrap", ["plain", "weight", "weight_act_dynamic", "weight_act_static", "compiled"])
 @pytest.mark.parametrize("has_gate", [True, False])
 def test_linear_loop_expert_recompute_matches_saved_activations(monkeypatch, has_gate, wrap):
     """Recomputing each expert in backward gives the same output and gradients bit for bit.
@@ -405,7 +405,10 @@ def test_linear_loop_expert_recompute_matches_saved_activations(monkeypatch, has
     "plain" uses nn.Linear; the other cases wrap every projection in WrapperLinear as tuning does (weight
     quantisation with min/max tuning, plus dynamic or static activation quantisation), so a wrapper that
     starts updating state inside forward fails here: the recompute would see different state and the
-    gradients would part.
+    gradients would part. "compiled" is grouped dynamic activation quantisation with enable_torch_compile:
+    the checkpointed experts run the uncompiled QDQ (a replay through the shared compiled cache can pick
+    another graph than its forward and raise CheckpointError; TestAutoRoundFP.test_mxfp4_moe_ar hits that
+    on a real MoE), and the wrappers get their compiled QDQ back afterwards.
     """
     from auto_round.modeling.fused_moe.moe_experts_interface import linear_loop_experts_forward
     from auto_round.wrapper import WrapperLinear
@@ -440,7 +443,8 @@ def test_linear_loop_expert_recompute_matches_saved_activations(monkeypatch, has
                 layer.bits, layer.group_size, layer.sym, layer.data_type = 4, 8, True, "int"
                 layer.scale_dtype = torch.float32
                 layer.act_bits = 16 if wrap == "weight" else 8
-                layer.act_group_size, layer.act_sym, layer.act_data_type = -1, True, "int"
+                layer.act_group_size = 8 if wrap == "compiled" else -1
+                layer.act_sym, layer.act_data_type = True, "int"
                 layer.act_dynamic = wrap != "weight_act_static"
                 if wrap == "weight_act_static":
                     layer.act_max = torch.tensor([4.0])
@@ -448,9 +452,11 @@ def test_linear_loop_expert_recompute_matches_saved_activations(monkeypatch, has
                     layer,
                     enable_minmax_tuning=True,
                     enable_norm_bias_tuning=False,
-                    enable_torch_compile=False,
+                    enable_torch_compile=wrap == "compiled",
                     device="cpu",
                 )
+                if wrap == "compiled" and not hasattr(wrapped.act_quant_func, "_torchdynamo_orig_callable"):
+                    pytest.skip("torch.compile is not available here")
                 setattr(container, name, wrapped)
     hidden_states = torch.randn(num_tokens, hidden_dim, requires_grad=True)
     top_k_index = torch.randint(0, num_experts, (num_tokens, top_k))
@@ -487,6 +493,12 @@ def test_linear_loop_expert_recompute_matches_saved_activations(monkeypatch, has
     assert all(torch.equal(a, b) for a, b in zip(grads_saved, grads_recomputed))
     assert torch.equal(input_grad_saved, input_grad_recomputed)
     assert recomputed_calls, "every projection here is replay-safe: the experts must run under checkpoint"
+    if wrap == "compiled":
+        # the eager swap is undone: the wrappers keep their compiled QDQ for every other caller
+        assert all(
+            hasattr(getattr(module, str(i)).up_proj.act_quant_func, "_torchdynamo_orig_callable")
+            for i in range(num_experts)
+        )
 
 
 def test_linear_loop_expert_stateful_forward_is_not_recomputed(monkeypatch):
