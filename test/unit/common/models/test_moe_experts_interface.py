@@ -458,12 +458,18 @@ def test_linear_loop_expert_recompute_matches_saved_activations(monkeypatch, has
 
     results = {}
     recompute = torch.utils.checkpoint.checkpoint
+    recomputed_calls = []
+
+    def counted(fn, *args, **kwargs):
+        recomputed_calls.append(fn)
+        return recompute(fn, *args, **kwargs)
+
     for mode in ("saved", "recomputed"):
         if mode == "saved":
             # Reference: the same forward with activations kept for backward.
             monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", lambda fn, *args, **kwargs: fn(*args))
         else:
-            monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", recompute)
+            monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", counted)
         module.zero_grad(set_to_none=True)
         hidden_states.grad = None
         output = linear_loop_experts_forward(module, hidden_states, top_k_index, top_k_weights)
@@ -480,12 +486,14 @@ def test_linear_loop_expert_recompute_matches_saved_activations(monkeypatch, has
     assert len(grads_saved) == len(grads_recomputed) > 0
     assert all(torch.equal(a, b) for a, b in zip(grads_saved, grads_recomputed))
     assert torch.equal(input_grad_saved, input_grad_recomputed)
+    assert recomputed_calls, "every projection here is replay-safe: the experts must run under checkpoint"
 
 
-def test_linear_loop_expert_recompute_parts_on_stateful_forward(monkeypatch):
-    """The check above has teeth: a projection that refreshes state from the batch in forward (an amax
-    refreshed each call) makes the recomputed backward use different state, and its gradients part."""
-    from auto_round.modeling.fused_moe.moe_experts_interface import linear_loop_experts_forward
+def test_linear_loop_expert_stateful_forward_is_not_recomputed(monkeypatch):
+    """A projection that refreshes state from the batch in forward (an amax refreshed each call) would make
+    a recomputed backward use different state. Such an expert must keep its activations instead: no
+    checkpoint, and its gradients equal the reference that keeps every activation."""
+    from auto_round.modeling.fused_moe.moe_experts_interface import _expert_replay_safe, linear_loop_experts_forward
 
     num_experts, hidden_dim, intermediate_dim, num_tokens, top_k = 4, 16, 24, 40, 2
 
@@ -520,15 +528,45 @@ def test_linear_loop_expert_recompute_parts_on_stateful_forward(monkeypatch):
 
     grads = {}
     recompute = torch.utils.checkpoint.checkpoint
-    for mode in ("saved", "recomputed"):
+    calls = []
+
+    def counted(fn, *args, **kwargs):
+        calls.append(fn)
+        return recompute(fn, *args, **kwargs)
+
+    for mode in ("saved", "default"):
         torch.manual_seed(1)
         module = Experts()  # the same weights and starting state on both sides
+        assert not _expert_replay_safe(getattr(module, "0"))
         if mode == "saved":
             monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", lambda fn, *args, **kwargs: fn(*args))
         else:
-            monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", recompute)
+            monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", counted)
         linear_loop_experts_forward(module, hidden_states, top_k_index, top_k_weights).pow(2).sum().backward()
         grads[mode] = [p.grad.clone() for p in module.parameters() if p.grad is not None]
 
-    assert len(grads["saved"]) == len(grads["recomputed"]) > 0
-    assert not all(torch.equal(a, b) for a, b in zip(grads["saved"], grads["recomputed"]))
+    assert not calls
+    assert len(grads["saved"]) == len(grads["default"]) > 0
+    assert all(torch.equal(a, b) for a, b in zip(grads["saved"], grads["default"]))
+
+
+def test_expert_replay_safe_excludes_hooks_and_row_blocked_projections(monkeypatch):
+    """A forward hook would fire again in the replay, and a projection big enough for WrapperLinear's
+    row-blocked path sizes its windows from the free memory at call time, so the replay could save other
+    shapes: both keep their activations. A plain expert is replay-safe."""
+    import auto_round.wrapper as wrapper
+    from auto_round.modeling.fused_moe.moe_experts_interface import _expert_replay_safe
+
+    def expert():
+        e = nn.Module()
+        e.gate_proj = nn.Linear(16, 24, bias=False)
+        e.up_proj = nn.Linear(16, 24, bias=False)
+        e.down_proj = nn.Linear(24, 16, bias=False)
+        return e
+
+    assert _expert_replay_safe(expert())
+    hooked = expert()
+    hooked.up_proj.register_forward_hook(lambda module, args, output: None)
+    assert not _expert_replay_safe(hooked)
+    monkeypatch.setattr(wrapper, "_ROW_BLOCKED_WEIGHT_ELEMS", 16 * 24 - 1)
+    assert not _expert_replay_safe(expert())

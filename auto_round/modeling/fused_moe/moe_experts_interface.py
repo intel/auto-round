@@ -40,6 +40,7 @@ from auto_round.modeling.fused_moe.fusion_spec import build_standard_moe_fusion_
 from auto_round.modeling.fused_moe.grouped_experts import (
     GROUPED_LINEAR_IMPL,
     GROUPED_LINEAR_SLICED_IMPL,
+    _projection_is_supported,
     grouped_linear_experts_forward,
 )
 from auto_round.modeling.fused_moe.utils import (
@@ -231,9 +232,10 @@ def _expert_mlp(experts: nn.Module, expert: nn.Module, expert_input: torch.Tenso
     the projection while tuning, keeps no such state: weight and dynamic activation scales are computed
     from the tuned parameters and the current input; a static activation's act_max is collected by the
     calibration hooks before tuning and only read here; its in-place clamp_ of act_min_scale /
-    act_max_scale gives the same values on the second call. The tests run the recompute through
-    WrapperLinear and through a deliberately stateful projection, so a wrapper that starts updating state
-    in forward fails them. The cast back to the hidden-states dtype stays outside, in the caller.
+    act_max_scale gives the same values on the second call. Only experts that pass _expert_replay_safe
+    run under checkpoint; the tests run the recompute through WrapperLinear and check that a stateful
+    projection keeps the reference gradients by not being recomputed. The cast back to the hidden-states
+    dtype stays outside, in the caller.
     """
     up_out = expert.up_proj(expert_input)
     if hasattr(expert, "gate_proj"):
@@ -245,6 +247,31 @@ def _expert_mlp(experts: nn.Module, expert: nn.Module, expert_input: torch.Tenso
     else:
         gated_out = experts.act_fn(up_out)
     return expert.down_proj(gated_out)
+
+
+def _expert_replay_safe(expert: nn.Module) -> bool:
+    """Whether ``_expert_mlp`` may run under checkpoint for this expert: recomputed in backward, it must
+    give the same values as in forward.
+
+    Each projection must pass the grouped path's ``_projection_is_supported`` (a standard Linear or
+    WrapperLinear forward, no hooks beyond accelerate's alignment ones, a plain Linear inside): the same
+    reasons that path keeps a projection on its own forward make a replay unsafe (a hook would fire twice,
+    a custom forward may update state). Activation quantisation need not be row-independent here: the
+    replay sees the same rows as the forward. A projection large enough
+    for WrapperLinear's row-blocked path is excluded too: its windows follow the free accelerator memory at
+    call time, so the replay could save tensors of other shapes than the forward did.
+    """
+    from auto_round.wrapper import _ROW_BLOCKED_WEIGHT_ELEMS
+
+    names = ("gate_proj", "up_proj", "down_proj") if hasattr(expert, "gate_proj") else ("up_proj", "down_proj")
+    for name in names:
+        proj = getattr(expert, name)
+        if not _projection_is_supported(proj, row_independent_act=False):
+            return False
+        weight = getattr(getattr(proj, "orig_layer", proj), "weight", None)
+        if weight is not None and weight.numel() > _ROW_BLOCKED_WEIGHT_ELEMS:
+            return False
+    return True
 
 
 @_opaque_to_dynamo
@@ -313,10 +340,11 @@ def linear_loop_experts_forward(
 
             # Get this expert's container with its projection layers
             expert = getattr(self, str(expert_idx))
-            if torch.is_grad_enabled():
+            if torch.is_grad_enabled() and _expert_replay_safe(expert):
                 # Tuning: keeping every routed expert's fake-quantised weights (fp32, weight-sized) alive
                 # until backward costs tens of GiB with hundreds of experts. Recompute each expert in
-                # backward instead: the same ops on the same inputs, the same gradients.
+                # backward instead: the same ops on the same inputs, the same gradients. Experts whose
+                # projections are not replay-safe keep their intermediates (_expert_replay_safe).
                 expert_out = torch.utils.checkpoint.checkpoint(
                     _expert_mlp, self, expert, expert_input, use_reentrant=False
                 )
