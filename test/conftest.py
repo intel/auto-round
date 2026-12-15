@@ -35,6 +35,33 @@ except ImportError:
     pass
 
 
+def _register_fuzz_profiles():
+    """Register Hypothesis profiles used by the ``*_fuzz`` test folders.
+
+    ``ci`` (default) is small and derandomized so PR CI stays fast and reproducible;
+    ``deep`` explores randomly with many more examples for local/nightly bug hunting.
+    Select with ``AR_FUZZ_PROFILE=ci|deep`` (or ``--hypothesis-profile``) and override
+    the example budget with ``AR_FUZZ_MAX_EXAMPLES``.
+    """
+    try:
+        from hypothesis import HealthCheck, settings
+    except ImportError:
+        return
+
+    max_examples = os.environ.get("AR_FUZZ_MAX_EXAMPLES")
+    common = dict(
+        deadline=None,
+        print_blob=True,
+        suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
+    )
+    settings.register_profile("ci", max_examples=int(max_examples or 25), derandomize=True, database=None, **common)
+    settings.register_profile("deep", max_examples=int(max_examples or 500), **common)
+    settings.load_profile(os.environ.get("AR_FUZZ_PROFILE", "ci"))
+
+
+_register_fuzz_profiles()
+
+
 ### HPU related configuration, usage: `pytest --mode=compile/lazy``
 def pytest_addoption(parser):
     parser.addoption(
@@ -45,17 +72,34 @@ def pytest_addoption(parser):
     )
 
 
+@pytest.fixture(autouse=True)
+def reset_context_singletons():
+    """Clear the process-wide context singletons between tests.
+
+    Contexts live for the whole process, so a test that runs a real
+    quantization leaves one behind and changes what later tests observe. For
+    example ``is_immediate_saving_mode()`` consults ``CompressContext`` first,
+    so a leaked context makes it report an ordinary model as immediately
+    saved, and ``test_export_utils.py`` fails only when it runs after
+    ``test_generation.py``.
+    """
+    yield
+
+    from auto_round.compressors.shard_writer import ShardWriter
+    from auto_round.context.compress import CompressContext
+    from auto_round.context.model import ModelContext
+
+    for context in (CompressContext, ModelContext):
+        context.reset_context()
+    ShardWriter.reset()
+
+
 backup_env = pytest.StashKey[Mapping]()
 
 
 def pytest_configure(config):
     pytest.mode = config.getoption("--mode")
     assert pytest.mode.lower() in ["lazy", "compile"]
-
-    config.addinivalue_line(
-        "markers",
-        "enable_torch_compile: allow this test to use real torch.compile instead of the default no-op patch",
-    )
 
     config.stash[backup_env] = os.environ
 
@@ -107,20 +151,3 @@ def _warmup_triton_cuda_driver():
         triton.runtime.driver.active.get_current_target()
     except Exception:
         pass
-
-
-@pytest.fixture(autouse=True)
-def disable_torch_compile_by_default(request, monkeypatch):
-    """Use a no-op torch.compile by default to reduce test overhead and flakiness.
-
-    Mark tests with ``@pytest.mark.enable_torch_compile`` to opt in to real torch.compile.
-    """
-    if request.node.get_closest_marker("enable_torch_compile"):
-        return
-
-    try:
-        import torch
-    except Exception:
-        return
-
-    monkeypatch.setattr(torch, "compile", lambda function, *args, **kwargs: function, raising=False)

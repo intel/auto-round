@@ -4,6 +4,7 @@
 bitsandbytes
 einops
 gptqmodel
+tokenicer<=0.0.28  # Remove after a released gptqmodel version no longer requires the legacy Tokenicer export.
 lm-eval>=0.4.2,<0.5
 optimum
 pandas

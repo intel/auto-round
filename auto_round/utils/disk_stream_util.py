@@ -823,7 +823,7 @@ def _auto_config_for_dir(checkpoint_dir: str):
     try:
         from transformers import AutoConfig
 
-        return AutoConfig.from_pretrained(checkpoint_dir, trust_remote_code=True, local_files_only=True)
+        return AutoConfig.from_pretrained(checkpoint_dir, trust_remote_code=False, local_files_only=True)
     except Exception as exc:  # pragma: no cover - config-less ops still work
         logger.debug("could not load config for converter ops from %s: %s", checkpoint_dir, exc)
         return None
@@ -1058,7 +1058,16 @@ def materialize_module(module: nn.Module, module_name: str, index: SafetensorsIn
 
 def free_module(module: nn.Module) -> None:
     """Release a module's real tensors back to the meta device, freeing memory."""
+    from auto_round.wrapper import WrapperLinear
+
+    wrapper_prefixes = [
+        f"{name}." if name else "" for name, child in module.named_modules() if isinstance(child, WrapperLinear)
+    ]
     for name, tensor in list(module.named_parameters()) + list(module.named_buffers()):
+        if any(
+            name.startswith(prefix) and not name[len(prefix) :].startswith("orig_layer.") for prefix in wrapper_prefixes
+        ):
+            continue
         if str(tensor.device) == "meta":
             continue
         set_module_tensor_to_device(module, name, "meta")
@@ -1131,7 +1140,7 @@ def unfuse_meta_moe_(model: nn.Module) -> list[str]:
     return unfused
 
 
-def build_meta_model(model_name: str, trust_remote_code: bool = True, unfuse_moe: bool = True):
+def build_meta_model(model_name: str, trust_remote_code: bool = False, unfuse_moe: bool = True):
     """Build a meta-device model skeleton (~0 RAM) plus its tokenizer and a
     SafetensorsIndex for on-demand materialization, instead of AutoRound's own
     ``llm_load_model(model_name, device_map="cpu")`` which fully materializes the

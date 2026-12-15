@@ -452,6 +452,46 @@ class TestApplyChatTemplateToSamples:
         assert all(m["role"] != "system" for m in msgs_arg)
 
 
+def _bos_chat_tokenizer():
+    """A tiny fast tokenizer that adds BOS itself and whose chat template also renders BOS (like Llama 3)."""
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import PreTrainedTokenizerFast
+
+    vocab = {"<unk>": 0, "<bos>": 1, "<eos>": 2, "user:": 3, "assistant:": 4, "hello": 5, "p1": 6, "s1": 7}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    backend.post_processor = processors.TemplateProcessing(single="<bos> $A", special_tokens=[("<bos>", 1)])
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, bos_token="<bos>", eos_token="<eos>", unk_token="<unk>"
+    )
+    tokenizer.chat_template = (
+        "{{ bos_token }}{% for m in messages %}{{ ' ' + m['role'] + ': ' + m['content'] }}{% endfor %}"
+    )
+    return tokenizer
+
+
+class TestChatTemplateSingleBos:
+    """Rendered chat text already starts with BOS; tokenizing it must not prepend a second one."""
+
+    def test_apply_chat_template_to_samples(self):
+        from auto_round.calib_dataset import apply_chat_template_to_samples
+
+        tokenizer = _bos_chat_tokenizer()
+        result = apply_chat_template_to_samples(["hello"], tokenizer, seqlen=16)
+        assert result["input_ids"][0] == [1, 3, 5]
+
+    def test_competition_math_with_chat_template(self, monkeypatch):
+        import auto_round.calib_dataset as calib_dataset
+
+        rows = Dataset.from_dict({"problem": ["p1"], "solution": ["s1"]})
+        monkeypatch.setattr(calib_dataset, "load_dataset", lambda *a, **k: rows)
+        tokenizer = _bos_chat_tokenizer()
+        dataset = calib_dataset.get_competition_math_dataset(
+            tokenizer, seqlen=4, split="train", apply_chat_template=True, nsamples=1
+        )
+        assert dataset[0]["input_ids"][:4] == [1, 3, 6, 4]
+
+
 # ---------------------------------------------------------------------------
 # _get_dataset_impl
 # ---------------------------------------------------------------------------
@@ -650,3 +690,39 @@ class TestMixedDatasetSampleAllocation:
 
         assert len(dataset) == 20
         assert self._count_by_source(dataset) == {1: 4, 2: 8, 3: 8}
+
+
+# ---------------------------------------------------------------------------
+# get_opencode_instruct_dataset packing
+# ---------------------------------------------------------------------------
+class TestOpenCodeInstructPacking:
+    def test_every_packed_row_is_seqlen_long(self, monkeypatch):
+        import auto_round.calib_dataset as cd
+
+        bos, eos, seqlen = 1, 2, 16
+        rows = [{"input": f"q{i}", "output": f"a{i}"} for i in range(8)]
+
+        class _Stream:
+            def shuffle(self, seed):
+                return self
+
+            def take(self, n):
+                return rows[:n]
+
+        def fake_tokenizer_function(examples):
+            # every sample: BOS + 6 content ids + EOS
+            input_ids = [[bos] + list(range(10 + 10 * i, 16 + 10 * i)) + [eos] for i in range(len(examples["text"]))]
+            return {"input_ids": input_ids, "attention_mask": [[1] * len(ids) for ids in input_ids]}
+
+        tokenizer = types.SimpleNamespace(bos_token_id=bos, eos_token_id=eos)
+        monkeypatch.setattr(cd, "load_dataset", lambda *args, **kwargs: _Stream())
+        monkeypatch.setattr(cd, "get_tokenizer_function", lambda *args, **kwargs: fake_tokenizer_function)
+
+        dataset = cd.get_opencode_instruct_dataset(tokenizer, seqlen, nsamples=8)
+
+        # 8 samples x 6 content ids = 48, each row holds BOS + 14 ids + EOS -> 3 full rows
+        assert len(dataset) == 3
+        for row in dataset:
+            assert len(row["input_ids"]) == seqlen
+            assert len(row["attention_mask"]) == seqlen
+            assert row["input_ids"][0] == bos and row["input_ids"][-1] == eos

@@ -263,23 +263,36 @@ class TestResolveModelDir:
             result = _resolve_model_dir(str(tmp_path / "missing"))
             assert result == str(tmp_path / "missing")
 
-    def test_revision_resolves_partial_snapshot_from_cached_weight_index(self, tmp_path):
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            "model.safetensors.index.json",
+            "diffusion_pytorch_model.safetensors.index.json",
+            "diffusion_pytorch_model.safetensors",
+            "diffusion_pytorch_model.bin.index.json",
+            "diffusion_pytorch_model.bin",
+        ],
+    )
+    def test_revision_resolves_partial_snapshot_from_cached_weight_index(self, tmp_path, filename):
         """A usable weight snapshot need not contain every repository file."""
         from auto_round.utils.offload import _resolve_model_dir
 
         snapshot = tmp_path / "snapshots" / "commit"
-        index_path = snapshot / "model.safetensors.index.json"
+        index_path = snapshot / filename
         index_path.parent.mkdir(parents=True)
         index_path.write_text('{"weight_map": {}}')
         incomplete = RuntimeError("snapshot is missing README.md")
         with (
-            patch("huggingface_hub.try_to_load_from_cache", return_value=str(index_path)) as cached,
+            patch(
+                "huggingface_hub.try_to_load_from_cache",
+                side_effect=lambda repo, name, revision: str(index_path) if name == filename else None,
+            ) as cached,
             patch("huggingface_hub.snapshot_download", side_effect=incomplete) as download,
         ):
             resolved = _resolve_model_dir("org/model", revision="commit")
 
         assert resolved == str(snapshot)
-        cached.assert_called_once_with("org/model", "model.safetensors.index.json", revision="commit")
+        cached.assert_any_call("org/model", filename, revision="commit")
         download.assert_not_called()
 
     def test_offload_manager_resolves_model_id_once(self, tmp_path):
@@ -314,6 +327,27 @@ class TestResolveModelDir:
 
         load_block.assert_called_once_with(str(component_dir), "0", model[0])
 
+    @pytest.mark.parametrize("component", ["unet", "transformer", "transformer_2"])
+    def test_diffusion_component_clear_and_reload(self, tmp_path, component):
+        from safetensors.torch import save_file
+
+        from auto_round.utils.offload import OffloadManager
+
+        component_dir = tmp_path / component
+        component_dir.mkdir()
+        model = nn.Sequential(nn.Linear(2, 2))
+        model._autoround_checkpoint_subfolder = component
+        expected = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+        save_file(expected, str(component_dir / "diffusion_pytorch_model.safetensors"))
+        model[0].register_parameter("calib_scale", nn.Parameter(torch.ones(1)))
+        manager = OffloadManager(mode="clean", model_dir=str(tmp_path))
+        manager.offload(model, "0")
+        assert model[0].weight.numel() == model[0].bias.numel() == 0
+        assert model[0].calib_scale.numel() == 1
+        manager.reload(model, "0")
+        for name, tensor in expected.items():
+            torch.testing.assert_close(model.state_dict()[name], tensor)
+
     def test_offload_manager_does_not_eagerly_resolve_without_revision(self):
         """Revision-less and non-Hugging Face sources retain the legacy lazy path."""
         from auto_round.utils.offload import OffloadManager
@@ -340,6 +374,29 @@ class TestResolveModelDir:
 
 
 class TestBuildWeightMap:
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            "model.safetensors",
+            "diffusion_pytorch_model.safetensors",
+            "pytorch_model.bin",
+            "diffusion_pytorch_model.bin",
+        ],
+    )
+    def test_single_checkpoint(self, tmp_path, filename):
+        from safetensors.torch import save_file
+
+        from auto_round.utils.offload import _build_weight_map
+
+        state_dict = {"blocks.0.weight": torch.ones(2, 2)}
+        checkpoint = tmp_path / filename
+        if filename.endswith(".safetensors"):
+            save_file(state_dict, str(checkpoint))
+        else:
+            torch.save(state_dict, checkpoint)
+
+        assert _build_weight_map(str(tmp_path)) == {"blocks.0.weight": filename}
+
     def test_custom_diffusers_safetensors_index(self, tmp_path):
         from auto_round.utils.offload import _build_weight_map
 
@@ -348,3 +405,173 @@ class TestBuildWeightMap:
         index_path.write_text(json.dumps({"weight_map": weight_map}))
 
         assert _build_weight_map(str(tmp_path)) == weight_map
+
+
+class TestOffloadQuantExtraAttrsAndCustomDir:
+    def test_offload_and_reload_preserves_extra_quant_tensor_attrs(self, tmp_path):
+        from auto_round.utils.offload import OffloadManager
+
+        class TinyBlock(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.q_proj = nn.Linear(8, 8, bias=False)
+
+        class TinyModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed_tokens = nn.Embedding(16, 8)
+                self.layers = nn.ModuleList([TinyBlock()])
+
+        model = TinyModel()
+        orig_q_weight = model.layers[0].q_proj.weight.detach().clone()
+        orig_emb_weight = model.embed_tokens.weight.detach().clone()
+
+        # Attach GGUF / quantization attributes via plain setattr (not buffers)
+        q_proj = model.layers[0].q_proj
+        q_proj.scale = torch.linspace(0.1, 0.8, 8, dtype=torch.float32).reshape(8, 1)
+        q_proj.zp = torch.zeros(8, 1, dtype=torch.float32)
+        q_proj.w_d_scale = torch.tensor([[0.5]], dtype=torch.float32)
+        q_proj.w_d_wmin = torch.tensor([[0.25]], dtype=torch.float32)
+        q_proj.w_wmin = torch.full((8, 1), -0.1, dtype=torch.float32)
+        q_proj.imatrix = torch.arange(8, dtype=torch.float32)
+        model.embed_tokens.scale = torch.ones(16, 1, dtype=torch.float32) * 0.2
+
+        staging_dir = tmp_path / "custom_staging"
+        mgr = OffloadManager(mode="offload", offload_dir=str(staging_dir))
+        mgr.offload(model, "layers.0")
+        mgr.offload(model, "embed_tokens")
+
+        assert (staging_dir / "layers_0.safetensors").is_file()
+        assert (staging_dir / "embed_tokens.safetensors").is_file()
+        assert q_proj.weight.numel() == 0
+        assert q_proj.scale is None
+        assert q_proj.w_d_scale is None
+        assert q_proj.imatrix is None
+        assert model.embed_tokens.scale is None
+
+        mgr.reload(model, "layers.0")
+        mgr.reload(model, "embed_tokens")
+
+        torch.testing.assert_close(q_proj.weight, orig_q_weight)
+        torch.testing.assert_close(model.embed_tokens.weight, orig_emb_weight)
+        torch.testing.assert_close(q_proj.scale, torch.linspace(0.1, 0.8, 8).reshape(8, 1))
+        torch.testing.assert_close(q_proj.zp, torch.zeros(8, 1))
+        torch.testing.assert_close(q_proj.w_d_scale, torch.tensor([[0.5]]))
+        torch.testing.assert_close(q_proj.w_d_wmin, torch.tensor([[0.25]]))
+        torch.testing.assert_close(q_proj.w_wmin, torch.full((8, 1), -0.1))
+        torch.testing.assert_close(q_proj.imatrix, torch.arange(8, dtype=torch.float32))
+        torch.testing.assert_close(model.embed_tokens.scale, torch.ones(16, 1) * 0.2)
+
+    def test_gc_does_not_delete_resume_offload_files(self, tmp_path, monkeypatch):
+        import gc
+
+        from auto_round import envs
+        from auto_round.utils.offload import OffloadManager
+
+        monkeypatch.setenv("AR_WORK_SPACE", str(tmp_path / "ws"))
+        monkeypatch.setenv("AR_RESUME_DIR", str(tmp_path / "resume"))
+
+        model = nn.Sequential(nn.Linear(4, 4))
+        mgr = OffloadManager(mode="offload", offload_dir_prefix="compressor")
+        mgr.offload(model, "0")
+        saved_file = tmp_path / "ws" / "offload" / "compressor_resume" / "0.safetensors"
+        assert saved_file.is_file()
+
+        # Simulate crash unwind / GC of the first process's OffloadManager
+        del mgr
+        gc.collect()
+        assert saved_file.is_file(), "__del__ must not wipe resume offload files needed by the next process"
+
+        # A fresh process's OffloadManager can discover, reload, and explicitly clean up
+        mgr2 = OffloadManager(mode="offload", offload_dir_prefix="compressor")
+        mgr2.reload(model, "0")
+        assert model[0].weight.numel() == 16
+        mgr2.cleanup()
+        assert not saved_file.exists()
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA device")
+    def test_load_state_dict_moves_extra_attrs_to_target_parameter_device(self):
+        from auto_round.utils.offload import _EXTRA_ATTR_KEY_PREFIX, _load_state_dict_into_module
+
+        layer = nn.Linear(4, 4, bias=False).to("cuda:0")
+        sd = {
+            "weight": torch.ones(4, 4, device="cpu"),
+            f"{_EXTRA_ATTR_KEY_PREFIX}scale": torch.full((4, 1), 0.5, device="cpu"),
+            f"{_EXTRA_ATTR_KEY_PREFIX}imatrix": torch.arange(4, dtype=torch.float32, device="cpu"),
+        }
+        _load_state_dict_into_module(sd, layer)
+        assert layer.weight.device.type == "cuda"
+        assert layer.scale.device == layer.weight.device
+        assert layer.imatrix.device == layer.weight.device
+
+    def test_offload_handles_wrapped_orig_layer_and_shared_extra_tensors(self, tmp_path):
+        from auto_round.utils.offload import OffloadManager
+
+        class DummyWrapper(nn.Module):
+            def __init__(self, orig_layer: nn.Module):
+                super().__init__()
+                self.orig_layer = orig_layer
+
+        class WrappedBlock(nn.Module):
+            def __init__(self):
+                super().__init__()
+                q = nn.Linear(4, 4, bias=False)
+                k = nn.Linear(4, 4, bias=False)
+                shared_act_max = torch.tensor([1.25], dtype=torch.float32)
+                q.scale = torch.full((4, 1), 0.5, dtype=torch.float32)
+                k.scale = torch.full((4, 1), 0.25, dtype=torch.float32)
+                q.act_max = shared_act_max
+                k.act_max = shared_act_max
+                self.q_proj = DummyWrapper(q)
+                self.k_proj = DummyWrapper(k)
+
+        model = nn.ModuleDict({"block": WrappedBlock()})
+        mgr = OffloadManager(mode="offload", offload_dir=str(tmp_path / "wrapped_staging"))
+        mgr.offload(model, "block")
+
+        assert model["block"].q_proj.orig_layer.weight.numel() == 0
+        assert model["block"].q_proj.orig_layer.scale is None
+        assert model["block"].k_proj.orig_layer.act_max is None
+
+        mgr.reload(model, "block")
+        torch.testing.assert_close(model["block"].q_proj.orig_layer.scale, torch.full((4, 1), 0.5))
+        torch.testing.assert_close(model["block"].k_proj.orig_layer.scale, torch.full((4, 1), 0.25))
+        torch.testing.assert_close(model["block"].q_proj.orig_layer.act_max, torch.tensor([1.25]))
+        torch.testing.assert_close(model["block"].k_proj.orig_layer.act_max, torch.tensor([1.25]))
+
+    def test_bind_resume_blocks_discards_stale_files_across_signatures(self, tmp_path, monkeypatch):
+        from safetensors.torch import save_file
+
+        from auto_round.utils.offload import OffloadManager
+
+        monkeypatch.setenv("AR_WORK_SPACE", str(tmp_path / "ws"))
+        monkeypatch.setenv("AR_RESUME_DIR", str(tmp_path / "resume"))
+
+        model_dir = tmp_path / "base_ckpt"
+        model_dir.mkdir()
+        fp_weight = torch.full((4, 4), 3.0)
+        save_file({"0.weight": fp_weight}, str(model_dir / "model.safetensors"))
+
+        # Run 1 (signature "sig_a") offloads quantized weights (all 9.0) and crashes
+        m1 = nn.Sequential(nn.Linear(4, 4, bias=False))
+        m1[0].weight.data.fill_(9.0)
+        mgr1 = OffloadManager(mode="offload", model_dir=str(model_dir), offload_dir_prefix="compressor")
+        mgr1.bind_resume_blocks("sig_a", set())
+        mgr1.offload(m1, "0")
+        saved_file = tmp_path / "ws" / "offload" / "compressor_resume" / "0.safetensors"
+        assert saved_file.is_file()
+
+        # Run 2 with matching signature adopts block "0"
+        mgr_same = OffloadManager(mode="offload", model_dir=str(model_dir), offload_dir_prefix="compressor")
+        assert mgr_same.bind_resume_blocks("sig_a", {"0"}) == {"0"}
+        assert saved_file.is_file()
+
+        # Run 3 with a DIFFERENT signature ("sig_b") must discard stale "sig_a" files
+        # and reload clean FP weights (3.0) from model_dir rather than stale 9.0 weights.
+        m3 = nn.Sequential(nn.Linear(4, 4, bias=False))
+        m3[0].weight = nn.Parameter(torch.empty(0))
+        mgr_diff = OffloadManager(mode="offload", model_dir=str(model_dir), offload_dir_prefix="compressor")
+        assert mgr_diff.bind_resume_blocks("sig_b", set()) == set()
+        assert not saved_file.exists()
+        mgr_diff.reload(m3, "0")
+        torch.testing.assert_close(m3[0].weight, fp_weight)

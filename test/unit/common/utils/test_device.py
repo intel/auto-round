@@ -1400,6 +1400,91 @@ class TestMemoryMonitor:
         # peak_ram should always be > 0 once any process has memory.
         assert isinstance(m.peak_ram, float)
 
+    @staticmethod
+    def _spawn_tree(alloc_mb=0):
+        """Spawn child -> grandchild from a worker thread; return (child, grandchild pid).
+
+        Linux lists children per spawning thread (``/proc/<pid>/task/<tid>/children``),
+        so launching from a non-main thread checks that every task is walked. The
+        grandchild holds ``alloc_mb`` of resident memory.
+        """
+        import subprocess
+        import threading
+
+        grandchild = f"import time; buf = b'x' * ({alloc_mb} << 20); print(flush=True); time.sleep(120)"
+        child = (
+            "import subprocess, sys, time\n"
+            f"p = subprocess.Popen([sys.executable, '-c', {grandchild!r}], stdout=subprocess.PIPE)\n"
+            "p.stdout.readline()\n"
+            "print(p.pid, flush=True)\n"
+            "time.sleep(120)\n"
+        )
+        procs = []
+        t = threading.Thread(
+            target=lambda: procs.append(
+                subprocess.Popen([sys.executable, "-c", child], stdout=subprocess.PIPE, text=True)
+            )
+        )
+        t.start()
+        t.join()
+        proc = procs[0]
+        return proc, int(proc.stdout.readline())
+
+    @staticmethod
+    def _kill_tree(proc, grandchild_pid):
+        import psutil
+
+        for pid in (grandchild_pid, proc.pid):
+            try:
+                psutil.Process(pid).kill()
+            except psutil.Error:
+                pass
+        proc.wait(timeout=30)
+
+    @pytest.mark.skipif(
+        not os.path.exists(f"/proc/{os.getpid()}/task/{os.getpid()}/children"),
+        reason="needs Linux /proc/<pid>/task/<tid>/children",
+    )
+    def test_proc_descendants_nested_and_thread_spawned(self):
+        import psutil
+
+        from auto_round.utils.device import _proc_descendants
+
+        proc, grandchild_pid = self._spawn_tree()
+        try:
+            found = {p.pid for p in _proc_descendants(os.getpid())}
+            assert {proc.pid, grandchild_pid} <= found
+            assert found == {p.pid for p in psutil.Process().children(recursive=True)}
+        finally:
+            self._kill_tree(proc, grandchild_pid)
+
+    def test_proc_descendants_unavailable_returns_none(self):
+        from auto_round.utils import device
+
+        with patch.object(device.os.path, "exists", return_value=False):
+            assert device._proc_descendants(os.getpid()) is None
+
+    @pytest.mark.parametrize("use_proc", [True, False])
+    def test_process_tree_rss_counts_descendants(self, use_proc):
+        """Worker RSS must be included on both the /proc path and the psutil fallback."""
+        import psutil
+
+        from auto_round.utils import device
+
+        if use_proc and not os.path.exists(f"/proc/{os.getpid()}/task/{os.getpid()}/children"):
+            pytest.skip("needs Linux /proc/<pid>/task/<tid>/children")
+        proc, grandchild_pid = self._spawn_tree(alloc_mb=256)
+        try:
+            own = psutil.Process().memory_info().rss / 1024**3
+            if use_proc:
+                total = device.MemoryMonitor._process_tree_rss()
+            else:
+                with patch.object(device, "_proc_descendants", return_value=None):
+                    total = device.MemoryMonitor._process_tree_rss()
+            assert total - own > 0.2
+        finally:
+            self._kill_tree(proc, grandchild_pid)
+
     def test_update_cpu_disabled_noop(self):
         """When disabled, update_cpu() must not change peak_ram (MemoryMonitor is a
         module-level singleton, so this compares before/after rather than assuming
@@ -1713,6 +1798,128 @@ class TestSetCudaVisibleDevicesExtra:
                 os.environ.pop("CUDA_VISIBLE_DEVICES", None)
 
 
+class TestSetVisibleDevicesBackendAgnostic:
+    """Backend-agnostic branches of ``set_visible_devices``.
+
+    A new backend only declares ``visible_devices_env_var``, so every branch
+    below (explicit backend, inferred backend, missing env var, non-numeric
+    specs, out-of-range index) is shared by all devices and must stay stable.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _restore_env(self):
+        original = {k: os.environ.get(k) for k in ("CUDA_VISIBLE_DEVICES", "ZE_AFFINITY_MASK")}
+        try:
+            yield
+        finally:
+            for key, value in original.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def test_none_is_a_no_op(self):
+        from auto_round.utils.device import set_visible_devices
+
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        set_visible_devices(None)
+        assert "CUDA_VISIBLE_DEVICES" not in os.environ
+
+    def test_empty_and_auto_are_no_ops(self):
+        from auto_round.utils.device import set_visible_devices
+
+        for device in ("", "auto", " ", "  auto  "):
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            set_visible_devices(device)
+            assert "CUDA_VISIBLE_DEVICES" not in os.environ
+
+    def test_explicit_backend_writes_its_own_env_var(self):
+        from auto_round.utils.device import set_visible_devices
+
+        os.environ.pop("ZE_AFFINITY_MASK", None)
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        set_visible_devices("0,1", device_type="xpu")
+        assert os.environ.get("ZE_AFFINITY_MASK") == "0,1"
+        assert "CUDA_VISIBLE_DEVICES" not in os.environ
+
+    def test_backend_is_inferred_from_a_typed_spec(self):
+        from auto_round.utils.device import set_visible_devices
+
+        os.environ.pop("ZE_AFFINITY_MASK", None)
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        set_visible_devices("xpu:2")
+        assert os.environ.get("ZE_AFFINITY_MASK") == "2"
+        assert "CUDA_VISIBLE_DEVICES" not in os.environ
+
+    def test_bare_backend_name_selects_index_zero(self):
+        from auto_round.utils.device import set_visible_devices
+
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        set_visible_devices("cuda")
+        assert os.environ.get("CUDA_VISIBLE_DEVICES") == "0"
+
+    def test_bare_numeric_falls_back_to_current_device(self):
+        from auto_round.utils.device import set_visible_devices
+
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        with patch(
+            "auto_round.utils.device.get_current_device_type",
+            return_value="cuda",
+        ):
+            set_visible_devices("3")
+        assert os.environ.get("CUDA_VISIBLE_DEVICES") == "3"
+
+    def test_backend_without_env_var_is_ignored(self):
+        """``cpu`` declares no ``visible_devices_env_var`` -> silent no-op."""
+        from auto_round.utils.device import set_visible_devices
+
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        set_visible_devices("0", device_type="cpu")
+        assert "CUDA_VISIBLE_DEVICES" not in os.environ
+
+    def test_remaps_indices_through_existing_env_var(self):
+        from auto_round.utils.device import set_visible_devices
+
+        os.environ["CUDA_VISIBLE_DEVICES"] = "4,5,6"
+        with patch("auto_round.utils.device.get_current_device_type", return_value="cuda"):
+            set_visible_devices("0,2")
+        assert os.environ.get("CUDA_VISIBLE_DEVICES") == "4,6"
+
+    def test_out_of_range_index_raises(self):
+        from auto_round.utils.device import set_visible_devices
+
+        os.environ["CUDA_VISIBLE_DEVICES"] = "4,5"
+        with (
+            patch("auto_round.utils.device.get_current_device_type", return_value="cuda"),
+            pytest.raises(ValueError, match="smaller than the number of available devices"),
+        ):
+            set_visible_devices("0,5")
+
+    def test_alias_delegates_to_the_generic_helper(self):
+        from auto_round.utils import device as device_mod
+
+        with patch.object(device_mod, "set_visible_devices") as mock_set:
+            device_mod.set_cuda_visible_devices("0,1")
+            mock_set.assert_called_once_with("0,1", device_type="cuda")
+
+    def test_alias_stays_cuda_bound_off_cuda_hosts(self):
+        """The alias must target ``CUDA_VISIBLE_DEVICES`` on an XPU/HPU host.
+
+        Regression test: delegating without ``device_type`` inferred the active
+        backend, so on an XPU/HPU runner the alias silently wrote
+        ``ZE_AFFINITY_MASK`` / ``HABANA_VISIBLE_MODULES`` (or became a no-op on
+        CPU-only hosts) instead of ``CUDA_VISIBLE_DEVICES``.
+        """
+        from auto_round.utils.device import set_cuda_visible_devices
+
+        os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        os.environ.pop("ZE_AFFINITY_MASK", None)
+        with patch("auto_round.utils.device.get_current_device_type", return_value="xpu"):
+            set_cuda_visible_devices("0")
+        assert os.environ.get("CUDA_VISIBLE_DEVICES") == "0"
+        assert "ZE_AFFINITY_MASK" not in os.environ
+
+
 # ===========================================================================
 # patch_xpu_sdpa_drop_causal_mask - more coverage
 # ===========================================================================
@@ -1820,10 +2027,21 @@ class TestFakeTritonForHpuExtra:
 class TestDeviceEnvironVariableMappingExtra:
     """Additional ``DEVICE_ENVIRON_VARIABLE_MAPPING`` tests."""
 
-    def test_is_dict(self):
+    def test_is_mapping(self):
+        from collections.abc import Mapping
+
         from auto_round.utils.device import DEVICE_ENVIRON_VARIABLE_MAPPING
 
-        assert isinstance(DEVICE_ENVIRON_VARIABLE_MAPPING, dict)
+        assert isinstance(DEVICE_ENVIRON_VARIABLE_MAPPING, Mapping)
+        assert "cuda" in DEVICE_ENVIRON_VARIABLE_MAPPING
+        assert DEVICE_ENVIRON_VARIABLE_MAPPING["cuda"] == "CUDA_VISIBLE_DEVICES"
+
+    def test_unknown_backend_raises_key_error(self):
+        from auto_round.utils.device import DEVICE_ENVIRON_VARIABLE_MAPPING
+
+        assert "not_a_backend" not in DEVICE_ENVIRON_VARIABLE_MAPPING
+        with pytest.raises(KeyError):
+            DEVICE_ENVIRON_VARIABLE_MAPPING["not_a_backend"]
 
     def test_mapping_values_nonempty(self):
         from auto_round.utils.device import DEVICE_ENVIRON_VARIABLE_MAPPING

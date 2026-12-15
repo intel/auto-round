@@ -44,7 +44,6 @@ from auto_round.utils import (
     get_block_names,
     get_checkpoint_conversion_mapping,
     get_module,
-    is_hpex_available,
     is_transformers_version_greater_or_equal_5,
     set_module,
 )
@@ -60,6 +59,18 @@ def flatten_list(nested_list):
         else:
             flattened.append(item)
     return flattened
+
+
+def get_moe_router_names(model: nn.Module) -> list[str]:
+    """Return gate/router names of MoE blocks, which NVFP4 checkpoints keep unquantized."""
+    router_names = []
+    for name, module in model.named_modules():
+        if not hasattr(module, "experts"):
+            continue
+        for attribute in ("gate", "router"):
+            if isinstance(getattr(module, attribute, None), nn.Module):
+                router_names.append(f"{name}.{attribute}" if name else attribute)
+    return router_names
 
 
 def skip_not_convert_modules(model, quantization_config, layer_names, layer_configs):
@@ -164,26 +175,15 @@ def get_available_devices():
     """
     Returns a list of available devices in the current environment.
 
+    Any backend PyTorch exposes (cuda/xpu/hpu/mps/npu/...) is discovered by the
+    device manager, so no per-device probing is needed here.
+
     Returns:
         List[str]: A list of device identifiers like "cuda", "hpu", "xpu", "cpu".
     """
-    devices = []
+    from auto_round.utils.device_manager import get_available_device_types
 
-    if torch.cuda.is_available():
-        devices.append("cuda")
-
-    if is_hpex_available():
-        devices.append("hpu")
-
-    if hasattr(torch, "xpu") and torch.xpu.is_available():
-        devices.append("xpu")
-
-    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-        devices.append("mps")
-
-    devices.append("cpu")  # Always available
-
-    return devices
+    return [*get_available_device_types(), "cpu"]  # CPU is always available
 
 
 def _remap_paths_for_text_model(model, quant_block_list, extra_config):
@@ -374,7 +374,7 @@ def get_layer_config(model, quantization_config):
 
     # Expand GPTQ 'dynamic' config (regex-based)
     dynamic_config = getattr(quantization_config, "dynamic", None)
-    from auto_round.export.export_to_autogptq.export import convert_from_autogptq_dynamic
+    from auto_round.export.formats.gptq.config import convert_from_autogptq_dynamic
 
     if dynamic_config and isinstance(dynamic_config, dict):
         extra_config = _expand_regex_config(
@@ -894,6 +894,40 @@ def convert_hf_model(model: nn.Module, target_device: str = "cpu") -> tuple[nn.M
             act_data_type="nvfp4_v2_with_static_gs" if with_global_scale else "nvfp4_v2",
             act_dynamic=True,
             extra_config={name: {"bits": 16, "act_bits": 16} for name in ignored},
+        )
+        model.config.quantization_config = quantization_config
+    elif config_format == "nvfp4-pack-quantized":
+        config_dict = quantization_config if isinstance(quantization_config, dict) else quantization_config.to_dict()
+        nvfp4_scheme = dict(
+            bits=4,
+            group_size=16,
+            sym=True,
+            data_type="nv_fp",
+            act_bits=4,
+            act_group_size=16,
+            act_sym=True,
+            act_data_type="nv_fp4_with_static_gs",
+            act_dynamic=True,
+        )
+        fp_scheme = {"bits": 16, "act_bits": 16}
+        # Explicit ignores win because regex expansion never overwrites an existing layer entry.
+        extra_config = {name.removeprefix("re:"): fp_scheme for name in config_dict.get("ignore") or []}
+        extra_config.update({name: fp_scheme for name in get_moe_router_names(model)})
+        targets = {t for group in (config_dict.get("config_groups") or {}).values() for t in group.get("targets", [])}
+        quantize_all = "Linear" in targets
+        if not quantize_all:
+            target_names = set()
+            for target in targets:
+                if target == "RoutedExperts":
+                    target_names.add(r"\.experts\.\d+\.[^.]+$")
+                else:
+                    target_names.add(target.removeprefix("re:"))
+            extra_config.update({name: nvfp4_scheme for name in target_names})
+        quantization_config = SimpleNamespace(
+            quant_method="auto-round",
+            packing_format="auto_round:llm_compressor",
+            **(nvfp4_scheme if quantize_all else {**nvfp4_scheme, **fp_scheme}),
+            extra_config=extra_config,
         )
         model.config.quantization_config = quantization_config
 

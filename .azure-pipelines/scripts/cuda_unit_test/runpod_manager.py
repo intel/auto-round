@@ -9,11 +9,10 @@ REQUEST_TIMEOUT = 30
 RETRYABLE_STATUS_CODES = {429, 500, 501, 502, 503, 504}
 
 TARGET_GPUS = [
+    "NVIDIA RTX PRO 4500 Blackwell Server Edition",
     "NVIDIA GeForce RTX 4090",
     "NVIDIA GeForce RTX 5090",
-    "NVIDIA RTX PRO 4500 Blackwell Server Edition",
     "NVIDIA RTX PRO 4500 Blackwell",
-    "NVIDIA RTX PRO 6000 Blackwell Server Edition MIG 1g.24gb",
     "NVIDIA RTX PRO 4000 Blackwell",
     "NVIDIA RTX PRO 6000 Blackwell Server Edition MIG 2g.48gb",
     "NVIDIA RTX 6000 Ada Generation",
@@ -26,7 +25,7 @@ TARGET_GPUS = [
     "NVIDIA H200",
 ]
 DATA_CENTER_BAN_LIST = ["EUR-IS-1", "EUR-IS-2", "US-IL-1", "EU-CZ-1", "EUR-NO-1"]
-CU130_IMAGES_NAME = "ghcr.io/xuehaosun/azure-agent:13.0"
+CU130_IMAGES_NAME = "ghcr.io/autoroundbot/azure-agent:13.0"
 MIN_CUDA_VERSION = "13.0"
 
 

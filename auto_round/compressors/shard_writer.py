@@ -471,8 +471,11 @@ class ShardWriter:
                 continue
             if self.lm_head_name is not None and layer_name == self.lm_head_name and tie_word_embeddings:
                 lm_head_module = get_module(self.model, self.lm_head_name)
-                lm_head_module.to("meta")  # Must to meta, otherwise model's saver will dump it again
-                continue
+                # Some models use the embedding itself as their output head.
+                # Only a separate head is redundant when weights are tied.
+                if not isinstance(lm_head_module, torch.nn.Embedding):
+                    lm_head_module.to("meta")  # Avoid saving the separate tied head twice.
+                    continue
             self._add_tensor(pname, tensor.detach().to("cpu"))
 
         if stale_unpacked_tensors:
@@ -482,6 +485,12 @@ class ShardWriter:
             )
 
         self._flush_shard()
+        if self._existing_shards_discovered:
+            self._offload_to_meta(self._all_saved)
+            for pname in stale_unpacked_tensors:
+                stale_mod = get_module(self.model, pname.rsplit(".", 1)[0])
+                if stale_mod is not None and isinstance(stale_mod, torch.nn.Module):
+                    stale_mod.to("meta")
 
         total_skipped = len(self.skipped_meta_tensors) + len(finalize_skipped_meta_tensors)
         if total_skipped > 0:
@@ -502,7 +511,11 @@ class ShardWriter:
                 else f"model-{idx:05d}-of-{self.shard_counter:05d}.{self.shard_suffix}"
             )
             new_path = os.path.join(shard_dir, new_name)
-            os.rename(old_path, new_path)
+            # os.rename() refuses to replace an existing file on Windows
+            # (FileExistsError / WinError 183) while POSIX silently overwrites
+            # it, so re-saving into a directory that already holds
+            # model.safetensors failed on Windows only.
+            os.replace(old_path, new_path)
             for p in meta["params"]:
                 self.global_weight_map[p] = new_name
 
