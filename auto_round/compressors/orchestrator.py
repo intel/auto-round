@@ -1074,6 +1074,7 @@ class CompressionOrchestrator(BaseOrchestrator):
                 # as newly-dirty and re-emit its raw, unpacked weight tensor
                 # alongside the already-packed one.
                 self._offloader.reload(self.model_context.model, flatten_list(all_blocks))
+                self._offloader._cleanup_tempdir()
             elif not self.compress_context.is_immediate_saving:
                 self._offloader.reload(self.model_context.model)
         self._quantize_layers_outside_blocks(layer_names, all_inputs, token_ids=input_ids_cache)
@@ -1151,14 +1152,22 @@ class CompressionOrchestrator(BaseOrchestrator):
                     resume_states.append(
                         ResumeState(os.path.join(envs.AR_RESUME_DIR, f"group_{group_idx}"), sig, block_names)
                     )
+                combined_sig = "|".join(rs.signature for rs in resume_states)
+                valid_completed: set[str] = set()
+                if self.nblocks == 1:
+                    for rs in resume_states:
+                        if rs.completed_blocks and rs.input_ids_path.is_file():
+                            valid_completed.update(rs.completed_blocks)
+                adopted: set[str] | None = None
                 if self.compress_context.is_immediate_saving and hasattr(self.shard_writer, "bind_resume_state"):
-                    combined_sig = "|".join(rs.signature for rs in resume_states)
-                    valid_completed: set[str] = set()
-                    if self.nblocks == 1:
-                        for rs in resume_states:
-                            if rs.completed_blocks and rs.input_ids_path.is_file():
-                                valid_completed.update(rs.completed_blocks)
                     adopted = self.shard_writer.bind_resume_state(combined_sig, valid_completed)
+                elif (
+                    self.compress_context.low_cpu_mem_usage
+                    and not self.compress_context.is_immediate_saving
+                    and hasattr(self._offloader, "bind_resume_blocks")
+                ):
+                    adopted = self._offloader.bind_resume_blocks(combined_sig, valid_completed)
+                if adopted is not None:
                     for rs in resume_states:
                         if rs.completed_blocks and not set(rs.completed_blocks).issubset(adopted):
                             logger.warning(
@@ -1360,9 +1369,6 @@ class CompressionOrchestrator(BaseOrchestrator):
                 clear_memory(q_layer_input)
                 clear_memory()
                 continue
-            del layer_input
-            clear_memory(q_layer_input)
-            clear_memory()
             _layer_cfg_names = self.layer_config  # hoisted: property rebuilds per read
             if self.compress_context.is_immediate_packing:
                 immediate_pack(layer_name, _layer_cfg_names)
@@ -1370,6 +1376,8 @@ class CompressionOrchestrator(BaseOrchestrator):
             if self.compress_context.is_immediate_saving:
                 m = get_module(self.model, layer_name)
                 self.shard_writer.write(m, name=layer_name, is_finalize=False)
+            del layer_input
+            clear_memory(q_layer_input)
             memory_monitor.log_summary()
 
     def _decide_tail_fed_lane(self, layer_names, all_blocks) -> None:

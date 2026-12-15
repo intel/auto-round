@@ -538,3 +538,40 @@ class TestOffloadQuantExtraAttrsAndCustomDir:
         torch.testing.assert_close(model["block"].k_proj.orig_layer.scale, torch.full((4, 1), 0.25))
         torch.testing.assert_close(model["block"].q_proj.orig_layer.act_max, torch.tensor([1.25]))
         torch.testing.assert_close(model["block"].k_proj.orig_layer.act_max, torch.tensor([1.25]))
+
+    def test_bind_resume_blocks_discards_stale_files_across_signatures(self, tmp_path, monkeypatch):
+        from safetensors.torch import save_file
+
+        from auto_round.utils.offload import OffloadManager
+
+        monkeypatch.setenv("AR_WORK_SPACE", str(tmp_path / "ws"))
+        monkeypatch.setenv("AR_RESUME_DIR", str(tmp_path / "resume"))
+
+        model_dir = tmp_path / "base_ckpt"
+        model_dir.mkdir()
+        fp_weight = torch.full((4, 4), 3.0)
+        save_file({"0.weight": fp_weight}, str(model_dir / "model.safetensors"))
+
+        # Run 1 (signature "sig_a") offloads quantized weights (all 9.0) and crashes
+        m1 = nn.Sequential(nn.Linear(4, 4, bias=False))
+        m1[0].weight.data.fill_(9.0)
+        mgr1 = OffloadManager(mode="offload", model_dir=str(model_dir), offload_dir_prefix="compressor")
+        mgr1.bind_resume_blocks("sig_a", set())
+        mgr1.offload(m1, "0")
+        saved_file = tmp_path / "ws" / "offload" / "compressor_resume" / "0.safetensors"
+        assert saved_file.is_file()
+
+        # Run 2 with matching signature adopts block "0"
+        mgr_same = OffloadManager(mode="offload", model_dir=str(model_dir), offload_dir_prefix="compressor")
+        assert mgr_same.bind_resume_blocks("sig_a", {"0"}) == {"0"}
+        assert saved_file.is_file()
+
+        # Run 3 with a DIFFERENT signature ("sig_b") must discard stale "sig_a" files
+        # and reload clean FP weights (3.0) from model_dir rather than stale 9.0 weights.
+        m3 = nn.Sequential(nn.Linear(4, 4, bias=False))
+        m3[0].weight = nn.Parameter(torch.empty(0))
+        mgr_diff = OffloadManager(mode="offload", model_dir=str(model_dir), offload_dir_prefix="compressor")
+        assert mgr_diff.bind_resume_blocks("sig_b", set()) == set()
+        assert not saved_file.exists()
+        mgr_diff.reload(m3, "0")
+        torch.testing.assert_close(m3[0].weight, fp_weight)

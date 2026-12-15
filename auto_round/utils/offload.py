@@ -120,6 +120,7 @@ _EXTRA_QUANT_TENSOR_ATTRS = (
     "act_max",
 )
 _EXTRA_ATTR_KEY_PREFIX = "__ar_extra_attr__."
+_RESUME_META_FILENAME = "_resume_meta.json"
 
 
 def _load_state_dict_into_module(state_dict: dict, module: torch.nn.Module) -> None:
@@ -445,6 +446,8 @@ class OffloadManager:
         # Disk state (offload mode)
         self._tempdir: str | None = None
         self._saved: dict[str, dict] = {}  # name -> {"save_path": str}
+        self._allowed_resume_names: set[str] | None = None
+        self._resume_signature: str | None = None
 
         # Cached weight map for clean mode (avoids repeated disk I/O)
         self._weight_map: dict[str, str] | None = None
@@ -684,7 +687,10 @@ class OffloadManager:
                 # process's real work is sitting right there on disk.
                 from auto_round import envs
 
-                if envs.AR_RESUME_DIR:
+                can_discover = (self._allowed_resume_names is not None and name in self._allowed_resume_names) or (
+                    self._allowed_resume_names is None and model_dir is None
+                )
+                if envs.AR_RESUME_DIR and can_discover:
                     safe_name = name.replace(".", "_")
                     candidate_path = os.path.join(self._ensure_dir(), f"{safe_name}.safetensors")
                     if os.path.exists(candidate_path):
@@ -932,6 +938,98 @@ class OffloadManager:
             logger.info(f"OffloadManager ({self._prefix}): tempdir = {self._tempdir}")
         return self._tempdir
 
+    def _write_resume_meta(self, tmpdir: str, run_signature: str) -> None:
+        meta_path = os.path.join(tmpdir, _RESUME_META_FILENAME)
+        fd, tmp_meta = tempfile.mkstemp(dir=tmpdir, prefix=".tmp_meta_", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"run_signature": run_signature}, f)
+            os.replace(tmp_meta, meta_path)
+        except Exception:
+            try:
+                os.remove(tmp_meta)
+            except OSError:
+                pass
+            raise
+
+    def bind_resume_blocks(self, run_signature: str, completed_blocks: set[str]) -> set[str]:
+        """Validate persisted resume offload files against ``run_signature`` and ``completed_blocks``.
+
+        Stale files from a previous incompatible run (or unconfirmed blocks) are removed
+        so ``_reload`` only discovers blocks verified by the current ``ResumeState``.
+        """
+        self._resume_signature = run_signature
+        if not self.enabled or self.mode != "offload":
+            self._allowed_resume_names = set()
+            return set()
+
+        tmpdir = self._ensure_dir()
+        meta_path = os.path.join(tmpdir, _RESUME_META_FILENAME)
+
+        def _reset_clean() -> set[str]:
+            if os.path.isdir(tmpdir):
+                for entry in os.listdir(tmpdir):
+                    entry_path = os.path.join(tmpdir, entry)
+                    try:
+                        if os.path.isdir(entry_path):
+                            shutil.rmtree(entry_path, ignore_errors=True)
+                        else:
+                            os.remove(entry_path)
+                    except OSError:
+                        pass
+            os.makedirs(tmpdir, exist_ok=True)
+            self._write_resume_meta(tmpdir, run_signature)
+            self._allowed_resume_names = set()
+            return set()
+
+        if not completed_blocks or not os.path.isfile(meta_path):
+            return _reset_clean()
+
+        try:
+            with open(meta_path, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as exc:
+            logger.warning("OffloadManager: failed to read %s (%s); discarding stale offload files.", meta_path, exc)
+            return _reset_clean()
+
+        if data.get("run_signature") != run_signature:
+            logger.info(
+                "OffloadManager: resume offload directory %s belongs to a different run; discarding stale files.",
+                tmpdir,
+            )
+            return _reset_clean()
+
+        valid_files = {_RESUME_META_FILENAME}
+        found: set[str] = set()
+        for block_name in completed_blocks:
+            fname = f"{block_name.replace('.', '_')}.safetensors"
+            if os.path.isfile(os.path.join(tmpdir, fname)):
+                found.add(block_name)
+                valid_files.add(fname)
+
+        if found != set(completed_blocks):
+            logger.warning(
+                "OffloadManager: resume offload files incomplete in %s (%d/%d blocks found); restarting from scratch.",
+                tmpdir,
+                len(found),
+                len(completed_blocks),
+            )
+            return _reset_clean()
+
+        for entry in os.listdir(tmpdir):
+            if entry not in valid_files:
+                entry_path = os.path.join(tmpdir, entry)
+                try:
+                    if os.path.isdir(entry_path):
+                        shutil.rmtree(entry_path, ignore_errors=True)
+                    else:
+                        os.remove(entry_path)
+                except OSError:
+                    pass
+
+        self._allowed_resume_names = set(found)
+        return set(found)
+
     def _save_to_disk(self, name: str, module: torch.nn.Module) -> None:
         tmpdir = self._ensure_dir()
         safe_name = name.replace(".", "_")
@@ -996,6 +1094,10 @@ class OffloadManager:
             os.replace(tmp_path, save_path)
             tmp_path = None
             self._saved[name] = {"save_path": save_path}
+            if self._resume_signature is not None:
+                meta_path = os.path.join(tmpdir, _RESUME_META_FILENAME)
+                if not os.path.isfile(meta_path):
+                    self._write_resume_meta(tmpdir, self._resume_signature)
             state_dict.clear()
         except Exception as e:
             if tmp_path and os.path.exists(tmp_path):

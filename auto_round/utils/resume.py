@@ -234,17 +234,25 @@ class ResumeState:
     def load_input_ids(self):
         return self._load_tensor(self.input_ids_path)
 
+    def _rng_path_for_count(self, completed_count: int) -> Path:
+        return self.dir / f"resume_rng_state_{completed_count}.pt"
+
     def stage_rng_state(self, block_name: str, rng_state: dict[str, Any]) -> None:
         """Stage a main-thread RNG snapshot for ``block_name`` to be persisted in ``mark_block_done``."""
         self._staged_rng_states[block_name] = rng_state
 
-    def save_rng_state(self, rng_state: dict[str, Any]) -> None:
+    def save_rng_state(self, rng_state: dict[str, Any], completed_count: int | None = None) -> Path:
         """Atomically persist a captured RNG state dict alongside the resume checkpoint."""
+        target_path = self._rng_path_for_count(completed_count) if completed_count is not None else self.rng_state_path
+        payload = dict(rng_state)
+        if completed_count is not None:
+            payload["completed_count"] = completed_count
         fd, tmp_path = tempfile.mkstemp(dir=str(self.dir), prefix="tmp_rng_", suffix=".pt")
         try:
             with os.fdopen(fd, "wb") as f:
-                torch.save(rng_state, f)
-            os.replace(tmp_path, self.rng_state_path)
+                torch.save(payload, f)
+            os.replace(tmp_path, target_path)
+            return target_path
         except Exception:
             try:
                 os.remove(tmp_path)
@@ -253,18 +261,28 @@ class ResumeState:
             raise
 
     def restore_rng_state(self) -> bool:
-        """Restore the persisted RNG snapshot if available; returns True when restored."""
-        if not self.completed_blocks or not self.rng_state_path.exists():
+        """Restore the persisted RNG snapshot matching ``completed_blocks``; returns True when restored."""
+        if not self.completed_blocks:
             return False
-        try:
-            state = torch.load(self.rng_state_path, map_location="cpu")
-            if not isinstance(state, dict):
-                return False
-            _restore_captured_rng_state(state)
-            return True
-        except Exception as e:
-            logger.warning(f"ResumeState: failed to restore RNG state from {self.rng_state_path.name} ({e}).")
-            return False
+        expected_count = len(self.completed_blocks)
+        for candidate in (self._rng_path_for_count(expected_count), self.rng_state_path):
+            if not candidate.exists():
+                continue
+            try:
+                state = torch.load(candidate, map_location="cpu")
+                if not isinstance(state, dict):
+                    continue
+                saved_count = state.get("completed_count")
+                if saved_count is not None and saved_count != expected_count:
+                    logger.warning(
+                        f"ResumeState: ignoring {candidate.name} (completed_count={saved_count} != {expected_count})."
+                    )
+                    continue
+                _restore_captured_rng_state(state)
+                return True
+            except Exception as e:
+                logger.warning(f"ResumeState: failed to restore RNG state from {candidate.name} ({e}).")
+        return False
 
     def _load_tensor(self, path: Path):
         if not self.completed_blocks or not path.exists():
@@ -276,7 +294,8 @@ class ResumeState:
             return None
 
     def mark_block_done(self, block_name: str, q_input, input_ids) -> None:
-        expected = self.block_names[len(self.completed_blocks)]
+        prev_count = len(self.completed_blocks)
+        expected = self.block_names[prev_count]
         assert (
             block_name == expected
         ), f"ResumeState.mark_block_done called out of order: expected {expected!r}, got {block_name!r}"
@@ -289,13 +308,21 @@ class ResumeState:
         # exists.
         torch.save(_to_cpu_recursive(input_ids), self.input_ids_path)
         staged_rng = self._staged_rng_states.pop(block_name, None)
+        new_count = prev_count + 1
         if staged_rng is not None:
-            self.save_rng_state(staged_rng)
+            self.save_rng_state(staged_rng, completed_count=new_count)
         self.completed_blocks.append(block_name)
         _atomic_write_json(
             self.manifest_path,
             {"signature": self.signature, "completed_blocks": self.completed_blocks},
         )
+        if staged_rng is not None and prev_count > 0:
+            prev_rng = self._rng_path_for_count(prev_count)
+            if prev_rng.exists():
+                try:
+                    prev_rng.unlink()
+                except OSError:
+                    pass
 
     def clear(self) -> None:
         """Remove the resume manifest/cache -- call after a full run completes
@@ -303,7 +330,9 @@ class ResumeState:
         an in-progress one (only possible if reusing the exact same
         model/scheme/dataset/block list, but still worth cleaning up)."""
         self._staged_rng_states.clear()
-        for p in (self.manifest_path, self.q_input_path, self.input_ids_path, self.rng_state_path):
+        candidates = [self.manifest_path, self.q_input_path, self.input_ids_path, self.rng_state_path]
+        candidates.extend(self.dir.glob("resume_rng_state_*.pt"))
+        for p in candidates:
             if p.exists():
                 try:
                     p.unlink()
