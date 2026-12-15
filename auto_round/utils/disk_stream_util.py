@@ -1058,7 +1058,16 @@ def materialize_module(module: nn.Module, module_name: str, index: SafetensorsIn
 
 def free_module(module: nn.Module) -> None:
     """Release a module's real tensors back to the meta device, freeing memory."""
+    from auto_round.wrapper import WrapperLinear
+
+    wrapper_prefixes = [
+        f"{name}." if name else "" for name, child in module.named_modules() if isinstance(child, WrapperLinear)
+    ]
     for name, tensor in list(module.named_parameters()) + list(module.named_buffers()):
+        if any(
+            name.startswith(prefix) and not name[len(prefix) :].startswith("orig_layer.") for prefix in wrapper_prefixes
+        ):
+            continue
         if str(tensor.device) == "meta":
             continue
         set_module_tensor_to_device(module, name, "meta")
