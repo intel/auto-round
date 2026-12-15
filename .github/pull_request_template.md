@@ -22,7 +22,7 @@ Fixes or relates to #
 
 ## CI for Fork PRs
 
-For fork PRs, only repository members can manually trigger all CI pipelines by commenting the following comma-separated command on the PR:
+For fork PRs, CI pipelines must be manually triggered by a repository member. Fork PR authors should ask a repository member to post the following comma-separated command on the PR:
 
 ```text
 /azp run Unit-Test-AutoRound,Unit-Test-XPU-AutoRound,Unit-Test-CUDA-AutoRound,Performance-Test-AutoRound,Compatibility-Test-AutoRound
