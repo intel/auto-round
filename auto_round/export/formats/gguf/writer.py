@@ -15,6 +15,7 @@
 import os
 import shutil
 import sys
+import tempfile
 import time
 from functools import wraps
 from pathlib import Path
@@ -45,7 +46,18 @@ gguf = LazyImport("gguf")
 
 
 def _clear_gguf_model_instances():
-    globals().pop("gguf_model_instance_global", None)
+    instances = globals().pop("gguf_model_instance_global", None)
+    if not instances:
+        return
+    for inst in instances:
+        for target in (inst, getattr(inst, "impl", None)):
+            writer = getattr(target, "gguf_writer", None)
+            temp_file = getattr(writer, "temp_file", None)
+            if temp_file is not None:
+                try:
+                    temp_file.close()
+                except Exception:
+                    pass
 
 
 def _clear_gguf_model_instances_on_error(func):
@@ -163,6 +175,19 @@ def create_model_class(
                 is_auto_scheme=is_auto_scheme,
             )
         model_instance = handle_special_model(model_instance, model_architecture)
+        if os.path.isdir(output_dir):
+            for target in (model_instance, getattr(model_instance, "impl", None)):
+                writer = getattr(target, "gguf_writer", None)
+                if (
+                    writer is not None
+                    and getattr(writer, "temp_file", None) is None
+                    and getattr(writer, "split_max_tensors", 0) == 0
+                    and getattr(writer, "split_max_size", 0) == 0
+                    and len(getattr(writer, "tensors", ())) == 1
+                    and len(writer.tensors[0]) == 0
+                ):
+                    writer.use_temp_file = True
+                    writer.temp_file = tempfile.TemporaryFile(mode="w+b", dir=output_dir)  # noqa: SIM115
     return model_instance
 
 
@@ -301,6 +326,7 @@ def save_quantized(
                 )
             )
 
+    succeeded = False
     try:
         for gguf_model in gguf_model_instance_global:
             model_kind = "mmproj" if gguf_model.model_arch == gguf.MODEL_ARCH.MMPROJ else "text"
@@ -308,7 +334,13 @@ def save_quantized(
             gguf_model.write()
             rt = time.time() - st
             logger.info(f"Model successfully exported to {gguf_model.fname_out}, running time={rt}")
+        succeeded = True
     finally:
         _clear_gguf_model_instances()
+
+    if succeeded:
+        staging_writer = getattr(model, "_gguf_staging_writer", None)
+        if staging_writer is not None:
+            staging_writer.cleanup()
 
     return model
