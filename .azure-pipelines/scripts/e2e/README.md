@@ -98,5 +98,6 @@ Environment variables:
 `results_*.jsonl`, publishes the `e2e_summary` artifact (`summary.txt`, `regressions.txt` and a self-contained
 `report.html`) and reports regressions against the previous weekly run. It is not triggered by PRs; it can also be run manually, narrowed via the `cpuGroups`/`xpuGroups`/`caseFilter` parameters.
 All models are downloaded from the Hugging Face Hub (no local mirrors). The pipeline needs the `HF_TOKEN` secret
-variable, and the token must have access to the gated `meta-llama/Llama-3.2-1B` and `black-forest-labs/FLUX.1-schnell`.
+variable, and the token must have access to the gated `meta-llama/Llama-3.2-1B`, `black-forest-labs/FLUX.1-schnell`
+and `black-forest-labs/FLUX.1-dev` (tiny FLUX smoke case builds from its configs only, no weights).
 `engine_vllm` cases are `SKIP-deps` unless vLLM is already installed in the XPU image.

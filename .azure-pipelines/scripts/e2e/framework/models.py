@@ -173,9 +173,8 @@ MODELS: dict[str, ModelSpec] = {
     "qwen_vl": ModelSpec("Qwen/Qwen2.5-VL-3B-Instruct", kind="vlm"),
     "qwen_omni": ModelSpec("Qwen/Qwen2.5-Omni-3B", kind="omni"),
     # diffusion
-    "tiny_flux": ModelSpec(
-        "black-forest-labs/FLUX.1-schnell", kind="diffusion", builder=_build_tiny_flux, build_version=2
-    ),
+    # dev config (guidance_embeds=True) covers the guidance-embedding layers that schnell lacks; only configs are fetched.
+    "tiny_flux": ModelSpec("black-forest-labs/FLUX.1-dev", kind="diffusion", builder=_build_tiny_flux, build_version=3),
     "flux": ModelSpec("black-forest-labs/FLUX.1-schnell", kind="diffusion"),
     "sdxl": ModelSpec("stabilityai/stable-diffusion-xl-base-1.0", kind="diffusion"),
 }

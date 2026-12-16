@@ -16,7 +16,7 @@
 from ..framework.cases import Case
 
 CPU, XPU = ("cpu",), ("xpu",)
-TINY = (("steps", "2"), ("size", "64"))
+TINY = (("steps", "2"), ("size", "64"), ("guidance", "3.5"))
 SCHNELL = (("steps", "4"), ("size", "512"), ("guidance", "0.0"))
 SDXL = (("steps", "20"), ("size", "512"), ("guidance", "5.0"))
 
