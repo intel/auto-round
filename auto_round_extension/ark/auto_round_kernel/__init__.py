@@ -1564,6 +1564,19 @@ def sagev1(
     Returns:
     - O: same layout as the input tensors.
     - (O, LSE): if return_lse is True.
+
+    Strided inputs:
+    - Q/K/V may be non-contiguous views (e.g. slices of a fused QKV projection)
+      as long as their head-dimension stride is 1. Real strides are forwarded to
+      the strided quantization kernels, so fused-QKV views are read directly
+      without materializing contiguous copies.
+    - V is read by the PV-half kernel through Xe 2D block loads, which impose
+      hardware alignment constraints:
+        * V base pointer must be 4-byte aligned;
+        * V sequence stride must be a multiple of 8 elements
+          (16 bytes for fp16/bf16).
+      If V violates these, a ``ValueError`` is raised -- call ``V.contiguous()``
+      to obtain a compliant layout (Q/K keep zero-copy in that case).
     """
     if quant_block_size <= 0:
         return sdpa(
@@ -1724,6 +1737,15 @@ def sagev1_pvi8(
 
     Expects FP16 Q/K/V input and quantizes Q/K/V internally before calling
     the PV int8 kernel.
+
+    Strided inputs:
+    - Like :func:`sagev1`, Q/K/V may be non-contiguous fused-QKV views with a
+      contiguous head dimension; real strides are forwarded to the strided
+      quantization kernels for zero-copy reads.
+    - V is read by the PV kernel through Xe 2D block loads, requiring a 4-byte
+      aligned base pointer and a sequence stride that is a multiple of 8 elements
+      (16 bytes for fp16/bf16). Misaligned V raises ``ValueError``; call
+      ``V.contiguous()`` to fix it.
     """
     if quant_block_size <= 0:
         return sdpa(

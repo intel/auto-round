@@ -74,17 +74,34 @@ def test_sagev1_strided_matches_contiguous_copy(layout, attention):
 
 
 @pytest.mark.parametrize("layout", ["HND", "NHD"])
-def test_sagev1_independently_strided_qkv_views(layout):
-    # Q/K/V with DIFFERENT valid stride tuples (independent backing buffers):
-    # catches per-tensor stride mis-wiring that identical fused views cannot.
+@pytest.mark.parametrize("attention", [auto_round_kernel.sagev1, auto_round_kernel.sagev1_pvi8])
+def test_sagev1_independently_strided_qkv_views(layout, attention):
+    # Q/K/V with pairwise-distinct valid stride tuples (independent backing buffers):
+    # catches per-tensor stride mis-wiring (e.g. Q's stride passed for K) that
+    # identical fused views cannot, and exercises both entry points.
     q, k, v = _make_fused(1, 8, 8, 465, 128, layout, torch.float16, seed=3)
-    q = q.contiguous()  # packed strides for Q
-    v = v.contiguous()  # packed strides for V; K stays a strided fused view
-    assert q.stride() != k.stride(), "Q and K must use different stride tuples"
-    assert k.stride() != v.stride(), "K and V must use different stride tuples"
 
-    out = auto_round_kernel.sagev1(q, k, v, tensor_layout=layout)
-    expected = auto_round_kernel.sagev1(q.contiguous(), k.contiguous(), v.contiguous(), tensor_layout=layout)
+    # Build three different valid layouts for the same logical tensors:
+    #   Q: packed (contiguous)
+    #   K: left as the strided fused view
+    #   V: strided with an aligned (multiple-of-8) padded seq stride
+    q = q.contiguous()
+    if layout == "HND":
+        vp = torch.zeros(1, 8, 465, 128 + 8, dtype=v.dtype, device=v.device)
+        vp[..., :128] = v
+        v = vp[..., :128]  # seq stride = 136 (aligned), distinct from Q and K
+    else:
+        vp = torch.zeros(1, 465, 8, 128 + 8, dtype=v.dtype, device=v.device)
+        vp[..., :128] = v
+        v = vp[..., :128]  # seq stride = 8*136 (aligned), distinct from Q and K
+
+    # All three stride tuples must be pairwise distinct.
+    assert q.stride() != k.stride(), "Q and K must have different stride tuples"
+    assert q.stride() != v.stride(), "Q and V must have different stride tuples"
+    assert k.stride() != v.stride(), "K and V must have different stride tuples"
+
+    out = attention(q, k, v, tensor_layout=layout)
+    expected = attention(q.contiguous(), k.contiguous(), v.contiguous(), tensor_layout=layout)
     torch.xpu.synchronize()
     torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
 
@@ -137,6 +154,28 @@ def test_sagev1_canonical_input_backward_compat():
     out = auto_round_kernel.sagev1(q, k, v, tensor_layout="HND")
     assert out.shape == (1, 8, 128, 128)
     assert torch.isfinite(out.float()).all()
+
+
+@pytest.mark.parametrize("api", ["sagev1", "sagev1_pvi8"])
+@pytest.mark.parametrize("extra", [8, 16, 64])
+def test_sagev1_accepts_aligned_v_seq_stride(api, extra):
+    """P1 boundary (positive): aligned padded V seq-stride must give correct results.
+
+    Complements the rejection tests: seq-stride padded to a multiple of 8 elements
+    keeps V zero-copy and must match the packed result exactly.
+    """
+    q, k, v = _make_fused(1, 8, 8, 128, 128, "HND", torch.float16, seed=9)
+    vp = torch.zeros(1, 8, 128, 128 + extra, dtype=v.dtype, device=v.device)
+    vp[..., :128] = v
+    v_padded = vp[..., :128]
+    assert v_padded.stride(2) % 8 == 0
+    assert v_padded.data_ptr() % 4 == 0
+
+    fn = getattr(auto_round_kernel, api)
+    out = fn(q, k, v_padded, tensor_layout="HND")
+    expected = fn(q, k, v.contiguous(), tensor_layout="HND")
+    torch.xpu.synchronize()
+    torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
 
 
 def test_sagev1_gqa_strided_views():
