@@ -28,7 +28,6 @@ pr:
       - test/unit/test_cuda
       - test/unit/test_mlx
       - test/integration
-      - test/e2e
       - "*.md"
       - "**/*.md"
       - .azure-pipelines/scripts/ut/run_ut_cuda.sh

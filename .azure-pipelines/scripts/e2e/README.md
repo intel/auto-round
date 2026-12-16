@@ -1,0 +1,100 @@
+# End-to-End Tests
+
+E2E tests run the full user workflow: quantize a model through the `auto_round` CLI, export it,
+then load and use the artifact (lm-eval accuracy, text generation, llama.cpp, vLLM, VLM/Omni
+probes, diffusion image similarity). Each step runs in its own subprocess with a timeout, so a
+crash or hang fails only one case.
+
+The suite covers CPU and XPU. Entry point: `test_e2e_matrix.py` with the case tables in `cases/`;
+CI: `.azure-pipelines/weekly-test-e2e.yml` (weekly).
+
+## Case matrix (CPU / XPU)
+
+### Layout
+
+| Path | Content |
+|------|---------|
+| `cases/*.py` | Case tables: one `Case(...)` row per scenario, grouped by model type |
+| `framework/cases.py` | `Case` / `OrderCheck` definitions, default timeouts, selection |
+| `framework/models.py` | Model registry (real checkpoints and cached tiny models) |
+| `framework/runner.py` | Command construction, subprocess runner, log parsing |
+| `framework/probes.py` | Stand-alone checkers: `generate`, `gguf`, `vllm`, `vlm`, `omni`, `diffusion` |
+| `framework/report.py` | `summary_*.tsv` / `results_*.jsonl` writer and `summarize` / `compare` / `html` CLI |
+| `conftest.py` | `--e2e-*` options and the shared BF16 baseline cache |
+| `run_e2e.sh` | CI entry: installs extra deps and runs one device/group |
+
+### Groups
+
+| Group | Devices | Covers |
+|-------|---------|--------|
+| `smoke_dense` | CPU, XPU | OPT-125M and 2-layer Qwen3: RTN, opt-RTN, AutoRound (iters 1/10/full, no-compile, low-mem, v2), asym, W2/W8, MXFP4, NVFP4, FP8 static/block, KV FP8, AWQ/TEQ/Hadamard/QuaRot, AutoScheme, GGUF, model-free, FP8 input model |
+| `acc_dense` | CPU (subset), XPU | Qwen3-0.6B lambada accuracy vs BF16 (`min_ratio`) plus ordering checks (e.g. AutoRound ≥ RTN) |
+| `cov_llama` | XPU | Llama algorithm coverage (RTN, AutoRound, AWQ, TEQ, Hadamard, QuaRot, SpinQuant) |
+| `train` | XPU | QAT, QAD, AutoRound + QAD |
+| `moe` | XPU | Tiny Qwen3-MoE and Qwen1.5-MoE-A2.7B |
+| `vlm_omni` | XPU | Qwen2.5-VL (text / non-text quantization) and Qwen2.5-Omni |
+| `diffusion` | XPU | FLUX.1-schnell, SDXL, SVDQuant |
+| `multimodal_light` | CPU | Tiny MoE / VL / FLUX models |
+| `gguf_llamacpp` | CPU | GGUF export run with llama.cpp |
+| `engine_vllm` | XPU | vLLM serving of `auto_round` / `auto_gptq` / `auto_awq` / `llm_compressor` |
+
+Case status values in the summary: `PASS`, `SKIP-deps` (checker module missing),
+`FAIL-timeout`, `FAIL-quant`, `FAIL-nan`, `FAIL-compile` (XPU only), `FAIL-export`,
+`FAIL-infer`, `FAIL-acc`, `FAIL-keyword`, `FAIL-layout`, `FAIL-baseline`, `FAIL-order`.
+
+### Running
+
+The suite is self-contained (it does not use the `test/` package); run it from this directory:
+
+```bash
+cd .azure-pipelines/scripts/e2e
+pip install -r requirements.txt
+
+# List cases and the generated commands without running them
+pytest test_e2e_matrix.py --e2e-device=xpu --e2e-dry-run
+
+# One group / tier / case regex
+pytest test_e2e_matrix.py --e2e-device=cpu --e2e-group=smoke_dense
+pytest test_e2e_matrix.py --e2e-device=xpu --e2e-group=acc_dense --e2e-tier=accuracy
+pytest test_e2e_matrix.py --e2e-device=cpu --e2e-case='^opt-(rtn|ar)$'
+
+# Summaries and week-over-week comparison
+python framework/report.py summarize --root <out>
+python framework/report.py compare --current <out> --previous <old_out> --tol 0.02
+python framework/report.py html --current <out> --previous <old_out> --output report.html
+```
+
+Results go to `--e2e-out` (default `.azure-pipelines/scripts/e2e/tmp/out`): `summary_<device>.tsv`,
+`results_<device>.jsonl` and per-step logs under `logs/`. Quantized checkpoints are deleted
+after each case unless `E2E_KEEP_ARTIFACTS=1` is set.
+
+Environment variables:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `E2E_CACHE_DIR` | `.azure-pipelines/scripts/e2e/tmp` | Cache for tiny models, BF16 baselines and diffusion references |
+| `E2E_EVAL_TASK` | `lambada_openai` | lm-eval task |
+| `E2E_EVAL_LIMIT` / `E2E_SMOKE_LIMIT` | `1000` / `32` | lm-eval sample limit for accuracy / smoke cases |
+| `E2E_EVAL_BS` | `16` | lm-eval batch size |
+| `E2E_PYTHON` | current interpreter | Python used for the subprocesses |
+| `E2E_KEEP_ARTIFACTS` | unset | Keep quantized checkpoints |
+
+### Adding a case
+
+1. Add a `Case(...)` row to the matching file in `cases/` (set `group`, `model`, CLI `args`,
+   `devices`, `tier` and `check`).
+2. For `check="acc"` set `min_ratio`; for keyword checks set `expect`; set `compile="on"/"off"`
+   to assert the `torch.compile` state on XPU.
+3. A known failure gets `xfail="<reason and issue link>"`; it runs with `strict=True`, so the
+   marker must be removed once the bug is fixed.
+4. New models go into `framework/models.py`; new checkers into `framework/probes.py`.
+5. Check the result with `--e2e-dry-run` before pushing.
+
+### CI
+
+`weekly-test-e2e.yml` runs every Saturday 02:00 (Asia/Shanghai). Each group is a separate job
+(CPU on `INTEL-CPU`, XPU on `B60`) with its own job timeout. A `Summary` stage merges all
+`results_*.jsonl`, publishes the `e2e_summary` artifact (`summary.txt`, `regressions.txt` and a self-contained
+`report.html`) and reports regressions against the previous weekly run. It is not triggered by PRs; it can also be run manually, narrowed via the `cpuGroups`/`xpuGroups`/`caseFilter` parameters.
+The pipeline needs the `HF_TOKEN` secret variable (gated models such as Llama and FLUX.1-dev).
+`engine_vllm` cases are `SKIP-deps` unless vLLM is already installed in the XPU image.

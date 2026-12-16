@@ -1,0 +1,14 @@
+# Extra dependencies for the weekly CPU/XPU e2e matrix (.azure-pipelines/scripts/e2e/test_e2e_matrix.py).
+# Cases whose checker module is missing are recorded as SKIP-deps instead of failing.
+pytest
+lm_eval>=0.4.10
+diffusers
+pillow
+safetensors
+gguf
+sentencepiece
+protobuf
+compressed-tensors>=0.15.0
+# torchvision is installed by template/e2e-template.yml from the matching torch index.
+# llama-cpp-python (gguf_llamacpp) and vLLM-XPU (engine_vllm) are installed per group by
+# .azure-pipelines/scripts/e2e/run_e2e.sh.
