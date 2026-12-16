@@ -51,8 +51,8 @@ function check_storage_usage() {
     echo "##[group]check storage usage..."
     df -h
     du -sh /auto-round || true
-    du -sh /home/hostuser/.cache/huggingface || true
-    du -sh /home/hostuser/.cache/huggingface/hub/* || true
+    du -sh /srv/huggingface_cache || true
+    du -sh /srv/huggingface_cache/hub/* || true
     du -sh /home/hostuser/.venv || true
     echo "##[endgroup]"
 }
