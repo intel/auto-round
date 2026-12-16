@@ -16,9 +16,7 @@ jobs:
         with:
           script: |
             const body = [
-              "@chensuyue please review this fork PR.",
-              "",
-              "CI for fork PRs must be triggered manually by a repository member with:",
+              "CI for fork PRs must be triggered manually by a repository member after review, with:",
               "",
               "```text",
               "/azp run Unit-Test-AutoRound,Unit-Test-XPU-AutoRound,Unit-Test-CUDA-AutoRound,Performance-Test-AutoRound,Compatibility-Test-AutoRound",
