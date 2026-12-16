@@ -178,6 +178,39 @@ def test_sagev1_accepts_aligned_v_seq_stride(api, extra):
     torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
 
 
+def test_sagev1_rejects_misaligned_v_head_stride():
+    """P1: V head stride must keep every head's base slice 4-byte aligned.
+
+    First base ptr and seq pitch can be aligned while an odd head stride makes
+    later heads land on a misaligned base (silent wrong results otherwise).
+    """
+    q, k, v = _make_fused(1, 8, 8, 128, 128, "HND", torch.float16, seed=42)
+    per_head = v.shape[2] * v.shape[3]  # S * D
+    buf = torch.zeros(v.shape[1], per_head + 1, dtype=v.dtype, device=v.device)
+    for h in range(v.shape[1]):
+        buf[h, :per_head] = v[0, h].flatten()
+    v_bad_head = buf[:, :per_head].view_as(v)  # head stride = S*D + 1 (odd)
+    assert v_bad_head.data_ptr() % 4 == 0
+    assert v_bad_head.stride(2) == v.shape[3]  # seq pitch still aligned
+    assert v_bad_head.stride(1) % 2 == 1  # odd head stride
+    with pytest.raises(ValueError, match="head/batch strides"):
+        auto_round_kernel.sagev1(q, k, v_bad_head, tensor_layout="HND")
+
+
+def test_sagev1_rejects_misaligned_v_batch_stride():
+    """P1: V batch stride must keep every batch's base slice 4-byte aligned."""
+    q, k, v = _make_fused(2, 8, 8, 128, 128, "HND", torch.float16, seed=42)
+    per_batch = v.shape[1] * v.shape[2] * v.shape[3]  # Hkv * S * D
+    buf = torch.zeros(v.shape[0], per_batch + 1, dtype=v.dtype, device=v.device)
+    for b in range(v.shape[0]):
+        buf[b, :per_batch] = v[b].flatten()
+    v_bad_batch = buf[:, :per_batch].view_as(v)  # batch stride = Hkv*S*D + 1 (odd)
+    assert v_bad_batch.data_ptr() % 4 == 0
+    assert v_bad_batch.stride(0) % 2 == 1  # odd batch stride
+    with pytest.raises(ValueError, match="head/batch strides"):
+        auto_round_kernel.sagev1(q, k, v_bad_batch, tensor_layout="HND")
+
+
 def test_sagev1_gqa_strided_views():
     # GQA: fused buffer with Hq heads and 1 shared KV head, strided KV view.
     q, k, v = _make_fused(1, 16, 4, 256, 128, "HND", torch.float16, seed=11)

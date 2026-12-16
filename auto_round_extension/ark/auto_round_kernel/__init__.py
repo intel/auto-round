@@ -285,14 +285,24 @@ def _validate_v_strided_layout(tensor: torch.Tensor, tensor_layout: str) -> None
     """Validate that V's layout satisfies the Xe 2D block-load alignment constraints.
 
     The PV-half kernel reads V directly via 2D block loads (not through the
-    quantization kernels like Q/K), which require:
-    - Base pointer aligned to 4 bytes
-    - Sequence stride to be a multiple of 8 elements (16 bytes for fp16/bf16)
+    quantization kernels like Q/K), which require, for *every* (batch, head) slice
+    it addresses:
+    - The slice base pointer aligned to 4 bytes
+    - The sequence stride to be a multiple of 8 elements (16 bytes for fp16/bf16)
 
-    These are hardware constraints of the Xe 2D block-load instructions used by
-    the SAGE attention kernel. Violations cause silent wrong results.
+    The base pointer of the (b, h) slice is
+    ``data_ptr + (b * batch_stride + h * head_stride) * element_size``, so the
+    head- and batch-strides must keep every slice base 4-byte aligned as well. This
+    is why checking only the tensor's first address and the sequence pitch is not
+    enough: a misaligned head/batch stride makes later slices land on a misaligned
+    base and silently produce wrong results.
+
+    These are hardware constraints of the Xe 2D block-load instructions used by the
+    SAGE attention kernel. Violations cause silent wrong results.
     """
-    # Check base pointer alignment
+    element_size = tensor.element_size()
+
+    # Base pointer of the first slice.
     base_addr = tensor.data_ptr()
     if base_addr % _V_BASE_PTR_ALIGN_BYTES != 0:
         raise ValueError(
@@ -301,19 +311,36 @@ def _validate_v_strided_layout(tensor: torch.Tensor, tensor_layout: str) -> None
             f"Call V.contiguous() to fix this."
         )
 
-    # Check sequence stride alignment
     layout = _normalize_tensor_layout(tensor_layout)
     if layout == "HND":
-        seq_stride = tensor.stride(2)  # stride along S dimension
+        batch_stride, head_stride, seq_stride, _ = tensor.stride()
     else:  # NHD
-        seq_stride = tensor.stride(1)  # stride along S dimension
+        batch_stride, seq_stride, head_stride, _ = tensor.stride()
 
+    # Sequence stride must be a multiple of the block-load element alignment.
     if seq_stride % _V_STRIDE_ELEM_ALIGN != 0:
         raise ValueError(
             f"V sequence stride {seq_stride} is not a multiple of {_V_STRIDE_ELEM_ALIGN} elements. "
             f"The PV-half kernel uses Xe 2D block loads which require seq-stride alignment to "
-            f"{_V_STRIDE_ELEM_ALIGN} elements ({_V_STRIDE_ELEM_ALIGN * tensor.element_size()} bytes). "
+            f"{_V_STRIDE_ELEM_ALIGN} elements ({_V_STRIDE_ELEM_ALIGN * element_size} bytes). "
             f"Current alignment: {seq_stride % _V_STRIDE_ELEM_ALIGN} elements off. "
+            f"Call V.contiguous() to fix this."
+        )
+
+    # Every (batch, head) slice must keep a 4-byte-aligned base. The byte offset of a
+    # slice relative to the first one is (b * batch_stride + h * head_stride) * element_size;
+    # for this to stay aligned for all b/h, both head and batch strides (in bytes) must
+    # be multiples of the base alignment.
+    head_stride_bytes = head_stride * element_size
+    batch_stride_bytes = batch_stride * element_size
+    if head_stride_bytes % _V_BASE_PTR_ALIGN_BYTES != 0 or batch_stride_bytes % _V_BASE_PTR_ALIGN_BYTES != 0:
+        raise ValueError(
+            f"V head/batch strides ({head_stride}, {batch_stride} elements = "
+            f"{head_stride_bytes}, {batch_stride_bytes} bytes) break per-slice base "
+            f"alignment. The PV-half kernel uses Xe 2D block loads which require every "
+            f"(batch, head) slice base to be {_V_BASE_PTR_ALIGN_BYTES}-byte aligned, i.e. "
+            f"head and batch strides must be multiples of "
+            f"{_V_BASE_PTR_ALIGN_BYTES // element_size} elements. "
             f"Call V.contiguous() to fix this."
         )
 
@@ -1571,8 +1598,9 @@ def sagev1(
       the strided quantization kernels, so fused-QKV views are read directly
       without materializing contiguous copies.
     - V is read by the PV-half kernel through Xe 2D block loads, which impose
-      hardware alignment constraints:
-        * V base pointer must be 4-byte aligned;
+      hardware alignment constraints on *every* (batch, head) slice:
+        * each slice base pointer must be 4-byte aligned (so head and batch
+          strides must also be multiples of 4 bytes / 2 elements for fp16/bf16);
         * V sequence stride must be a multiple of 8 elements
           (16 bytes for fp16/bf16).
       If V violates these, a ``ValueError`` is raised -- call ``V.contiguous()``
@@ -1742,10 +1770,11 @@ def sagev1_pvi8(
     - Like :func:`sagev1`, Q/K/V may be non-contiguous fused-QKV views with a
       contiguous head dimension; real strides are forwarded to the strided
       quantization kernels for zero-copy reads.
-    - V is read by the PV kernel through Xe 2D block loads, requiring a 4-byte
-      aligned base pointer and a sequence stride that is a multiple of 8 elements
-      (16 bytes for fp16/bf16). Misaligned V raises ``ValueError``; call
-      ``V.contiguous()`` to fix it.
+    - V is read by the PV kernel through Xe 2D block loads, requiring every
+      (batch, head) slice base to be 4-byte aligned (head/batch strides must be
+      multiples of 2 elements for fp16/bf16) and a sequence stride that is a
+      multiple of 8 elements (16 bytes for fp16/bf16). Misaligned V raises
+      ``ValueError``; call ``V.contiguous()`` to fix it.
     """
     if quant_block_size <= 0:
         return sdpa(
