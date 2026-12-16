@@ -1240,9 +1240,7 @@ class TestHandleSpecialModelGemma4TextOnly:
         from auto_round.special_model_handler import core, gemma4
 
         calls = []
-        monkeypatch.setattr(
-            gemma4, "_attach_gemma4_unified_rotary_emb", lambda m: calls.append("unified")
-        )
+        monkeypatch.setattr(gemma4, "_attach_gemma4_unified_rotary_emb", lambda m: calls.append("unified"))
         monkeypatch.setattr(gemma4, "_attach_gemma4_rotary_emb", lambda m: calls.append("base"))
         model = self._model("gemma4_unified_text")
 
