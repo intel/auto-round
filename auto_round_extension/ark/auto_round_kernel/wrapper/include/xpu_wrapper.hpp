@@ -619,31 +619,20 @@ class XpuWrapper {
     return true;
   }
 
-  // M>1 (2..128) K64 split-K4 DPAS, off by default (ARK_WOQ_S4_DPAS_MGT1=split4).
-  // Reuses the M=1 structural rule (N<=65536, N%tile_n, K%(4*max(64,gs))==0,
-  // K*N>16MiB) but drops the GEMV amortization rationale -- for M>1 the
-  // baseline is the K32-unsplit DPAS, not GEMV. Each M range rides the
-  // corresponding unsplit tile at K=64 instead of K=32. Scratch is sized
-  // 4*m*n floats (up to 128 MiB for m=128, n=65536).
   static bool woq_try_s4_dpas_split4_mgt1(sycl::queue* queue, size_t m, QuantParam* params, const void* matA,
-                                          const void* blobB, void* matC, const void* bias, BTLA_DTYPE outt,
-                                          size_t blob_count) {
+                                        const void* blobB, void* matC, const void* bias, BTLA_DTYPE outt,
+                                        size_t blob_count) {
     using namespace dense_woq_s4_dpas;
     if (m < 2) return false;
     const char* setting = std::getenv("ARK_WOQ_S4_DPAS_MGT1");
     const bool split4 = setting && std::strcmp(setting, "split4") == 0;
+    const bool k32_split4 = m > 32 && setting && std::strcmp(setting, "k32_split4") == 0;
+    const bool device_split4 = m >= 64 && params->n >= 512 &&
+                   (!setting || !*setting || std::strcmp(setting, "auto") == 0);
     // m=32 with blocksize==k is the single-group N=256 path; the K64 route has
     // no N=256 m32 tile, so fall back to the unsplit route for that case.
     const bool m32_n256 = (m == 32) && (params->blocksize == params->k);
-    // K64 split-K4 always wins for M<=32 (median 1.2-1.4x). At M=64/128 the
-    // boundary is N, not K: with N<=2048 the unsplit K32 tile is too small to
-    // fill the GPU, so the 4-way K parallelism pays off (1.68-2.07x at N=2048
-    // with large K; N=4096 is a modest win for M=64 and flat for M=128). At
-    // N>=8192 the unsplit tile already fills the GPU, so the 4*M*N partial
-    // buffer and the reduce pass are pure overhead and split4 loses at every K
-    // (0.30-0.98x). So only let M>32 run split4 at N<=2048.
-    const bool use_split = (m > 32) && (params->n <= 2048);
-    if (!split4 || m32_n256 || !(use_split || m <= 32) ||
+    if ((!split4 && !k32_split4 && !device_split4) || m32_n256 || (m > 32 && params->n > 2048) ||
         params->n > kWoqS4SplitK4MaxN ||
         params->n % woq_s4_dpas_tile_n(m, params) != 0 ||
         outt != BTLA_DTYPE::F16 || !has_dpas_scale_layout(params, blob_count) ||
@@ -654,12 +643,38 @@ class XpuWrapper {
     if (!queue->is_in_order() || queue->ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) {
       return false;
     }
+    bool use_k32_split4 = k32_split4;
+    if (device_split4) {
+      const auto device = queue->get_device();
+      constexpr uint32_t cri_device_id = 0x674f;
+      bool is_cri = false;
+      try {
+        if (device.has(sycl::aspect::ext_intel_device_id)) {
+          is_cri = device.get_info<sycl::ext::intel::info::device::device_id>() == cri_device_id;
+        }
+      } catch (const sycl::exception&) {
+        is_cri = false;
+      }
+      if (is_cri && (params->n != 2048 || params->k < 12288)) return false;
+      use_k32_split4 = !is_cri;
+    }
     const size_t scratch_bytes = kSplitK4Parts * m * static_cast<size_t>(params->n) * sizeof(float);
     auto* partials = static_cast<float*>(
         DeviceMemoryPool::Instance()->get_scratch_mem(scratch_bytes, kWoqS4SplitK4ScratchLoc, queue));
     if (!partials) return false;
     const auto* scales = reinterpret_cast<const int8_t*>(blobB) + get_dpas_scale_offset(params);
     const int im = static_cast<int>(m);
+    if (use_k32_split4) {
+      const int tile_m = m <= 64 ? 64 : 128;
+      if (env_params::Instance()->verbose <= 1) {
+        std::fprintf(stdout, "[ARK_WOQ_S4_DPAS] launch:dpas_w4a16_dense_policy_m_%d_n256_k32_split4 "
+                             "m=%zu n=%d k=%d blocksize=%d scale_layout=group_n\n",
+                     tile_m, m, params->n, params->k, params->blocksize);
+      }
+      const auto run = tile_m == 64 ? detail::run_m64_n256_k32_split4_group_n : detail::run_m128_n256_k32_split4_group_n;
+      run(queue, matA, blobB, scales, bias, matC, partials, im, params->n, params->k, params->blocksize);
+      return true;
+    }
     if (env_params::Instance()->verbose <= 1) {
       const char* name = (m <= 4)   ? "dpas_w4a16_dense_policy_m_4_n128_k64_split4"
                       : (m <= 8)    ? "dpas_w4a16_dense_policy_m_8_n128_k64_split4"
