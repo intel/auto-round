@@ -364,8 +364,19 @@ def test_dense_s4_dpas_non_tile_aligned_m_accuracy_and_output_bounds():
         _assert_ark_woqgemm_matches_reference_with_output_bounds(m)
 
 
-@pytest.mark.parametrize("m,policy", [(4, "split4"), (8, "split4"), (64, None), (65, None)])
-def test_dense_s4_dpas_split4_mgt1_accuracy_and_output_bounds(monkeypatch, m, policy):
+@pytest.mark.parametrize(
+    "m,n,k,policy",
+    [
+        (4, 2048, 12288, "split4"),
+        (8, 2048, 12288, "split4"),
+        (64, 2048, 12288, None),
+        (65, 2048, 12288, None),
+        (32, 3072, 5632, None),
+        (33, 3072, 5632, None),
+        (64, 256, 67584, None),
+    ],
+)
+def test_dense_s4_dpas_split4_mgt1_accuracy_and_output_bounds(monkeypatch, m, n, k, policy):
     if not hasattr(torch, "xpu") or not torch.xpu.is_available():
         raise unittest.SkipTest("No XPU Device")
 
@@ -373,7 +384,7 @@ def test_dense_s4_dpas_split4_mgt1_accuracy_and_output_bounds(monkeypatch, m, po
         monkeypatch.delenv(MGT1_SPLIT4_SWITCH, raising=False)
     else:
         monkeypatch.setenv(MGT1_SPLIT4_SWITCH, policy)
-    _assert_ark_woqgemm_matches_reference_with_output_bounds(m, n=2048, k=12288, blocksize=128)
+    _assert_ark_woqgemm_matches_reference_with_output_bounds(m, n=n, k=k, blocksize=128)
 
 
 def test_dense_s4_dpas_split4_scratch_growth(monkeypatch):
