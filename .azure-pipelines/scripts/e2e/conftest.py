@@ -83,37 +83,44 @@ class E2EContext:
     recorder: Recorder
     acc: dict = field(default_factory=dict)
     _baselines: dict = field(default_factory=dict)
+    baseline_secs: float = 0.0  # recorded on the baseline row, excluded from the case that triggered it
 
-    def baseline(self, model_key: str, group: str) -> float | None:
-        """BF16 lm-eval accuracy of the original model on this device, cached across runs."""
-        if model_key in self._baselines:
-            return self._baselines[model_key]
+    def baseline(self, model_key: str, group: str, limit: int = runner.EVAL_LIMIT) -> dict | None:
+        """BF16 lm-eval ``{"acc", "ppl"}`` of the original model on this device, cached across runs."""
+        key = (model_key, limit)
+        if key in self._baselines:
+            return self._baselines[key]
         stamp = "-".join(
-            [model_key, self.device, runner.EVAL_TASK, str(runner.EVAL_LIMIT)]
+            [model_key, self.device, runner.EVAL_TASK, str(limit)]
             + [f"{p}{_pkg_version(p)}" for p in ("torch", "transformers", "lm_eval")]
         )
         cache = Path(CACHE_ROOT) / "baselines" / f"{stamp}.json"
-        acc = None
+        metrics = None
+        secs = None
         if cache.is_file():
-            acc = json.loads(cache.read_text())["acc"]
+            metrics = json.loads(cache.read_text())
             note = f"cached {cache.name}"
         else:
             res = runner.run(
-                runner.eval_cmd(reference_path(model_key), self.device, runner.EVAL_LIMIT),
-                self.out / "logs" / f"baseline-{model_key}.log",
+                runner.eval_cmd(reference_path(model_key), self.device, limit),
+                self.out / "logs" / f"baseline-{model_key}-limit{limit}.log",
                 timeout=3 * 3600,
             )
+            secs = round(res.secs, 1)
+            self.baseline_secs += res.secs
             acc = runner.parse_acc(res.text) if res.ok else None
-            note = "bf16" if acc is not None else runner.error_hint(res.text)
             if acc is not None:
+                metrics = {"acc": acc, "ppl": runner.parse_ppl(res.text)}
                 cache.parent.mkdir(parents=True, exist_ok=True)
-                cache.write_text(json.dumps({"acc": acc}))
+                cache.write_text(json.dumps(metrics))
+            note = f"bf16 limit={limit}" if metrics is not None else runner.error_hint(res.text)
         self.recorder.record(
-            device=self.device, group=group, tier="baseline", case=f"bf16:{model_key}",
-            status="PASS" if acc is not None else "FAIL-infer", metric=acc, note=note,
+            device=self.device, group=group, tier="baseline", case=f"bf16:{model_key}@{limit}",
+            status="PASS" if metrics is not None else "FAIL-infer", secs=secs,
+            metric=None if metrics is None else metrics["acc"], note=note,
         )  # fmt: skip
-        self._baselines[model_key] = acc
-        return acc
+        self._baselines[key] = metrics
+        return metrics
 
 
 @pytest.fixture(scope="session")

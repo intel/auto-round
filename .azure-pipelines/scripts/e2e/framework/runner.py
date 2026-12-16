@@ -33,6 +33,8 @@ EVAL_LIMIT = int(os.environ.get("E2E_EVAL_LIMIT", "1000"))
 SMOKE_LIMIT = int(os.environ.get("E2E_SMOKE_LIMIT", "32"))
 EVAL_BS = int(os.environ.get("E2E_EVAL_BS", "16"))
 CALIB_ARGS = ("--nsamples", "32", "--seqlen", "512")
+# ``load`` checks: quantized perplexity may be at most this multiple of the BF16 perplexity (same task/limit).
+SMOKE_PPL_RATIO = float(os.environ.get("E2E_SMOKE_PPL_RATIO", "3.0"))
 PROBES = str(Path(__file__).with_name("probes.py"))
 RESULT_TAG = "E2E_RESULT "
 
@@ -111,6 +113,7 @@ def probe_cmd(kind: str, **kwargs) -> list[str]:
 _COMPILE_RE = re.compile(r"`torch\.compile` is (enabled|disabled)")
 _NAN_RE = re.compile(r"loss[^,\n]*\bnan\b|nan loss", re.IGNORECASE)
 _ACC_RE = re.compile(r"\|\s*acc\s*\|[^|]*\|\s*([0-9.]+|nan|NaN)")
+_PPL_RE = re.compile(r"\|\s*perplexity\s*\|[^|]*\|\s*([0-9.eE+]+|nan|NaN|inf)")
 _ERR_RE = re.compile(r"(Error|error|Traceback|Killed)")
 
 
@@ -125,16 +128,25 @@ def has_nan_loss(text: str) -> bool:
     return bool(_NAN_RE.search(text))
 
 
-def parse_acc(text: str) -> float | None:
-    """Last ``acc`` value of the lm-eval table; ``None`` if absent or NaN."""
-    vals = _ACC_RE.findall(text)
+def _last_finite(regex: re.Pattern, text: str) -> float | None:
+    vals = regex.findall(text)
     if not vals:
         return None
     try:
         val = float(vals[-1])
     except ValueError:
         return None
-    return None if math.isnan(val) else val
+    return val if math.isfinite(val) else None
+
+
+def parse_acc(text: str) -> float | None:
+    """Last ``acc`` value of the lm-eval table; ``None`` if absent or NaN."""
+    return _last_finite(_ACC_RE, text)
+
+
+def parse_ppl(text: str) -> float | None:
+    """Last ``perplexity`` value of the lm-eval table (lambada reports one); ``None`` if absent or non-finite."""
+    return _last_finite(_PPL_RE, text)
 
 
 def parse_probe(text: str) -> dict | None:

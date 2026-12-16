@@ -83,7 +83,10 @@ def _score(row: dict) -> float | None:
 
 
 def find_regressions(cur: dict, prev: dict, tol: float) -> dict[tuple[str, str], str]:
-    """Cases whose metric dropped by more than ``tol`` or that went PASS -> FAIL, with a description."""
+    """Cases whose metric dropped by more than ``tol`` or that went PASS -> FAIL, with a description.
+
+    Smoke rows are gated absolutely (their metric is a perplexity, where lower is better) and skip the delta check.
+    """
     found = {}
     for key, row in sorted(cur.items()):
         old = prev.get(key)
@@ -91,6 +94,8 @@ def find_regressions(cur: dict, prev: dict, tol: float) -> dict[tuple[str, str],
             continue
         if old["status"] == "PASS" and row["status"].startswith("FAIL"):
             found[key] = f"{old['status']} -> {row['status']}"
+            continue
+        if row.get("tier") == "smoke":
             continue
         a, b = _score(row), _score(old)
         if a is not None and b is not None and a < b - tol:

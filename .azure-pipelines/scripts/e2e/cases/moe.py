@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""MoE cases: seeded tiny Qwen3-MoE (compile rule, expert quantization) and a real small MoE."""
+"""MoE cases: seeded tiny Qwen3-MoE (compile rule, expert quantization) and a real small MoE (OLMoE)."""
 
 from ..framework.cases import Case
 
@@ -33,14 +33,14 @@ CASES = [
     _tiny("moe-optrtn", "multimodal_light", "off", "--iters", "0", devices=CPU),
     _tiny("moe-ar-i1", "multimodal_light", "on", "--iters", "1", devices=CPU),
     Case(
-        "qmoe-ar",
+        "olmoe-ar",
         "moe",
-        "qwen_moe",
+        "olmoe",
         ("--iters", "200"),
         devices=XPU,
         tier="coverage",
         check="acc",
-        min_ratio=0.90,
+        min_ratio=0.85,
         compile="on",
         calib=False,
     ),

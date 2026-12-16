@@ -50,6 +50,7 @@ class Case:
     check: str = "load"
     compile: str | None = None  # "on" / "off" / None (unchecked)
     min_ratio: float | None = None  # acc: quantized/BF16 ; diffusion: cosine similarity floor
+    max_ppl_ratio: float | None = None  # load: quantized/BF16 perplexity ceiling (default runner.SMOKE_PPL_RATIO)
     expect: str | None = None  # keyword for generate/gguf/vllm/vlm/omni checks
     calib: bool = True  # add the short calibration budget (--nsamples 32 --seqlen 512)
     timeout: int | None = None

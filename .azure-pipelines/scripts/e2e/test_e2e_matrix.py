@@ -22,6 +22,7 @@ import importlib.util
 import os
 import shlex
 import shutil
+import time
 from pathlib import Path
 
 import pytest
@@ -75,6 +76,27 @@ def _check_text(case: Case, result: dict, log: Path) -> str:
     return text[:60].replace("\n", " ")
 
 
+def _baseline_log(e2e, case: Case, limit: int) -> Path:
+    return e2e.out / "logs" / f"baseline-{case.model}-limit{limit}.log"
+
+
+def _check_ppl(case: Case, e2e, text: str, limit: int, log: Path) -> tuple[float, float | None, str]:
+    """Smoke-level numerics: finite perplexity within ``max_ppl_ratio`` of BF16 on the same samples.
+
+    Accuracy alone is not usable here: tiny/truncated models (e.g. 2-layer Qwen3) score 0 on lambada.
+    """
+    ppl = runner.parse_ppl(text)
+    if ppl is None:
+        raise CaseFailure("FAIL-nan", "perplexity missing or non-finite", log)
+    base = e2e.baseline(case.model, case.group, limit)
+    if base is None or base.get("ppl") is None:
+        raise CaseFailure("FAIL-baseline", "BF16 perplexity baseline unavailable", _baseline_log(e2e, case, limit))
+    ceiling = base["ppl"] * (case.max_ppl_ratio or runner.SMOKE_PPL_RATIO)
+    if ppl > ceiling:
+        raise CaseFailure("FAIL-acc", f"ppl={ppl:.4g} > {ceiling:.4g} (bf16={base['ppl']:.4g})", log)
+    return ppl, base["ppl"], f"ppl<={ceiling:.4g} limit={limit}"
+
+
 def _run_case(case: Case, e2e) -> tuple[float | None, float | None, str, str | None]:
     """Quantize + verify. Returns (metric, baseline, note, compile_state); raises CaseFailure."""
     logs = e2e.out / "logs"
@@ -112,13 +134,12 @@ def _run_case(case: Case, e2e) -> tuple[float | None, float | None, str, str | N
         if acc is None:
             raise CaseFailure("FAIL-infer", runner.error_hint(res.text), check_log)
         if case.check == "load":
-            return acc, None, f"limit={limit}", got
+            return (*_check_ppl(case, e2e, res.text, limit, check_log), got)
         e2e.acc[case.id] = acc
         base = e2e.baseline(case.model, case.group)
         if base is None:
-            raise CaseFailure(
-                "FAIL-baseline", "BF16 baseline unavailable", e2e.out / "logs" / f"baseline-{case.model}.log"
-            )
+            raise CaseFailure("FAIL-baseline", "BF16 baseline unavailable", _baseline_log(e2e, case, runner.EVAL_LIMIT))
+        base = base["acc"]
         floor = base * case.min_ratio
         if acc < floor:
             raise CaseFailure(
@@ -153,20 +174,28 @@ def test_case(case: Case, e2e):
         pytest.skip(f"missing modules: {missing}")
     if e2e.dry_run:
         spec = MODELS[case.model]
-        cmd = runner.quant_cmd(spec.source, spec.extra_args, case.args, e2e.device, Path("<out>"), case.calib)
+        model = spec.source if spec.builder is None else f"<{case.model} built from {spec.source}>"
+        cmd = runner.quant_cmd(model, spec.extra_args, case.args, e2e.device, Path("<out>"), case.calib)
         e2e.recorder.record(**row, status="DRY", note=shlex.join(cmd))
         return
+    t0, b0 = time.monotonic(), e2e.baseline_secs
+
+    def elapsed() -> float:  # BF16 baselines triggered by this case carry their own time
+        return round(time.monotonic() - t0 - (e2e.baseline_secs - b0), 1)
+
     try:
         metric, base, note, got = _run_case(case, e2e)
     except CaseFailure as err:
-        e2e.recorder.record(**row, status=err.status, note=err.note, compile=f"{case.compile}/-")
+        e2e.recorder.record(**row, status=err.status, secs=elapsed(), note=err.note, compile=f"{case.compile}/-")
         pytest.fail(f"[{case.id}] {err}\nlog: {err.log}\n{_tail(err.log)}", pytrace=False)
     finally:
         # Quantized checkpoints are large and are not uploaded; logs and results stay.
         if not os.environ.get("E2E_KEEP_ARTIFACTS"):
             for sub in ("cases", "work"):
                 shutil.rmtree(e2e.out / sub / e2e.device / case.id, ignore_errors=True)
-    e2e.recorder.record(**row, status="PASS", metric=metric, baseline=base, note=note, compile=f"{case.compile}/{got}")
+    e2e.recorder.record(
+        **row, status="PASS", secs=elapsed(), metric=metric, baseline=base, note=note, compile=f"{case.compile}/{got}"
+    )
 
 
 def test_order(order_check: OrderCheck, e2e):

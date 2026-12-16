@@ -5,7 +5,9 @@ lm_eval>=0.4.10
 diffusers
 pillow
 safetensors
-gguf
+# The bundled llama.cpp converter (auto_round/export/formats/gguf/LLAMA_CPP_CONVERSION_COMMIT) needs gguf-py from
+# the same commit; PyPI gguf 0.19.0 lacks e.g. MODEL_ARCH.DFLASH. Bump together with that file.
+gguf @ git+https://github.com/ggml-org/llama.cpp.git@01818e4956858fe225a6875aae88b4cbee0b319e#subdirectory=gguf-py
 sentencepiece
 protobuf
 compressed-tensors>=0.15.0

@@ -31,7 +31,7 @@ CI: `.azure-pipelines/weekly-test-e2e.yml` (weekly).
 | `acc_dense` | CPU (subset), XPU | Qwen3-0.6B lambada accuracy vs BF16 (`min_ratio`) plus ordering checks (e.g. AutoRound ≥ RTN) |
 | `cov_llama` | XPU | Llama algorithm coverage (RTN, AutoRound, AWQ, TEQ, Hadamard, QuaRot, SpinQuant) |
 | `train` | XPU | QAT, QAD, AutoRound + QAD |
-| `moe` | XPU | Tiny Qwen3-MoE and Qwen1.5-MoE-A2.7B |
+| `moe` | XPU | Tiny Qwen3-MoE and OLMoE-1B-7B |
 | `vlm_omni` | XPU | Qwen2.5-VL (text / non-text quantization) and Qwen2.5-Omni |
 | `diffusion` | XPU | FLUX.1-schnell, SDXL, SVDQuant |
 | `multimodal_light` | CPU | Tiny MoE / VL / FLUX models |
@@ -76,6 +76,7 @@ Environment variables:
 | `E2E_EVAL_TASK` | `lambada_openai` | lm-eval task |
 | `E2E_EVAL_LIMIT` / `E2E_SMOKE_LIMIT` | `1000` / `32` | lm-eval sample limit for accuracy / smoke cases |
 | `E2E_EVAL_BS` | `16` | lm-eval batch size |
+| `E2E_SMOKE_PPL_RATIO` | `3.0` | Smoke (`load`) cases: max quantized/BF16 lambada perplexity on the same samples |
 | `E2E_PYTHON` | current interpreter | Python used for the subprocesses |
 | `E2E_KEEP_ARTIFACTS` | unset | Keep quantized checkpoints |
 
@@ -83,7 +84,7 @@ Environment variables:
 
 1. Add a `Case(...)` row to the matching file in `cases/` (set `group`, `model`, CLI `args`,
    `devices`, `tier` and `check`).
-2. For `check="acc"` set `min_ratio`; for keyword checks set `expect`; set `compile="on"/"off"`
+2. For `check="acc"` set `min_ratio`; `check="load"` compares perplexity with BF16 (override with `max_ppl_ratio`); for keyword checks set `expect`; set `compile="on"/"off"`
    to assert the `torch.compile` state on XPU.
 3. A known failure gets `xfail="<reason and issue link>"`; it runs with `strict=True`, so the
    marker must be removed once the bug is fixed.
@@ -96,5 +97,6 @@ Environment variables:
 (CPU on `INTEL-CPU`, XPU on `B60`) with its own job timeout. A `Summary` stage merges all
 `results_*.jsonl`, publishes the `e2e_summary` artifact (`summary.txt`, `regressions.txt` and a self-contained
 `report.html`) and reports regressions against the previous weekly run. It is not triggered by PRs; it can also be run manually, narrowed via the `cpuGroups`/`xpuGroups`/`caseFilter` parameters.
-The pipeline needs the `HF_TOKEN` secret variable (gated models such as Llama and FLUX.1-dev).
+All models are downloaded from the Hugging Face Hub (no local mirrors). The pipeline needs the `HF_TOKEN` secret
+variable, and the token must have access to the gated `meta-llama/Llama-3.2-1B` and `black-forest-labs/FLUX.1-schnell`.
 `engine_vllm` cases are `SKIP-deps` unless vLLM is already installed in the XPU image.

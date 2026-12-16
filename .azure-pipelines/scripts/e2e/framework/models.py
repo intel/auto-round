@@ -33,19 +33,6 @@ class ModelSpec:
     build_version: int = 1  # bump to invalidate cached tiny builds
 
 
-def get_model_path(model_name: str) -> str:
-    """Prefer the CI model mirrors over a Hub download."""
-    model_name = model_name.rstrip("/")
-    for path in (
-        f"/data/auto_round/models/{model_name}",
-        f"/models/{model_name.split('/')[-1]}",
-        f"/dataset/{model_name.split('/')[-1]}",
-    ):
-        if os.path.exists(path):
-            return path
-    return model_name
-
-
 _LAYER_KEYS = ("num_hidden_layers", "num_layers", "num_single_layers", "depth", "n_layers", "n_layer")
 
 
@@ -75,6 +62,17 @@ def _shrink_config(cfg, num_layers: int, overrides: dict | None = None) -> None:
         for sub in ("text_config", "vision_config"):
             if getattr(cfg, sub, None) is not None:
                 _apply(getattr(cfg, sub))
+
+
+def _build_truncated_llm(src: str, dst: str, num_layers: int = 2) -> None:
+    """Real weights of the first ``num_layers`` decoder blocks, saved as a standalone checkpoint."""
+    import torch
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+
+    cfg = AutoConfig.from_pretrained(src)
+    _shrink_config(cfg, num_layers)
+    AutoModelForCausalLM.from_pretrained(src, config=cfg, dtype=torch.bfloat16).save_pretrained(dst)
+    AutoTokenizer.from_pretrained(src).save_pretrained(dst)
 
 
 def _build_tiny_qwen3_moe(src: str, dst: str) -> None:
@@ -116,7 +114,6 @@ def _build_tiny_qwen25_vl(src: str, dst: str, num_layers: int = 2) -> None:
 def _build_tiny_flux(src: str, dst: str, num_layers: int = 1) -> None:
     """Random-weight FLUX pipeline: every component is rebuilt from a shrunken config (no weight download)."""
     import importlib
-    import shutil
 
     import torch
 
@@ -130,12 +127,9 @@ def _build_tiny_flux(src: str, dst: str, num_layers: int = 1) -> None:
         "intermediate_size": 256,
     }
     weights = ("*.safetensors", "*.safetensors.index.json", "*.bin", "*.pth")
-    if os.path.isdir(src):
-        shutil.copytree(src, dst, ignore=shutil.ignore_patterns(*weights), dirs_exist_ok=True)
-    else:
-        from huggingface_hub import snapshot_download
+    from huggingface_hub import snapshot_download
 
-        snapshot_download(repo_id=src, local_dir=dst, ignore_patterns=list(weights))
+    snapshot_download(repo_id=src, local_dir=dst, ignore_patterns=list(weights))
     with open(os.path.join(dst, "model_index.json"), encoding="utf-8") as f:
         index = json.load(f)
     torch.manual_seed(0)
@@ -164,20 +158,24 @@ def _build_tiny_flux(src: str, dst: str, num_layers: int = 1) -> None:
 MODELS: dict[str, ModelSpec] = {
     # dense LLM
     "opt": ModelSpec("facebook/opt-125m"),
-    "qwen2l": ModelSpec("Qwen/Qwen3-0.6B", extra_args=("--num_hidden_layers", "2")),
+    # Built checkpoint (not ``--num_hidden_layers``) so the BF16 smoke baseline evaluates the same network.
+    "qwen2l": ModelSpec("Qwen/Qwen3-0.6B", builder=_build_truncated_llm),
     "qwen": ModelSpec("Qwen/Qwen3-0.6B"),
     "llama": ModelSpec("meta-llama/Llama-3.2-1B"),
     # low-precision input checkpoint (re-quantize / re-export path)
     "qwen_fp8": ModelSpec("RedHatAI/Qwen3-0.6B-FP8-BLOCK"),
     # MoE
     "tiny_moe": ModelSpec("Qwen/Qwen3-30B-A3B", builder=_build_tiny_qwen3_moe),
-    "qwen_moe": ModelSpec("Qwen/Qwen1.5-MoE-A2.7B"),
+    # ~14 GB in BF16: the BF16 baseline and tuning fit a 24 GB XPU.
+    "olmoe": ModelSpec("allenai/OLMoE-1B-7B-0924"),
     # VLM / Omni
     "tiny_vl": ModelSpec("Qwen/Qwen2.5-VL-3B-Instruct", kind="vlm", builder=_build_tiny_qwen25_vl),
     "qwen_vl": ModelSpec("Qwen/Qwen2.5-VL-3B-Instruct", kind="vlm"),
     "qwen_omni": ModelSpec("Qwen/Qwen2.5-Omni-3B", kind="omni"),
     # diffusion
-    "tiny_flux": ModelSpec("black-forest-labs/FLUX.1-dev", kind="diffusion", builder=_build_tiny_flux),
+    "tiny_flux": ModelSpec(
+        "black-forest-labs/FLUX.1-schnell", kind="diffusion", builder=_build_tiny_flux, build_version=2
+    ),
     "flux": ModelSpec("black-forest-labs/FLUX.1-schnell", kind="diffusion"),
     "sdxl": ModelSpec("stabilityai/stable-diffusion-xl-base-1.0", kind="diffusion"),
 }
@@ -186,7 +184,7 @@ MODELS: dict[str, ModelSpec] = {
 def resolve(key: str) -> tuple[str, tuple[str, ...]]:
     """Return (model path or HF id, extra CLI args); tiny models are built once and cached."""
     spec = MODELS[key]
-    src = get_model_path(spec.source)
+    src = spec.source
     if spec.builder is None:
         return src, spec.extra_args
     dst = os.path.join(CACHE_ROOT, "models", key)
@@ -207,4 +205,4 @@ def reference_path(key: str) -> str:
     """Original (unquantized) model of a case, used by BF16 references and pipeline reloads."""
     if MODELS[key].builder is not None:
         return resolve(key)[0]
-    return get_model_path(MODELS[key].source)
+    return MODELS[key].source

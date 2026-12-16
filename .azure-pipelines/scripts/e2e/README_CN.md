@@ -30,7 +30,7 @@ CI：`.azure-pipelines/weekly-test-e2e.yml`（每周）。
 | `acc_dense` | CPU（子集）、XPU | Qwen3-0.6B 的 lambada 精度对比 BF16（`min_ratio`），以及排序检查（如 AutoRound ≥ RTN） |
 | `cov_llama` | XPU | Llama 算法覆盖（RTN、AutoRound、AWQ、TEQ、Hadamard、QuaRot、SpinQuant） |
 | `train` | XPU | QAT、QAD、AutoRound + QAD |
-| `moe` | XPU | Tiny Qwen3-MoE 与 Qwen1.5-MoE-A2.7B |
+| `moe` | XPU | Tiny Qwen3-MoE 与 OLMoE-1B-7B |
 | `vlm_omni` | XPU | Qwen2.5-VL（仅文本 / 含非文本模块量化）与 Qwen2.5-Omni |
 | `diffusion` | XPU | FLUX.1-schnell、SDXL、SVDQuant |
 | `multimodal_light` | CPU | Tiny MoE / VL / FLUX 模型 |
@@ -74,13 +74,14 @@ python framework/report.py html --current <out> --previous <old_out> --output re
 | `E2E_EVAL_TASK` | `lambada_openai` | lm-eval 任务 |
 | `E2E_EVAL_LIMIT` / `E2E_SMOKE_LIMIT` | `1000` / `32` | 精度用例 / smoke 用例的 lm-eval 样本数上限 |
 | `E2E_EVAL_BS` | `16` | lm-eval batch size |
+| `E2E_SMOKE_PPL_RATIO` | `3.0` | smoke（`load`）用例：同一批样本上量化模型与 BF16 的 lambada 困惑度之比上限 |
 | `E2E_PYTHON` | 当前解释器 | 子进程使用的 Python |
 | `E2E_KEEP_ARTIFACTS` | 未设置 | 保留量化产物 |
 
 ### 新增用例
 
 1. 在 `cases/` 中对应文件里加一行 `Case(...)`（设置 `group`、`model`、CLI `args`、`devices`、`tier`、`check`）。
-2. `check="acc"` 需设置 `min_ratio`；关键字检查设置 `expect`；设置 `compile="on"/"off"` 可在 XPU 上断言
+2. `check="acc"` 需设置 `min_ratio`；`check="load"` 与 BF16 比较困惑度（可用 `max_ppl_ratio` 覆盖）；关键字检查设置 `expect`；设置 `compile="on"/"off"` 可在 XPU 上断言
    `torch.compile` 状态。
 3. 已知问题用 `xfail="<原因及 issue 链接>"` 标记；它以 `strict=True` 运行，bug 修复后必须移除该标记。
 4. 新模型加到 `framework/models.py`，新检查器加到 `framework/probes.py`。
@@ -91,5 +92,6 @@ python framework/report.py html --current <out> --previous <old_out> --output re
 `weekly-test-e2e.yml` 每周六 02:00（北京时间）运行。每个分组是一个独立 job（CPU 在 `INTEL-CPU`，
 XPU 在 `B60`），有各自的 job 超时。`Summary` stage 合并所有 `results_*.jsonl`，发布 `e2e_summary`
 artifact（含 `summary.txt`、`regressions.txt` 和自包含的 `report.html`），并与上一次每周运行对比报告回退。不由 PR 触发；也可手动运行，并可通过 `cpuGroups`/`xpuGroups`/`caseFilter` 参数缩小范围。
-pipeline 需要配置 secret 变量 `HF_TOKEN`（Llama、FLUX.1-dev 等 gated 模型需要）。
+所有模型都直接从 Hugging Face Hub 下载（不使用本地镜像）。pipeline 需要配置 secret 变量 `HF_TOKEN`，
+且该 token 需已获得 gated 模型 `meta-llama/Llama-3.2-1B` 和 `black-forest-labs/FLUX.1-schnell` 的访问权限。
 XPU 镜像中未预装 vLLM 时，`engine_vllm` 的用例记为 `SKIP-deps`。

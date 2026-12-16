@@ -39,10 +39,6 @@ function setup_environment() {
     export TQDM_MININTERVAL=60
     export HF_HUB_DISABLE_PROGRESS_BARS=1
     export LD_LIBRARY_PATH=${HOME}/.venv/lib/:$LD_LIBRARY_PATH
-    # Tiny-model builds and BF16 baselines are reused across weeks when /data is writable.
-    if [[ -z "${E2E_CACHE_DIR}" && -d /data && -w /data ]]; then
-        export E2E_CACHE_DIR=/data/auto_round/e2e_cache
-    fi
     mkdir -p "${E2E_OUT}"
 }
 

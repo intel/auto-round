@@ -48,6 +48,8 @@ CASES = [
         "MXFP8",
         "--iters",
         "0",
+        "--nsamples",
+        "8",
         devices=CPU,
         probe=TINY,
         tier="smoke",

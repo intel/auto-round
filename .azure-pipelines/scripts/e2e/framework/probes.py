@@ -18,6 +18,8 @@ Usage: ``python probes.py <generate|gguf|vllm|vlm|omni|diffusion> --model ... [-
 """
 
 import argparse
+import glob
+import inspect
 import json
 import os
 import sys
@@ -125,23 +127,74 @@ def probe_omni(args):
     messages = [{"role": "user", "content": [{"type": "text", "text": PROMPT}]}]
     text = processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
     inputs = processor(text=[text], return_tensors="pt").to(model.device)
+    # transformers 5.x replaced ``return_audio`` with ``generation_mode``; newer releases dropped the alias.
+    if "return_audio" in inspect.signature(model.generate).parameters:
+        text_only = {"return_audio": False}
+    else:
+        text_only = {"generation_mode": "text"}
     with torch.no_grad():
-        out = model.generate(**inputs, max_new_tokens=16, do_sample=False, return_audio=False)
-    seq = out[0] if isinstance(out, tuple) else out
+        out = model.generate(**inputs, max_new_tokens=16, do_sample=False, **text_only)
+    seq = out[0] if isinstance(out, tuple) else getattr(out, "sequences", out)
     answer = processor.batch_decode(seq[:, inputs["input_ids"].shape[1] :], skip_special_tokens=True)[0]
     emit(text=answer, finite=True, quantized_prefixes=layout)
 
 
-def _load_pipeline(path, reference, dtype):
+def _quant_config(path):
+    for name in ("quantization_config.json", "config.json"):
+        file = os.path.join(path, name)
+        if os.path.isfile(file):
+            with open(file, encoding="utf-8") as f:
+                cfg = json.load(f)
+            cfg = cfg.get("quantization_config", cfg) if name == "config.json" else cfg
+            if isinstance(cfg, dict) and "quant_method" in cfg:
+                return cfg
+    return None
+
+
+def _load_quantized_denoiser(cls, path, dtype, device):
+    """Rebuild an AutoRound-exported denoiser: diffusers has no AutoRound quantizer, so use AutoRound's loader."""
+    from types import SimpleNamespace
+
+    from safetensors.torch import load_file
+
+    from auto_round.inference.convert_model import convert_hf_model, post_init
+
+    model = cls.from_config(cls.load_config(path)).to(dtype)
+    model.register_to_config(quantization_config=SimpleNamespace(**_quant_config(path)))
+    model, backends = convert_hf_model(model, target_device=device)
+    state = {}
+    for file in sorted(glob.glob(os.path.join(path, "*.safetensors"))):
+        state.update(load_file(file))
+    missing, unexpected = model.load_state_dict(state, strict=False, assign=True)
+    if unexpected:
+        raise RuntimeError(f"unexpected keys in {path}: {unexpected[:5]} (+{max(len(unexpected) - 5, 0)})")
+    print(f"[probe] loaded {len(state)} tensors, {len(missing)} missing: {missing[:5]}", flush=True)
+    model = model.to(device)
+    post_init(model, backends)
+    return model
+
+
+def _load_pipeline(path, reference, dtype, device):
     from diffusers import DiffusionPipeline
 
-    if os.path.isfile(os.path.join(path, "model_index.json")):
-        return DiffusionPipeline.from_pretrained(path, torch_dtype=dtype)
-    # Component-only checkpoint: graft the quantized denoiser onto the reference pipeline.
+    is_pipeline = os.path.isfile(os.path.join(path, "model_index.json"))
     pipe = DiffusionPipeline.from_pretrained(reference, torch_dtype=dtype)
-    name = "transformer" if getattr(pipe, "transformer", None) is not None else "unet"
-    cls = type(getattr(pipe, name))
-    setattr(pipe, name, cls.from_pretrained(path, torch_dtype=dtype))
+    if path == reference:
+        return pipe
+    # Graft the quantized denoiser(s) of the exported pipeline (or component-only checkpoint) onto the reference.
+    for name in ("transformer", "transformer_2", "unet"):
+        if getattr(pipe, name, None) is None:
+            continue
+        comp = os.path.join(path, name) if is_pipeline else path
+        if not os.path.isdir(comp):
+            continue
+        cls = type(getattr(pipe, name))
+        if _quant_config(comp) is None:
+            setattr(pipe, name, cls.from_pretrained(comp, torch_dtype=dtype))
+        else:
+            setattr(pipe, name, _load_quantized_denoiser(cls, comp, dtype, device))
+        if not is_pipeline:
+            break
     return pipe
 
 
@@ -168,11 +221,11 @@ def probe_diffusion(args):
     if args.ref_cache and os.path.isfile(args.ref_cache):
         ref = np.load(args.ref_cache)
     else:
-        ref = _render(_load_pipeline(args.reference, args.reference, dtype), args)
+        ref = _render(_load_pipeline(args.reference, args.reference, dtype, args.device), args)
         if args.ref_cache:
             os.makedirs(os.path.dirname(args.ref_cache), exist_ok=True)
             np.save(args.ref_cache, ref)
-    img = _render(_load_pipeline(args.model, args.reference, dtype), args)
+    img = _render(_load_pipeline(args.model, args.reference, dtype, args.device), args)
     finite = bool(np.isfinite(img).all())
     a, b = img.reshape(-1).astype(np.float64), ref.reshape(-1).astype(np.float64)
     cos = float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12))
