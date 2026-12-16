@@ -563,12 +563,19 @@ class XpuWrapper {
 #if defined(ARK_XPU) && defined(ARK_SYCL_TLA)
   static constexpr size_t kWoqS4DpasMaxM = 128;
   static constexpr int kWoqS4SplitK4MaxN = 65536;
-  // Min K*N for split-K4 to amortize its fixed 4-kernel + 1 MiB scratch cost.
+  // Min K*N for split-K4 to amortize the extra reduction launch and scratch traffic.
   // 16 MiB of INT4 elements == 8 MiB of packed weight. The 8 MiB-weight band
   // (2048x8192 / 4096x4096 / 8192x2048) is run-to-run unstable (0.82–1.55x),
   // so strict > keeps it on GEMV.
   static constexpr size_t kWoqS4SplitK4MinKN = 16 * 1024 * 1024;
   static constexpr size_t kWoqS4SplitK4ScratchLoc = 15;
+
+  static float* woq_get_s4_split4_scratch(sycl::queue* queue, size_t bytes) {
+    auto* pool = DeviceMemoryPool::Instance();
+    const size_t current_bytes = pool->get_scratch_size(kWoqS4SplitK4ScratchLoc, queue);
+    if (current_bytes != 0 && current_bytes < bytes) queue->wait_and_throw();
+    return static_cast<float*>(pool->get_scratch_mem(bytes, kWoqS4SplitK4ScratchLoc, queue));
+  }
 
   static inline bool woq_s4_dpas_group_size_ok(int group_size) {
     return dense_woq_s4_dpas::is_supported_group_size(group_size);
@@ -605,8 +612,7 @@ class XpuWrapper {
       return false;
     }
     constexpr size_t scratch_bytes = kSplitK4Parts * kWoqS4SplitK4MaxN * sizeof(float);
-    auto* partials = static_cast<float*>(
-        DeviceMemoryPool::Instance()->get_scratch_mem(scratch_bytes, kWoqS4SplitK4ScratchLoc, queue));
+    auto* partials = woq_get_s4_split4_scratch(queue, scratch_bytes);
     if (!partials) return false;
     const auto* scales = reinterpret_cast<const int8_t*>(blobB) + get_dpas_scale_offset(params);
     if (env_params::Instance()->verbose <= 1) {
@@ -659,8 +665,7 @@ class XpuWrapper {
       use_k32_split4 = !is_cri;
     }
     const size_t scratch_bytes = kSplitK4Parts * m * static_cast<size_t>(params->n) * sizeof(float);
-    auto* partials = static_cast<float*>(
-        DeviceMemoryPool::Instance()->get_scratch_mem(scratch_bytes, kWoqS4SplitK4ScratchLoc, queue));
+    auto* partials = woq_get_s4_split4_scratch(queue, scratch_bytes);
     if (!partials) return false;
     const auto* scales = reinterpret_cast<const int8_t*>(blobB) + get_dpas_scale_offset(params);
     const int im = static_cast<int>(m);

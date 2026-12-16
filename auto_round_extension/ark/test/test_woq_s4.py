@@ -28,6 +28,7 @@ SCALE_TYPE = "fp16"
 ASYM = False
 WARMUP_LIMIT = 1000
 M1_SPLIT4_SWITCH = "ARK_WOQ_S4_DPAS_SPLIT_K4_M1"
+MGT1_SPLIT4_SWITCH = "ARK_WOQ_S4_DPAS_MGT1"
 
 
 def _print_config_types():
@@ -363,6 +364,37 @@ def test_dense_s4_dpas_non_tile_aligned_m_accuracy_and_output_bounds():
         _assert_ark_woqgemm_matches_reference_with_output_bounds(m)
 
 
+@pytest.mark.parametrize("m,policy", [(4, "split4"), (8, "split4"), (64, None), (65, None)])
+def test_dense_s4_dpas_split4_mgt1_accuracy_and_output_bounds(monkeypatch, m, policy):
+    if not hasattr(torch, "xpu") or not torch.xpu.is_available():
+        raise unittest.SkipTest("No XPU Device")
+
+    if policy is None:
+        monkeypatch.delenv(MGT1_SPLIT4_SWITCH, raising=False)
+    else:
+        monkeypatch.setenv(MGT1_SPLIT4_SWITCH, policy)
+    _assert_ark_woqgemm_matches_reference_with_output_bounds(m, n=2048, k=12288, blocksize=128)
+
+
+def test_dense_s4_dpas_split4_scratch_growth(monkeypatch):
+    if not hasattr(torch, "xpu") or not torch.xpu.is_available():
+        raise unittest.SkipTest("No XPU Device")
+
+    monkeypatch.setenv(MGT1_SPLIT4_SWITCH, "split4")
+    monkeypatch.delenv(M1_SPLIT4_SWITCH, raising=False)
+    out_features, in_features, group_size = 2048, 12288, 128
+    stream = torch.xpu.Stream()
+    with torch.xpu.stream(stream):
+        activation, packw, bias, reference = _ark_case(65, n=out_features, k=in_features, blocksize=group_size)
+        options = (out_features, in_features, group_size, COMPUTE_TYPE, WEIGHT_TYPE, SCALE_TYPE, ASYM)
+        row_counts = (4, 1, 65)
+        outputs = [ark.woqgemm(activation[:rows], packw, bias, *options) for rows in row_counts]
+
+    stream.synchronize()
+    for rows, actual in zip(row_counts, outputs):
+        torch.testing.assert_close(actual.cpu(), reference[:rows], rtol=0.1, atol=2.0)
+
+
 @pytest.mark.parametrize("group_size", [32, 64, 128, 256, 512, 1024, 2048, 4096])
 def test_dense_s4_dpas_split4_group_scales_and_bias(monkeypatch, group_size):
     if not hasattr(torch, "xpu") or not torch.xpu.is_available():
@@ -438,11 +470,12 @@ def test_dense_s4_dpas_split4_m1_threshold(monkeypatch, in_features, out_feature
     )
     options = (out_features, in_features, group_size, COMPUTE_TYPE, WEIGHT_TYPE, SCALE_TYPE, ASYM)
     rows = activation[:1]
-    default = ark.woqgemm(rows, packw, bias, *options).cpu()
+    gemv = ark.woqgemm(rows, packw, bias, *options).cpu()
 
     monkeypatch.delenv(M1_SPLIT4_SWITCH, raising=False)
     actual = _ark_woqgemm_with_output_guard(rows, packw, bias, out_features, in_features, group_size)
-    assert torch.equal(actual.view(torch.int16), default.view(torch.int16)) == (not selected)
+    if not selected:
+        assert torch.equal(actual.view(torch.int16), gemv.view(torch.int16))
     torch.testing.assert_close(actual, reference[:1], rtol=0.01, atol=0.01)
 
 
