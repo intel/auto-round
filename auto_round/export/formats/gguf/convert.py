@@ -180,27 +180,48 @@ def _iter_extra_tensors(cls):
     yield from extra_tensor.items()
 
 
-def get_restored_tensors(cls) -> Iterator[RestoredTensor]:
+def get_restored_tensors(cls, *, metadata_only: bool = False) -> Iterator[RestoredTensor]:
     written_hf_names = getattr(cls, "_gguf_written_hf_names", set())
     written_checkpoint_names = getattr(cls, "_gguf_written_checkpoint_names", set())
     cls.model.tensor_name_list = list(written_hf_names | written_checkpoint_names)
+    staging_writer = getattr(cls.model, "_gguf_staging_writer", None)
+    before_realize = (
+        staging_writer.ensure_active_for_hf_names if (staging_writer is not None and not metadata_only) else None
+    )
 
     pending_checkpoint_tensors = {}
-    for restored in HFCheckpointRestorer(cls.model, completed_hf_names=written_hf_names).iter_tensors():
-        tensor = restored.tensor_fn()
-        if tensor is None or tensor.numel() == 0:
-            pending_checkpoint_tensors[restored.checkpoint_name] = restored
-            continue
-        for tensor_name in (restored.checkpoint_name, *restored.hf_names):
-            if tensor_name not in cls.model.tensor_name_list:
-                cls.model.tensor_name_list.append(tensor_name)
-        yield RestoredTensor(
-            restored.checkpoint_name,
-            lambda tensor=tensor: tensor,
-            restored.hf_names,
-            restored.transform_kind,
-            restored.moe_sources,
-        )
+    try:
+        for restored in HFCheckpointRestorer(
+            cls.model,
+            completed_hf_names=written_hf_names,
+            before_realize=before_realize,
+        ).iter_tensors():
+            is_staged = staging_writer is not None and any(
+                staging_writer.owner_for_key(hf_name) is not None for hf_name in restored.hf_names
+            )
+            if metadata_only and is_staged:
+                for tensor_name in (restored.checkpoint_name, *restored.hf_names):
+                    if tensor_name not in cls.model.tensor_name_list:
+                        cls.model.tensor_name_list.append(tensor_name)
+                yield restored
+                continue
+            tensor = restored.tensor_fn()
+            if tensor is None or tensor.numel() == 0:
+                pending_checkpoint_tensors[restored.checkpoint_name] = restored
+                continue
+            for tensor_name in (restored.checkpoint_name, *restored.hf_names):
+                if tensor_name not in cls.model.tensor_name_list:
+                    cls.model.tensor_name_list.append(tensor_name)
+            yield RestoredTensor(
+                restored.checkpoint_name,
+                lambda tensor=tensor: tensor,
+                restored.hf_names,
+                restored.transform_kind,
+                restored.moe_sources,
+            )
+    finally:
+        if staging_writer is not None and not metadata_only:
+            staging_writer.deactivate()
 
     for name, tensor in _iter_extra_tensors(cls):
         pending = pending_checkpoint_tensors.pop(name, None)
@@ -761,16 +782,22 @@ def _gguf_writer_has_tensor(gguf_writer, tensor_name):
 
 def _count_attention_wv_tensors(cls):
     count = 0
-    for item in chain(cls.generate_extra_tensors(), cls.get_tensors()):
+    staging_writer = getattr(getattr(cls, "model", None), "_gguf_staging_writer", None)
+    tensor_iter = get_restored_tensors(cls, metadata_only=True) if staging_writer is not None else cls.get_tensors()
+    for item in chain(cls.generate_extra_tensors(), tensor_iter):
         restored = _to_restored_tensor(item)
         if restored.moe_sources:
             continue
         filtered = filter_restored_tensor(cls, restored)
         if filtered is None:
             continue
-        data_torch = filtered.tensor_fn()
-        if data_torch is None or data_torch.numel() == 0:
-            continue
+        is_staged = staging_writer is not None and any(
+            staging_writer.owner_for_key(hf_name) is not None for hf_name in restored.hf_names
+        )
+        if not is_staged:
+            data_torch = filtered.tensor_fn()
+            if data_torch is None or data_torch.numel() == 0:
+                continue
         modify_name = _special_name_handle(cls, filtered.checkpoint_name)
         try:
             new_name = cls.map_tensor_name(modify_name)
@@ -1154,7 +1181,7 @@ def prepare_tensors(cls):
             cls._gguf_written_hf_names.update(restored.hf_names)
 
         # # save cpu memory, but slow
-        if cls.low_cpu_mem_usage:
+        if cls.low_cpu_mem_usage and getattr(cls.model, "_gguf_staging_writer", None) is None:
             for weight_name in clean_weight_list:
                 if cls.model_arch == gguf.MODEL_ARCH.GEMMA:
                     continue

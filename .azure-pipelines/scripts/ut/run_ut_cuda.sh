@@ -102,6 +102,7 @@ function run_unit_test() {
     uv pip install -r unit/test_cuda/requirements.txt
     uv pip install -r unit/test_cuda/requirements_diffusion.txt
     uv pip install -U transformers chardet timm
+    uv pip install tokenicer==0.0.30
     uv pip uninstall torch torchvision
     uv pip install torch==${TORCH_VERSION} torchvision torchao --index-url https://download.pytorch.org/whl/cu132
     cd ${REPO_PATH} && uv pip install . && cd ${REPO_PATH}/test
@@ -234,10 +235,10 @@ function run_unit_test_vllm() {
     cd ${REPO_PATH}/test
     rm -rf .coverage* *.xml *.html
     uv pip install -r integration/test_cuda/requirements_vllm.txt \
-        --extra-index-url https://download.pytorch.org/whl/cu130 \
+        --extra-index-url https://download.pytorch.org/whl/cu132 \
         --index-strategy unsafe-best-match
-    local flashinfer_version=$(uv pip show flashinfer-python 2>/dev/null | grep -i "^Version" | awk '{print $2}')
-    uv pip install flashinfer-jit-cache==${flashinfer_version} --index-url https://flashinfer.ai/whl/cu130
+    # local flashinfer_version=$(uv pip show flashinfer-python 2>/dev/null | grep -i "^Version" | awk '{print $2}')
+    # uv pip install flashinfer-jit-cache==${flashinfer_version} --index-url https://flashinfer.ai/whl/cu130
     uv pip install -U chardet
     cd ${REPO_PATH} && uv pip install . && cd ${REPO_PATH}/test
 

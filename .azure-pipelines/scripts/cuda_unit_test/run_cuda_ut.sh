@@ -84,6 +84,8 @@ function setup_basic_test_env() {
     uv pip install 'git+https://github.com/ggml-org/llama.cpp.git@master#subdirectory=gguf-py'
     uv pip install -r test/unit/test_cuda/requirements.txt
     uv pip install -r test/unit/test_cuda/requirements_diffusion.txt
+    # gptqmodel 7.14.0 imports Tokenicer, which tokenicer>=0.0.31 removed. Pin until gptqmodel adds an upper bound. See #2769.
+    uv pip install tokenicer==0.0.30
     uv pip install -U transformers chardet timm
     uv pip install -U pytest-cov pytest-timeout
     uv pip install kernels==0.17.2 # For sm120: https://github.com/huggingface/transformers/blob/v5.19.0/setup.py#L94

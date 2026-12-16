@@ -242,6 +242,27 @@ export AR_AUTO_SCHEME_NSAMPLES=1
 export AR_AUTO_SCHEME_BATCH_SIZE=1
 ```
 
+### AR_AUTO_SCHEME_LOSS
+- **描述**：选择 AutoScheme 候选方案评分时使用的校准目标函数。KL 目标以未量化模型输出作为 teacher 分布。当至少有两个候选方案需要评分时，teacher 输出会缓存到 `AR_WORK_SPACE` 下并在各方案（包括并行 worker）间共享，使每个 batch 的 teacher 前向只计算一次；运行时会打印预估磁盘占用，评分结束后立即删除缓存。`reverse_kl` 保存完整 logits，约占 `nsamples × seqlen × vocab_size × dtype 字节数`（例如 BF16 下 16 × 256 × 152k × 2 B ≈ 1.25 GB）；`topk_kl` 只保存 Top-K 的值和索引。
+- **默认值**：`ce`
+- **有效值**：`ce`、`reverse_kl`、`topk_kl`
+- **用途**：将其设为 `reverse_kl` 或 `topk_kl`，使用 KL 散度替代基于标签的交叉熵。
+
+```bash
+export AR_AUTO_SCHEME_LOSS=reverse_kl
+```
+
+### AR_AUTO_SCHEME_TOPK
+- **描述**：`topk_kl` 目标每个 token 保留的 teacher logits 数量。teacher 和 student 分布都会在 teacher 的 Top-K 索引集合内重新归一化。
+- **默认值**：`128`
+- **有效值**：任意正整数；若大于词表大小则使用完整词表。
+- **用途**：配置 `AR_AUTO_SCHEME_LOSS=topk_kl` 时使用。
+
+```bash
+export AR_AUTO_SCHEME_LOSS=topk_kl
+export AR_AUTO_SCHEME_TOPK=128
+```
+
 ### AR_AUTO_SCHEME_SEQLEN
 - **描述**：控制 AutoScheme 评分时使用的校准序列长度默认值，仅在 `AutoScheme.seqlen` 未显式设置时生效。
 - **默认值**：未设置 → 走内置启发式规则（MoE 模型为 128，其他为 256）

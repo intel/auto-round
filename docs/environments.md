@@ -242,6 +242,27 @@ export AR_AUTO_SCHEME_NSAMPLES=1  # set 1 for quick execution
 export AR_AUTO_SCHEME_BATCH_SIZE=1
 ```
 
+### AR_AUTO_SCHEME_LOSS
+- **Description**: Selects the calibration objective used to score AutoScheme candidates. KL objectives use the unquantized model output as the teacher distribution. When at least two candidate schemes need scoring, teacher outputs are cached under `AR_WORK_SPACE` and shared across schemes (including parallel workers) so each batch's teacher forward runs once; the estimated disk usage is logged, and the cache is removed right after scoring. Full logits for `reverse_kl` take about `nsamples × seqlen × vocab_size × dtype_bytes` (e.g. 16 × 256 × 152k × 2 B ≈ 1.25 GB in BF16); `topk_kl` stores only top-K values and indices.
+- **Default**: `ce`
+- **Valid Values**: `ce`, `reverse_kl`, `topk_kl`
+- **Usage**: Set this to compare candidate schemes with reverse KL or teacher top-K KL instead of label cross-entropy.
+
+```bash
+export AR_AUTO_SCHEME_LOSS=reverse_kl
+```
+
+### AR_AUTO_SCHEME_TOPK
+- **Description**: Number of teacher-logit entries retained per token for the `topk_kl` AutoScheme objective. Teacher and student distributions are renormalized over the teacher's top-K indices.
+- **Default**: `128`
+- **Valid Values**: Any positive integer; values larger than the vocabulary size use the full vocabulary.
+- **Usage**: Set this when `AR_AUTO_SCHEME_LOSS=topk_kl`.
+
+```bash
+export AR_AUTO_SCHEME_LOSS=topk_kl
+export AR_AUTO_SCHEME_TOPK=128
+```
+
 ### AR_AUTO_SCHEME_SEQLEN
 - **Description**: Controls the default calibration sequence length used by AutoScheme scoring when `AutoScheme.seqlen` is not explicitly set.
 - **Default**: unset → built-in heuristic applies (128 for MoE models, 256 otherwise)

@@ -48,8 +48,22 @@ class AutoScheme:
     # AR_DISABLE_DEFAULT_SHARED_LAYERS=1) to let AutoScheme pick independently.
     # Declared last so positional construction keeps its historical meaning.
     default_shared_layers: bool = True
+    loss_type: str | None = None
+    top_k: int | None = None
 
     def __post_init__(self):
+        from auto_round import envs
+
+        if self.loss_type is None:
+            self.loss_type = envs.AR_AUTO_SCHEME_LOSS
+        self.loss_type = self.loss_type.strip().lower()
+        if self.loss_type not in ("ce", "reverse_kl", "topk_kl"):
+            raise ValueError("loss_type must be one of ('ce', 'reverse_kl', 'topk_kl')")
+        if self.top_k is None:
+            self.top_k = envs.AR_AUTO_SCHEME_TOPK
+        if isinstance(self.top_k, bool) or not isinstance(self.top_k, int) or self.top_k < 1:
+            raise ValueError(f"top_k must be a positive integer, got {self.top_k!r}")
+
         if isinstance(self.options, str):
             options = self.options.upper().replace(" ", "")
             self.options = options.split(",")
