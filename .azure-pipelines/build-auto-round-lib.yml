@@ -11,7 +11,17 @@ trigger:
 
 pr: none
 
-stages:
-  - template: template/lib-build-template.yml
-    parameters:
-      publishToTestPyPI: true
+resources:
+  repositories:
+    - repository: ci-templates
+      type: git
+      name: neural-compressor/ci-templates
+      ref: refs/heads/main
+
+extends:
+  template: nightly-pass-template.yml@ci-templates
+  parameters:
+    nightlyStages:
+      - template: /.azure-pipelines/template/lib-build-template.yml@self
+        parameters:
+          publishToTestPyPI: true
