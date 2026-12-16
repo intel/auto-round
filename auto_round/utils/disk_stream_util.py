@@ -1062,12 +1062,22 @@ def materialize_module(module: nn.Module, module_name: str, index: SafetensorsIn
 def free_module(module: nn.Module) -> None:
     """Release a module's checkpoint-backed tensors back to the meta device, freeing memory.
 
-    Runtime buffers without a checkpoint counterpart (recorded by ``materialize_module``,
-    such as ``WrapperLinear``'s scalar buffers or rotary ``inv_freq``) are preserved on
-    CPU rather than discarded to ``meta`` so subsequent replay passes stay valid.
+    Wrapper-owned parameters/buffers and runtime buffers without a checkpoint counterpart
+    (recorded by ``materialize_module``, such as ``WrapperLinear``'s scalar buffers or rotary
+    ``inv_freq``) are preserved rather than discarded to ``meta`` so subsequent replay passes
+    stay valid.
     """
+    from auto_round.wrapper import WrapperLinear
+
     runtime_buffers = getattr(module, "_disk_stream_runtime_buffers", ())
+    wrapper_prefixes = [
+        f"{name}." if name else "" for name, child in module.named_modules() if isinstance(child, WrapperLinear)
+    ]
     for name, tensor in list(module.named_parameters()) + list(module.named_buffers()):
+        if any(
+            name.startswith(prefix) and not name[len(prefix) :].startswith("orig_layer.") for prefix in wrapper_prefixes
+        ):
+            continue
         if str(tensor.device) == "meta":
             continue
         if name in runtime_buffers:

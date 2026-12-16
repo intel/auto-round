@@ -154,6 +154,37 @@ class TestMaterializeModuleRoundTrip:
         materialize_module(block, "model.decoder.layers.0", index, device="cpu")
         assert torch.equal(block.self_attn.k_proj.weight.data, weight_before)
 
+    def test_free_preserves_wrapper_tuning_state(self):
+        from auto_round.wrapper import WrapperLinear
+
+        wrapper = WrapperLinear.__new__(WrapperLinear)
+        nn.Module.__init__(wrapper)
+        wrapper.orig_layer = nn.Linear(4, 3)
+        wrapper.register_buffer("value", torch.ones(()))
+        wrapper.register_parameter("min_scale", nn.Parameter(torch.ones(3)))
+        weight_before = wrapper.orig_layer.weight.detach().clone()
+
+        free_module(wrapper)
+
+        assert wrapper.orig_layer.weight.device.type == "meta"
+        assert wrapper.orig_layer.bias.device.type == "meta"
+        assert wrapper.value.device.type == "cpu"
+        assert wrapper.min_scale.device.type == "cpu"
+
+        class _FakeIndex:
+            weight_map = {"layer.weight": "model.safetensors"}
+
+            def has_tensor(self, name):
+                return name == "layer.weight"
+
+            def read_tensors(self, names, device="cpu"):
+                assert names == ["layer.weight"]
+                return {"layer.weight": weight_before.to(device)}
+
+        materialize_module(wrapper, "layer", _FakeIndex(), device="cpu")
+        assert torch.equal(wrapper.orig_layer.weight, weight_before)
+        assert wrapper.value.device.type == "cpu"
+
     def test_checkpoint_backed_cpu_buffer_is_overwritten(self):
         """Checkpoint data must replace a CPU buffer's constructor default."""
 
