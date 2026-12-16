@@ -19,5 +19,6 @@ Fixes or relates to #
 - [ ] My code has been tested locally.
 - [ ] Documentation has been updated as needed.
 - [ ] New or updated tests are included where applicable.
+- [ ] If CUDA UT is not triggered automatically, comment `/azp run Unit-Test-CUDA-AutoRound` to trigger it.
 
 <!-- Optional: Tag reviewers or add extra notes below -->
