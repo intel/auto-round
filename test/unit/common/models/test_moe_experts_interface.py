@@ -397,6 +397,16 @@ def test_apply_custom_replacements_skips_linearized_moe_and_logs_reason(monkeypa
     assert any("skipped because linearize_moe" in msg for msg in messages)
 
 
+
+def _set_low_gpu_mem_usage(monkeypatch, value: bool) -> None:
+    """Stand in for the running compressor's CompressContext with the given low_gpu_mem_usage."""
+    from types import SimpleNamespace
+
+    from auto_round.context.compress import CompressContext
+
+    monkeypatch.setitem(CompressContext._instances, CompressContext, SimpleNamespace(low_gpu_mem_usage=value))
+
+
 @pytest.mark.parametrize("wrap", ["plain", "weight", "weight_act_dynamic", "weight_act_static", "compiled"])
 @pytest.mark.parametrize("has_gate", [True, False])
 def test_linear_loop_expert_recompute_matches_saved_activations(monkeypatch, has_gate, wrap):
@@ -413,6 +423,7 @@ def test_linear_loop_expert_recompute_matches_saved_activations(monkeypatch, has
     from auto_round.modeling.fused_moe.moe_experts_interface import linear_loop_experts_forward
     from auto_round.wrapper import WrapperLinear
 
+    _set_low_gpu_mem_usage(monkeypatch, True)
     num_experts, hidden_dim, intermediate_dim, num_tokens, top_k = 6, 16, 24, 40, 2
 
     class Expert(nn.Module):
@@ -507,6 +518,8 @@ def test_linear_loop_expert_stateful_forward_is_not_recomputed(monkeypatch):
     checkpoint, and its gradients equal the reference that keeps every activation."""
     from auto_round.modeling.fused_moe.moe_experts_interface import _expert_replay_safe, linear_loop_experts_forward
 
+    _set_low_gpu_mem_usage(monkeypatch, True)
+
     num_experts, hidden_dim, intermediate_dim, num_tokens, top_k = 4, 16, 24, 40, 2
 
     class AmaxLinear(nn.Linear):
@@ -582,3 +595,28 @@ def test_expert_replay_safe_excludes_hooks_and_row_blocked_projections(monkeypat
     assert not _expert_replay_safe(hooked)
     monkeypatch.setattr(wrapper, "_ROW_BLOCKED_WEIGHT_ELEMS", 16 * 24 - 1)
     assert not _expert_replay_safe(expert())
+
+
+@pytest.mark.parametrize("low_gpu_mem_usage", [False, None])
+def test_linear_loop_keeps_expert_activations_without_low_gpu_mem_usage(monkeypatch, low_gpu_mem_usage):
+    """Without low_gpu_mem_usage (or with no compression running) the experts keep their intermediates for
+    backward: no checkpoint, so no second forward per expert."""
+    from auto_round.context.compress import CompressContext
+    from auto_round.modeling.fused_moe.moe_experts_interface import linear_loop_experts_forward
+
+    if low_gpu_mem_usage is None:
+        monkeypatch.delitem(CompressContext._instances, CompressContext, raising=False)
+    else:
+        _set_low_gpu_mem_usage(monkeypatch, low_gpu_mem_usage)
+    num_experts, hidden_dim, num_tokens, top_k = 4, 4, 12, 2
+    module = _build_linearized_experts(num_experts)
+    module.num_experts = num_experts
+    calls = []
+    monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", lambda fn, *a, **k: calls.append(fn) or fn(*a))
+    hidden_states = torch.randn(num_tokens, hidden_dim, requires_grad=True)
+    top_k_index = torch.randint(0, num_experts, (num_tokens, top_k))
+    top_k_weights = torch.softmax(torch.randn(num_tokens, top_k), dim=-1)
+    linear_loop_experts_forward(module, hidden_states, top_k_index, top_k_weights).sum().backward()
+    assert calls == []
+    assert hidden_states.grad is not None
+

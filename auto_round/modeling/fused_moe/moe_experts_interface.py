@@ -232,8 +232,8 @@ def _expert_mlp(experts: nn.Module, expert: nn.Module, expert_input: torch.Tenso
     the projection while tuning, keeps no such state: weight and dynamic activation scales are computed
     from the tuned parameters and the current input; a static activation's act_max is collected by the
     calibration hooks before tuning and only read here; its in-place clamp_ of act_min_scale /
-    act_max_scale gives the same values on the second call. Only experts that pass _expert_replay_safe
-    run under checkpoint; the tests run the recompute through WrapperLinear and check that a stateful
+    act_max_scale gives the same values on the second call. Only with low_gpu_mem_usage, and only experts
+    that pass _expert_replay_safe, run under checkpoint; the tests run the recompute through WrapperLinear and check that a stateful
     projection keeps the reference gradients by not being recomputed. The cast back to the hidden-states
     dtype stays outside, in the caller.
     """
@@ -247,6 +247,14 @@ def _expert_mlp(experts: nn.Module, expert: nn.Module, expert_input: torch.Tenso
     else:
         gated_out = experts.act_fn(up_out)
     return expert.down_proj(gated_out)
+
+
+def _low_gpu_mem_usage() -> bool:
+    """The compressor's ``low_gpu_mem_usage``; False when no compression is running (no CompressContext)."""
+    from auto_round.context.compress import CompressContext
+
+    context = CompressContext._instances.get(CompressContext)
+    return bool(getattr(context, "low_gpu_mem_usage", False))
 
 
 def _expert_replay_safe(expert: nn.Module) -> bool:
@@ -357,6 +365,8 @@ def linear_loop_experts_forward(
     num_tokens = hidden_states.size(0)
     num_experts = self.num_experts
 
+    recompute_in_backward = torch.is_grad_enabled() and _low_gpu_mem_usage()
+
     def _run_experts_with_routes(route_indices: torch.Tensor, route_weights: torch.Tensor) -> torch.Tensor:
         sorted_hidden_states, sorted_weights, permutation, route_plan = _prepare_moe_route_batches(
             hidden_states, route_indices, route_weights
@@ -372,11 +382,12 @@ def linear_loop_experts_forward(
 
             # Get this expert's container with its projection layers
             expert = getattr(self, str(expert_idx))
-            if torch.is_grad_enabled() and _expert_replay_safe(expert):
-                # Tuning: keeping every routed expert's fake-quantised weights (fp32, weight-sized) alive
-                # until backward costs tens of GiB with hundreds of experts. Recompute each expert in
-                # backward instead: the same ops on the same inputs, the same gradients. Experts whose
-                # projections are not replay-safe keep their intermediates (_expert_replay_safe).
+            if recompute_in_backward and _expert_replay_safe(expert):
+                # Tuning with low_gpu_mem_usage: keeping every routed expert's fake-quantised weights (fp32,
+                # weight-sized) alive until backward costs tens of GiB with hundreds of experts. Recompute
+                # each expert in backward instead: the same ops on the same inputs, the same gradients, for
+                # one more forward per expert. Without low_gpu_mem_usage the intermediates are kept (faster).
+                # Experts whose projections are not replay-safe keep them too (_expert_replay_safe).
                 expert_out = torch.utils.checkpoint.checkpoint(
                     _expert_mlp_eager, self, expert, expert_input, use_reentrant=False
                 )
