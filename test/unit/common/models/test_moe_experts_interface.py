@@ -397,7 +397,6 @@ def test_apply_custom_replacements_skips_linearized_moe_and_logs_reason(monkeypa
     assert any("skipped because linearize_moe" in msg for msg in messages)
 
 
-
 def _set_low_gpu_mem_usage(monkeypatch, value: bool) -> None:
     """Stand in for the running compressor's CompressContext with the given low_gpu_mem_usage."""
     from types import SimpleNamespace
@@ -619,4 +618,3 @@ def test_linear_loop_keeps_expert_activations_without_low_gpu_mem_usage(monkeypa
     linear_loop_experts_forward(module, hidden_states, top_k_index, top_k_weights).sum().backward()
     assert calls == []
     assert hidden_states.grad is not None
-
