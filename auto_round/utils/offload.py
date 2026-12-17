@@ -108,12 +108,32 @@ def _maybe_split_fused_expert_keys(state_dict: dict, module: torch.nn.Module) ->
     return state_dict
 
 
+_EXTRA_QUANT_TENSOR_ATTRS = (
+    "scale",
+    "zp",
+    "w_d_scale",
+    "w_d_wmin",
+    "w_wmin",
+    "imatrix",
+    "weight_global_scale",
+    "input_global_scale",
+    "act_max",
+)
+_EXTRA_ATTR_KEY_PREFIX = "__ar_extra_attr__."
+_RESUME_META_FILENAME = "_resume_meta.json"
+
+
 def _load_state_dict_into_module(state_dict: dict, module: torch.nn.Module) -> None:
     """Assign every key in *state_dict* to the corresponding sub-module.
 
     Handles cleared parameters (empty tensors) and wrapper objects that store
     the original layer in an ``orig_layer`` attribute.
     """
+    extra_attrs = {
+        key[len(_EXTRA_ATTR_KEY_PREFIX) :]: state_dict.pop(key)
+        for key in list(state_dict.keys())
+        if key.startswith(_EXTRA_ATTR_KEY_PREFIX)
+    }
     state_dict = _maybe_split_fused_expert_keys(state_dict, module)
     for name, param in state_dict.items():
         parts = name.split(".")
@@ -140,7 +160,23 @@ def _load_state_dict_into_module(state_dict: dict, module: torch.nn.Module) -> N
                 setattr(target, param_name, torch.nn.Parameter(param, requires_grad=old_param.requires_grad))
             else:
                 setattr(target, param_name, param)
-    del state_dict
+    for rel_name, tensor in extra_attrs.items():
+        parts = rel_name.split(".")
+        target = module
+        try:
+            for part in parts[:-1]:
+                target = getattr(target, part)
+        except AttributeError:
+            continue
+        if hasattr(target, "orig_layer"):
+            target = target.orig_layer
+        ref_tensor = next(target.parameters(recurse=False), None)
+        if ref_tensor is None:
+            ref_tensor = next(target.buffers(recurse=False), None)
+        if ref_tensor is not None and ref_tensor.device.type != "meta":
+            tensor = tensor.to(device=ref_tensor.device)
+        setattr(target, parts[-1], tensor)
+    del state_dict, extra_attrs
 
 
 def _clear_module_weights(
@@ -183,6 +219,12 @@ def _clear_module_weights(
             if restorable_params is not None and name not in restorable_params:
                 continue
             module.register_buffer(name, torch.empty(0, dtype=buf.dtype, device="cpu"))
+        if restorable_params is None:
+            for attr in _EXTRA_QUANT_TENSOR_ATTRS:
+                if attr in module._parameters or attr in module._buffers:
+                    continue
+                if isinstance(getattr(module, attr, None), torch.Tensor):
+                    setattr(module, attr, None)
 
 
 # =====================================================================
@@ -385,6 +427,7 @@ class OffloadManager:
         cache_numel: bool = False,
         retain_saved_entries: bool = False,
         model_revision: str | None = None,
+        offload_dir: str | None = None,
     ):
         from auto_round import envs
 
@@ -398,10 +441,13 @@ class OffloadManager:
         self.cache_numel = cache_numel
         self._prefix = offload_dir_prefix
         self.retain_saved_entries = retain_saved_entries
+        self._explicit_offload_dir = offload_dir
 
         # Disk state (offload mode)
         self._tempdir: str | None = None
         self._saved: dict[str, dict] = {}  # name -> {"save_path": str}
+        self._allowed_resume_names: set[str] | None = None
+        self._resume_signature: str | None = None
 
         # Cached weight map for clean mode (avoids repeated disk I/O)
         self._weight_map: dict[str, str] | None = None
@@ -428,7 +474,7 @@ class OffloadManager:
 
     def __del__(self):
         try:
-            self.cleanup(_skip_reload=True)
+            self.cleanup(_skip_reload=True, _from_del=True)
         except Exception:
             pass
 
@@ -549,7 +595,7 @@ class OffloadManager:
         required_bytes = int(total_bytes * 1.2)
         from auto_round import envs
 
-        target_dir = os.path.join(envs.AR_WORK_SPACE, "offload")
+        target_dir = self._explicit_offload_dir or os.path.join(envs.AR_WORK_SPACE, "offload")
         os.makedirs(target_dir, exist_ok=True)
         free_bytes = shutil.disk_usage(target_dir).free
         if free_bytes < required_bytes:
@@ -641,7 +687,10 @@ class OffloadManager:
                 # process's real work is sitting right there on disk.
                 from auto_round import envs
 
-                if envs.AR_RESUME_DIR:
+                can_discover = (self._allowed_resume_names is not None and name in self._allowed_resume_names) or (
+                    self._allowed_resume_names is None and model_dir is None
+                )
+                if envs.AR_RESUME_DIR and can_discover:
                     safe_name = name.replace(".", "_")
                     candidate_path = os.path.join(self._ensure_dir(), f"{safe_name}.safetensors")
                     if os.path.exists(candidate_path):
@@ -797,7 +846,7 @@ class OffloadManager:
         self._current_loaded = None
         self._last_loaded = None
 
-    def cleanup(self, _skip_reload: bool = False) -> None:
+    def cleanup(self, _skip_reload: bool = False, _from_del: bool = False) -> None:
         """Reload remaining modules and remove temp files.
 
         Normally this is called automatically -- ``reload`` deletes each
@@ -805,6 +854,8 @@ class OffloadManager:
         Explicit calls are usually unnecessary; the context-manager exit
         and ``__del__`` use this as a fallback.
         """
+        from auto_round import envs
+
         self._remove_hooks()
         # Auto-reload offloaded modules if we still have a model reference
         if not _skip_reload and self._model_ref is not None and self._saved:
@@ -812,7 +863,10 @@ class OffloadManager:
                 self.reload(self._model_ref)
             except Exception as e:
                 logger.warning(f"OffloadManager: auto-reload during cleanup failed: {e}")
-        self._cleanup_tempdir()
+        # Under AR_RESUME_DIR, process exit / GC after a crash must leave the
+        # deterministic resume directory intact for the next process to adopt.
+        if not (_from_del and envs.AR_RESUME_DIR):
+            self._cleanup_tempdir()
         self._saved = {}
         self._current_loaded = None
         self._module_names = []
@@ -858,42 +912,173 @@ class OffloadManager:
         if self._tempdir is None:
             from auto_round import envs
 
-            base_dir = os.path.join(envs.AR_WORK_SPACE, "offload")
-            os.makedirs(base_dir, exist_ok=True)
-            if envs.AR_RESUME_DIR:
-                # A fresh tempfile.mkdtemp()
-                # directory is unique to this process and can never be found
-                # again by a resumed run in a new process -- that's the whole
-                # reason bare in-memory .quantize() (no format=) resumability
-                # didn't actually work: ResumeState correctly skipped
-                # re-tuning already-done blocks, but their quantized weights,
-                # offloaded here, were unreachable from the resumed process,
-                # leaving those blocks on meta in the returned model. Use a
-                # stable, deterministic path instead whenever AR_RESUME_DIR is
-                # set, so a resumed process's OffloadManager can find (see
-                # _reload()'s discovery check below) and reuse what a prior
-                # crashed process already saved here.
-                self._tempdir = os.path.join(base_dir, f"{self._prefix}_resume")
-                os.makedirs(self._tempdir, exist_ok=True)
+            if self._explicit_offload_dir is not None:
+                os.makedirs(self._explicit_offload_dir, exist_ok=True)
+                self._tempdir = self._explicit_offload_dir
             else:
-                self._tempdir = tempfile.mkdtemp(prefix=f"{self._prefix}_", dir=base_dir)
+                base_dir = os.path.join(envs.AR_WORK_SPACE, "offload")
+                os.makedirs(base_dir, exist_ok=True)
+                if envs.AR_RESUME_DIR:
+                    # A fresh tempfile.mkdtemp()
+                    # directory is unique to this process and can never be found
+                    # again by a resumed run in a new process -- that's the whole
+                    # reason bare in-memory .quantize() (no format=) resumability
+                    # didn't actually work: ResumeState correctly skipped
+                    # re-tuning already-done blocks, but their quantized weights,
+                    # offloaded here, were unreachable from the resumed process,
+                    # leaving those blocks on meta in the returned model. Use a
+                    # stable, deterministic path instead whenever AR_RESUME_DIR is
+                    # set, so a resumed process's OffloadManager can find (see
+                    # _reload()'s discovery check below) and reuse what a prior
+                    # crashed process already saved here.
+                    self._tempdir = os.path.join(base_dir, f"{self._prefix}_resume")
+                    os.makedirs(self._tempdir, exist_ok=True)
+                else:
+                    self._tempdir = tempfile.mkdtemp(prefix=f"{self._prefix}_", dir=base_dir)
             logger.info(f"OffloadManager ({self._prefix}): tempdir = {self._tempdir}")
         return self._tempdir
+
+    def _write_resume_meta(self, tmpdir: str, run_signature: str) -> None:
+        meta_path = os.path.join(tmpdir, _RESUME_META_FILENAME)
+        fd, tmp_meta = tempfile.mkstemp(dir=tmpdir, prefix=".tmp_meta_", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"run_signature": run_signature}, f)
+            os.replace(tmp_meta, meta_path)
+        except Exception:
+            try:
+                os.remove(tmp_meta)
+            except OSError:
+                pass
+            raise
+
+    def bind_resume_blocks(self, run_signature: str, completed_blocks: set[str]) -> set[str]:
+        """Validate persisted resume offload files against ``run_signature`` and ``completed_blocks``.
+
+        Stale files from a previous incompatible run (or unconfirmed blocks) are removed
+        so ``_reload`` only discovers blocks verified by the current ``ResumeState``.
+        """
+        self._resume_signature = run_signature
+        if not self.enabled or self.mode != "offload":
+            self._allowed_resume_names = set()
+            return set()
+
+        tmpdir = self._ensure_dir()
+        meta_path = os.path.join(tmpdir, _RESUME_META_FILENAME)
+
+        def _reset_clean() -> set[str]:
+            if os.path.isdir(tmpdir):
+                for entry in os.listdir(tmpdir):
+                    entry_path = os.path.join(tmpdir, entry)
+                    try:
+                        if os.path.isdir(entry_path):
+                            shutil.rmtree(entry_path, ignore_errors=True)
+                        else:
+                            os.remove(entry_path)
+                    except OSError:
+                        pass
+            os.makedirs(tmpdir, exist_ok=True)
+            self._write_resume_meta(tmpdir, run_signature)
+            self._allowed_resume_names = set()
+            return set()
+
+        if not completed_blocks or not os.path.isfile(meta_path):
+            return _reset_clean()
+
+        try:
+            with open(meta_path, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as exc:
+            logger.warning("OffloadManager: failed to read %s (%s); discarding stale offload files.", meta_path, exc)
+            return _reset_clean()
+
+        if data.get("run_signature") != run_signature:
+            logger.info(
+                "OffloadManager: resume offload directory %s belongs to a different run; discarding stale files.",
+                tmpdir,
+            )
+            return _reset_clean()
+
+        valid_files = {_RESUME_META_FILENAME}
+        found: set[str] = set()
+        for block_name in completed_blocks:
+            fname = f"{block_name.replace('.', '_')}.safetensors"
+            if os.path.isfile(os.path.join(tmpdir, fname)):
+                found.add(block_name)
+                valid_files.add(fname)
+
+        if found != set(completed_blocks):
+            logger.warning(
+                "OffloadManager: resume offload files incomplete in %s (%d/%d blocks found); restarting from scratch.",
+                tmpdir,
+                len(found),
+                len(completed_blocks),
+            )
+            return _reset_clean()
+
+        for entry in os.listdir(tmpdir):
+            if entry not in valid_files:
+                entry_path = os.path.join(tmpdir, entry)
+                try:
+                    if os.path.isdir(entry_path):
+                        shutil.rmtree(entry_path, ignore_errors=True)
+                    else:
+                        os.remove(entry_path)
+                except OSError:
+                    pass
+
+        self._allowed_resume_names = set(found)
+        return set(found)
 
     def _save_to_disk(self, name: str, module: torch.nn.Module) -> None:
         tmpdir = self._ensure_dir()
         safe_name = name.replace(".", "_")
         save_path = os.path.join(tmpdir, f"{safe_name}.safetensors")
+        tmp_path = None
         try:
             from safetensors.torch import save_file as safe_save_file
 
             # Skip meta tensors: they contain no real data (e.g. quantized weights
             # already flushed to disk by an immediate-saving shard writer).
-            state_dict = {
-                k: v.cpu().contiguous()
-                for k, v in module.state_dict().items()
-                if isinstance(v, torch.Tensor) and v.device.type != "meta"
-            }
+            state_dict: dict[str, torch.Tensor] = {}
+            seen_storage_ptrs: set[int] = set()
+
+            def _put_unique_tensor(
+                key: str,
+                tensor: torch.Tensor,
+                out_dict: dict[str, torch.Tensor] = state_dict,
+                ptrs: set[int] = seen_storage_ptrs,
+            ) -> None:
+                cpu_t = tensor.detach().cpu().contiguous()
+                if cpu_t.numel() > 0:
+                    ptr = cpu_t.untyped_storage().data_ptr()
+                    if ptr in ptrs:
+                        cpu_t = cpu_t.clone()
+                    else:
+                        ptrs.add(ptr)
+                out_dict[key] = cpu_t
+
+            for k, v in module.state_dict().items():
+                if isinstance(v, torch.Tensor) and v.device.type != "meta":
+                    _put_unique_tensor(k, v)
+
+            seen_targets: set[int] = set()
+            for sub_name, sub_mod in module.named_modules():
+                target = sub_mod.orig_layer if hasattr(sub_mod, "orig_layer") else sub_mod
+                if id(target) in seen_targets:
+                    continue
+                seen_targets.add(id(target))
+                for attr in _EXTRA_QUANT_TENSOR_ATTRS:
+                    if attr in target._parameters or attr in target._buffers:
+                        continue
+                    val = getattr(target, attr, None)
+                    if isinstance(val, torch.Tensor) and val.device.type != "meta" and val.numel() > 0:
+                        key = (
+                            f"{_EXTRA_ATTR_KEY_PREFIX}{sub_name}.{attr}"
+                            if sub_name
+                            else f"{_EXTRA_ATTR_KEY_PREFIX}{attr}"
+                        )
+                        _put_unique_tensor(key, val)
             if not state_dict:
                 # Nothing real to save -- the
                 # module was still on meta (e.g. the model started as a meta
@@ -903,10 +1088,23 @@ class OffloadManager:
                 # the original checkpoint (see _reload), not silently load an
                 # empty file and leave the block on meta.
                 return
-            safe_save_file(state_dict, save_path)
+            fd, tmp_path = tempfile.mkstemp(dir=tmpdir, prefix=f".tmp_{safe_name}_", suffix=".safetensors")
+            os.close(fd)
+            safe_save_file(state_dict, tmp_path)
+            os.replace(tmp_path, save_path)
+            tmp_path = None
             self._saved[name] = {"save_path": save_path}
-            del state_dict
+            if self._resume_signature is not None:
+                meta_path = os.path.join(tmpdir, _RESUME_META_FILENAME)
+                if not os.path.isfile(meta_path):
+                    self._write_resume_meta(tmpdir, self._resume_signature)
+            state_dict.clear()
         except Exception as e:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
             # Keeping the module resident in memory after a failed save (e.g. disk
             # quota exceeded) silently increases memory pressure and can lead to a
             # confusing OOM later on, so fail fast instead.

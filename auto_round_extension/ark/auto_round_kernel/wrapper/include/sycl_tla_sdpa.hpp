@@ -26,10 +26,10 @@
 #include "stla/xe_sdpa_fwd_mainloop.hpp"
 #include "stla/xe_sagev1_fwd_mainloop.hpp"
 #include "stla/xe_sage_fwd_kernel.hpp"
-#include "flash_attention_v2/collective/fmha_fusion.hpp"
-#include "flash_attention_v2/collective/xe_fmha_fwd_mainloop.hpp"
-#include "flash_attention_v2/kernel/xe_fmha_fwd_kernel.hpp"
-#include "flash_attention_v2/kernel/xe_tile_scheduler.hpp"
+#include "flash_attention_v2/collective/mha_fwd_mainloop.hpp"
+#include "flash_attention_v2/kernel/mha_fwd_kernel.hpp"
+#include "flash_attention_v2/kernel/mha_fwd_tile_scheduler.hpp"
+#include "flash_attention_v2/collective/mha_fwd_epilogue.hpp"
 #include "cutlass/util/GPU_Clock.hpp"
 #include "cutlass/util/sycl_event_manager.hpp"
 #include <cute/tensor.hpp>
@@ -56,9 +56,13 @@ namespace ark {
 namespace detail {
 
 using namespace cute;
+namespace mha_kernel = cutlass::mha::kernel;
+using TileScheduler = mha_kernel::XeFHMAIndividualTileScheduler<>;
+using PersistentTileScheduler = mha_kernel::XeFHMAIndividualPersistentTileScheduler;
 
 // Command line options parsing
 struct Options {
+  sycl::queue* queue = nullptr;
    const void *q = nullptr, *k = nullptr, *v = nullptr;
    void* mask = nullptr;
    void* o = nullptr;
@@ -140,7 +144,70 @@ using LayoutK = cutlass::layout::ColumnMajor;
 using LayoutV = cutlass::layout::RowMajor;
 using LayoutO = cutlass::layout::RowMajor;
 
-template <class FMHAKernel, bool isVarLen = false>
+template <class Mainloop, int Stages, int HeadSize>
+struct PublicSDPAMainloop : Mainloop {
+  using TensorScaleQ = typename Mainloop::TensorQ;
+  using TensorScaleK = typename Mainloop::TensorK;
+  using TensorScaleV = typename Mainloop::TensorV;
+  using FragSPartialRow = typename Mainloop::FragSRow;
+
+  static constexpr bool BlockScale = false;
+  static constexpr bool BlhdGqa = false;
+  static constexpr bool AlignedHeadWindow = false;
+  static constexpr int kStages = Stages;
+  static constexpr int DTiles = cute::ceil_div(HeadSize, get<2>(typename Mainloop::TileShapeQK{}));
+  static constexpr int ATOM_Q = get<1>(typename Mainloop::TiledMMAQK::ThrLayoutVMNK{}.shape());
+  static constexpr int kMaxBlock2DRows = (1 << 24) - 1;
+  static constexpr int kMaxHeadSizeQK = HeadSize;
+
+  enum class InactivePrefetch { Barrier };
+
+  struct Arguments : Mainloop::Arguments {
+    int max_seq_kv_rows = 0;
+    int page_pool_rows = 0;
+    int max_pages_per_seq = 0;
+  };
+  using Params = Arguments;
+
+  struct SharedStorage : Mainloop::SharedStorage {
+    char collective_sync;
+  };
+
+  static Params to_underlying_arguments(Arguments const& args, void* workspace) {
+        return {Mainloop::to_underlying_arguments(args, workspace), args.max_seq_kv_rows, args.page_pool_rows,
+          args.max_pages_per_seq};
+  }
+
+  CUTLASS_DEVICE PublicSDPAMainloop(Params const& params, SharedStorage& storage) : Mainloop(params, storage) {}
+
+  template <bool DisableKVPrefetch, bool DisablePrefetchV, bool MaskInvalidV, bool SubgroupBarrier,
+            bool InactiveEarlyExit, bool ShiftQRows, class Q, class K, class V, class Coord, class... Extra>
+  CUTLASS_DEVICE void operator()(Q const& query, K const& key, V const& value, typename Mainloop::FragA& output,
+                                 typename Mainloop::FragARow& max, typename Mainloop::FragARow& sum, Coord tile,
+                                 int first_block, int last_block, int total_blocks, int, int thread_id, int seq_len,
+                                 int cached_seq_len, int batch, int full_tile_offset, int discard_seq_coord, Extra&&...) {
+    static_assert(!MaskInvalidV && !InactiveEarlyExit && !ShiftQRows);
+    constexpr bool MaskAllBoundaryBlocks = true;
+    Mainloop::template operator()<MaskAllBoundaryBlocks>(query, key, value, output, max, sum, tile, first_block, last_block, total_blocks,
+                      thread_id, seq_len, cached_seq_len, batch, full_tile_offset, discard_seq_coord);
+  }
+};
+
+template <class Epilogue>
+struct PublicSDPAEpilogue : Epilogue {
+  using Epilogue::Epilogue;
+  static constexpr bool EnableLSE = true;
+
+  template <bool ShiftQRows, class O, class Coord, class... Extra>
+  CUTLASS_DEVICE void operator()(O const& output, typename Epilogue::FragA& accum, typename Epilogue::FragARow& max,
+                                 typename Epilogue::FragARow& sum, Coord tile, int thread_id, int head, int batch,
+                                 Extra&&...) {
+    static_assert(!ShiftQRows);
+    Epilogue::operator()(output, accum, max, sum, tile, thread_id, head, batch);
+  }
+};
+
+template <class FMHAKernel, bool isVarLen = false, bool usePublicAdapter = false>
 struct KernelRunner {
   using StrideQ = typename FMHAKernel::StrideQ;
   using StrideK = typename FMHAKernel::StrideK;
@@ -155,7 +222,7 @@ struct KernelRunner {
   using CollectiveMainloop = typename FMHAKernel::CollectiveMainloop;
   using ElementS = typename CollectiveMainloop::ElementS;
 
-  using ProblemShapeType = cutlass::fmha::kernel::FMHAProblemShape<isVarLen>;
+  using ProblemShapeType = typename FMHAKernel::ProblemShape;
 
   //
   // Data members
@@ -178,7 +245,7 @@ struct KernelRunner {
 
   // Note that the GemmUniversalAdapter currently doesn't support flash attention, which is why this
   // secondary `run` function is required to launch the kernel.
-  static void run(typename FMHAKernel::Params params) {
+  static void run(typename FMHAKernel::Params params, sycl::queue& queue) {
     namespace syclex = sycl::ext::oneapi::experimental;
     namespace intelex = sycl::ext::intel::experimental;
 
@@ -198,7 +265,7 @@ struct KernelRunner {
     compat::experimental::kernel_properties kernel_props{syclex::sub_group_size<cute::intel::sg_size>,
                                                          intelex::grf_size<256>};
     compat::experimental::launch_policy policy{sycl_grid, sycl_block, launch_props, kernel_props};
-    auto event = compat::experimental::launch<cutlass::device_kernel<FMHAKernel>, FMHAKernel>(policy, params);
+    auto event = compat::experimental::launch<cutlass::device_kernel<FMHAKernel>, FMHAKernel>(policy, queue, params);
 
     EventManager::getInstance().addEvent(event);
   }
@@ -215,9 +282,10 @@ struct KernelRunner {
     problem_size_for_launch.batch = get<0>(problem_size);
     problem_size_for_launch.num_heads_q = get<1>(problem_size);
     problem_size_for_launch.num_heads_kv = get<2>(problem_size);
-    problem_size_for_launch.seq_len_qo = cutlass::fmha::collective::VariableLength{options.max_seqlen_q};
-    problem_size_for_launch.seq_len_kv = cutlass::fmha::collective::VariableLength{options.max_seqlen_kv};
-    problem_size_for_launch.seq_len_kv_cache = cutlass::fmha::collective::VariableLength{options.max_seqlen_kv_cache};
+    using SeqLenType = typename ProblemShapeType::SeqLenType;
+    problem_size_for_launch.seq_len_qo = SeqLenType{options.max_seqlen_q};
+    problem_size_for_launch.seq_len_kv = SeqLenType{options.max_seqlen_kv};
+    problem_size_for_launch.seq_len_kv_cache = SeqLenType{options.max_seqlen_kv_cache};
     problem_size_for_launch.seq_len_qo.cumulative_length = const_cast<int*>(options.cu_seqlens_q);
     problem_size_for_launch.seq_len_kv.cumulative_length = const_cast<int*>(options.cu_seqlens_k);
     if (options.cu_seqlens_kv_cache) {
@@ -229,6 +297,8 @@ struct KernelRunner {
     }
     problem_size_for_launch.head_size_qk = get<6>(problem_size);
     problem_size_for_launch.head_size_vo = get<7>(problem_size);
+    problem_size_for_launch.qo_nhd = true;
+    problem_size_for_launch.kv_nhd = true;
 
     return cute::make_tuple(problem_size_for_init, problem_size_for_launch);
   }
@@ -294,28 +364,41 @@ struct KernelRunner {
   cutlass::Status run(const Options& options, const cutlass::KernelHardwareInfo& hw_info) {
     ProblemShapeType shape = initialize(options);
 
-    typename FMHAKernel::Arguments arguments{
-        {
-            shape,
-            static_cast<const FMHAKernel::ElementQ*>(options.q),
-            stride_Q,
-            static_cast<const FMHAKernel::ElementK*>(options.k),
-            stride_K,
-            static_cast<const FMHAKernel::ElementV*>(options.v),
-            stride_V,
-            static_cast<FMHAKernel::ElementO*>(options.o),
-            stride_O,
-            static_cast<const FMHAKernel::ElementK*>(options.block_K),
-            stride_K_cache,
-            static_cast<const FMHAKernel::ElementV*>(options.block_V),
-            stride_V_cache,
-            static_cast<float*>(options.lse),
-        },
-        {options.softmax_scale, static_cast<FMHAKernel::ElementQ*>(options.mask),
-         options.use_paged_kv ? options.page_table : nullptr, options.use_paged_kv ? options.page_size : 0,
-         options.use_paged_kv ? options.num_pages_per_seq : nullptr},
-        {},
-        hw_info};
+    auto arguments = [&]() -> typename FMHAKernel::Arguments {
+      if constexpr (usePublicAdapter) {
+        typename FMHAKernel::CollectiveEpilogue::Arguments epilogue_args{};
+        if constexpr (FMHAKernel::kSupportsLSE) {
+          epilogue_args.lse_ptr = static_cast<float*>(options.lse);
+        }
+        constexpr int UnpagedTokenStride = 1;
+        return {{shape, static_cast<const ElementQ*>(options.q), stride_Q, static_cast<const ElementK*>(options.k),
+                 stride_K, static_cast<const ElementV*>(options.v), stride_V, static_cast<ElementO*>(options.o), stride_O},
+                {{options.softmax_scale, static_cast<const typename CollectiveMainloop::ElementM*>(options.mask),
+                  nullptr, UnpagedTokenStride}}, epilogue_args, hw_info};
+      } else {
+        return {
+            {
+                shape,
+                static_cast<const ElementQ*>(options.q),
+                stride_Q,
+                static_cast<const ElementK*>(options.k),
+                stride_K,
+                static_cast<const ElementV*>(options.v),
+                stride_V,
+                static_cast<ElementO*>(options.o),
+                stride_O,
+                static_cast<const ElementK*>(options.block_K),
+                stride_K_cache,
+                static_cast<const ElementV*>(options.block_V),
+                stride_V_cache,
+                static_cast<float*>(options.lse),
+            },
+            {options.softmax_scale, static_cast<ElementQ*>(options.mask),
+             options.use_paged_kv ? options.page_table : nullptr, options.use_paged_kv ? options.page_size : 0,
+             options.use_paged_kv ? options.num_pages_per_seq : nullptr},
+            {}, hw_info};
+      }
+    }();
     // Define device-global scratch memory
     size_t workspace_size = FMHAKernel::get_workspace_size(arguments);
     cutlass::device_memory::allocation<uint8_t> workspace(workspace_size);
@@ -331,8 +414,22 @@ struct KernelRunner {
 
     // Convert host-side arguments to device-side arguments to be passed to the kernel
     auto params = FMHAKernel::to_underlying_arguments(arguments, workspace.get());
+    if constexpr (usePublicAdapter) {
+      if constexpr (!FMHAKernel::kSupportsLSE) {
+        if (options.lse) {
+          params.epilogue = FMHAKernel::CollectiveEpilogue::to_underlying_arguments(
+              {static_cast<float*>(options.lse), isVarLen ? options.max_seqlen_q : options.seq_len_qo, options.num_heads_q},
+              workspace.get());
+        }
+      }
+    }
 
-    run(params);
+    if (options.queue) {
+      run(params, *options.queue);
+    } else {
+      auto queue = compat::get_default_queue();
+      run(params, queue);
+    }
 
     return cutlass::Status::kSuccess;
   }
@@ -357,7 +454,7 @@ struct FMHAConfig {
       MMAOperation_>;
   using SubgroupLayoutPV =
       cute::conditional_t<is_void_v<SubgroupLayoutPV_>,
-                          decltype(cutlass::fmha::collective::get_sg_layout_pv(SubgroupLayoutQK{})), SubgroupLayoutPV_>;
+                          decltype(cutlass::mha::collective::get_sg_layout_pv(SubgroupLayoutQK{})), SubgroupLayoutPV_>;
 
   template <bool HasMask, bool isVarLen, bool CachedKV, bool PagedKV, class Scheduler>
   static int run(const Options& options) {
@@ -370,7 +467,7 @@ struct FMHAConfig {
     cutlass::KernelHardwareInfo hw_info;
     hw_info.sm_count = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(hw_info.device_id);
 
-    using ProblemShapeType = cutlass::fmha::kernel::FMHAProblemShape<isVarLen>;
+    using ProblemShapeType = mha_kernel::FMHAProblemShape<isVarLen>;
 
     using TiledMMAQK = typename TiledMMAHelper<MMA_Atom<MMAOperation>, Layout<TileShapeQK>, SubgroupLayoutQK>::TiledMMA;
     using TiledMMAPV = typename TiledMMAHelper<MMA_Atom<MMAOperation>, Layout<TileShapePV>, SubgroupLayoutPV>::TiledMMA;
@@ -387,15 +484,15 @@ struct FMHAConfig {
     using TensorK = decltype(make_dummy_tensor(ElementK{}, StrideK{}));
     using TensorV = decltype(make_dummy_tensor(ElementV{}, StrideV{}));
     using TensorO = decltype(make_dummy_tensor(ElementO{}, StrideO{}));
+    using TensorPartialO = decltype(make_dummy_tensor(float{}, StrideO{}));
     using TensorK_cache = TensorK;
     using TensorV_cache = TensorV;
     using GmemTiledCopyK_cache = GmemTiledCopyK;
     using GmemTiledCopyV_cache = GmemTiledCopyV;
     using MainloopDispatchPolicy = cutlass::sdpa::XeDefault<PipelineStages>;
-    if constexpr (Causal) {
-      // Mainloop
+    if constexpr (!persistent) {
       using CollectiveMainloop =
-          cutlass::fmha::collective::SDPAFwdMainloop<MainloopDispatchPolicy, Causal, false, CachedKV, PagedKV,
+          cutlass::fmha::collective::SDPAFwdMainloop<MainloopDispatchPolicy, Causal, HasMask && !Causal, CachedKV, PagedKV,
                                                      TiledMMAQK, TiledMMAPV, VTiles, TensorQ, TensorK, TensorV,
                                                      TensorK_cache, TensorV_cache, GmemTiledCopyQ, GmemTiledCopyK,
                                                      GmemTiledCopyV, GmemTiledCopyK_cache, GmemTiledCopyV_cache>;
@@ -404,14 +501,12 @@ struct FMHAConfig {
       using CollectiveEpilogue =
           cutlass::fmha::collective::FMHAFwdEpilogue<CollectiveMainloop, TileShapeOutput, TensorO, GmemTiledCopyO>;
 
-      static_assert(!(persistent & Causal), "persistent SDPA kernel not support Causal yet");
-      using FMHAKernel = conditional_t<
-          is_same_v<Scheduler, cutlass::fmha::kernel::XeFHMAIndividualPersistentTileScheduler>,
-          cutlass::fmha::kernel::XeFMHAFwdDynamicSplitKernel<ProblemShapeType, CollectiveMainloop, CollectiveEpilogue,
-                                                             Scheduler>,
-          cutlass::fmha::kernel::XeFMHAFwdKernel<ProblemShapeType, CollectiveMainloop, CollectiveEpilogue, Scheduler>>;
+      static_assert(!CachedKV && !PagedKV);
+      using PublicMainloop = PublicSDPAMainloop<CollectiveMainloop, PipelineStages, get<1>(TileShapeOutput{})>;
+      using PublicEpilogue = PublicSDPAEpilogue<CollectiveEpilogue>;
+      using FMHAKernel = mha_kernel::XeFMHAFwdKernel<ProblemShapeType, PublicMainloop, PublicEpilogue, Scheduler>;
 
-      KernelRunner<FMHAKernel, isVarLen> runner;
+      KernelRunner<FMHAKernel, isVarLen, true> runner;
 
       CUTLASS_CHECK(runner.run(options, hw_info));
     } else {
@@ -427,13 +522,14 @@ struct FMHAConfig {
         using CollectiveEpilogue =
             cutlass::fmha::collective::FMHAFwdEpilogue<CollectiveMainloop, TileShapeOutput, TensorO, GmemTiledCopyO>;
 
-        static_assert(!(persistent & Causal), "persistent SDPA kernel not support Causal yet");
-        using FMHAKernel =
-            conditional_t<is_same_v<Scheduler, cutlass::fmha::kernel::XeFHMAIndividualPersistentTileScheduler>,
-                          cutlass::fmha::kernel::XeFMHAFwdDynamicSplitKernel<ProblemShapeType, CollectiveMainloop,
-                                                                             CollectiveEpilogue, Scheduler>,
-                          cutlass::fmha::kernel::XeFMHAFwdKernel<ProblemShapeType, CollectiveMainloop,
-                                                                 CollectiveEpilogue, Scheduler>>;
+        static_assert(!(persistent && Causal), "persistent SDPA kernel not support Causal yet");
+        using CollectiveEpilogueSplit = cutlass::mha::collective::FMHAFwdEpilogue<
+          CollectiveMainloop, TileShapeOutput, TensorPartialO, void, TensorPartialO>;
+        using FMHAKernel = conditional_t<
+          is_same_v<Scheduler, PersistentTileScheduler>,
+          mha_kernel::XeFMHAFwdDynamicSplitKernel<ProblemShapeType, CollectiveMainloop, CollectiveEpilogue,
+                               CollectiveEpilogueSplit, Scheduler>,
+          mha_kernel::XeFMHAFwdKernel<ProblemShapeType, CollectiveMainloop, CollectiveEpilogue, Scheduler>>;
 
         KernelRunner<FMHAKernel, isVarLen> runner;
 
@@ -450,13 +546,14 @@ struct FMHAConfig {
         using CollectiveEpilogue =
             cutlass::fmha::collective::FMHAFwdEpilogue<CollectiveMainloop, TileShapeOutput, TensorO, GmemTiledCopyO>;
 
-        static_assert(!(persistent & Causal), "persistent SDPA kernel not support Causal yet");
-        using FMHAKernel =
-            conditional_t<is_same_v<Scheduler, cutlass::fmha::kernel::XeFHMAIndividualPersistentTileScheduler>,
-                          cutlass::fmha::kernel::XeFMHAFwdDynamicSplitKernel<ProblemShapeType, CollectiveMainloop,
-                                                                             CollectiveEpilogue, Scheduler>,
-                          cutlass::fmha::kernel::XeFMHAFwdKernel<ProblemShapeType, CollectiveMainloop,
-                                                                 CollectiveEpilogue, Scheduler>>;
+        static_assert(!(persistent && Causal), "persistent SDPA kernel not support Causal yet");
+        using CollectiveEpilogueSplit = cutlass::mha::collective::FMHAFwdEpilogue<
+          CollectiveMainloop, TileShapeOutput, TensorPartialO, void, TensorPartialO>;
+        using FMHAKernel = conditional_t<
+          is_same_v<Scheduler, PersistentTileScheduler>,
+          mha_kernel::XeFMHAFwdDynamicSplitKernel<ProblemShapeType, CollectiveMainloop, CollectiveEpilogue,
+                               CollectiveEpilogueSplit, Scheduler>,
+          mha_kernel::XeFMHAFwdKernel<ProblemShapeType, CollectiveMainloop, CollectiveEpilogue, Scheduler>>;
 
         KernelRunner<FMHAKernel, isVarLen> runner;
 
@@ -476,13 +573,12 @@ struct FMHAConfig {
             << std::endl;
         return -1;
       }
-      return run<HasMask, false, false, false, cutlass::fmha::kernel::XeFHMAIndividualPersistentTileScheduler>(
-          options);
+        return run<HasMask, false, false, false, PersistentTileScheduler>(options);
     } else {
       if (options.use_paged_kv || options.seq_len_kv_cache > 0) {
         throw std::runtime_error("Paged or cached KV is not supported yet");
       }
-      return run<HasMask, IsVarLen, false, false, cutlass::fmha::kernel::XeFHMAIndividualTileScheduler>(options);
+      return run<HasMask, IsVarLen, false, false, TileScheduler>(options);
     }
   }
 };
@@ -525,7 +621,7 @@ struct SageKernelRunner {
 
   // Note that the GemmUniversalAdapter currently doesn't support flash attention, which is why this
   // secondary `run` function is required to launch the kernel.
-  static void run(typename FMHAKernel::Params params) {
+  static void run(typename FMHAKernel::Params params, sycl::queue& queue) {
     namespace syclex = sycl::ext::oneapi::experimental;
     namespace intelex = sycl::ext::intel::experimental;
 
@@ -545,7 +641,7 @@ struct SageKernelRunner {
     compat::experimental::kernel_properties kernel_props{syclex::sub_group_size<cute::intel::sg_size>,
                                                          intelex::grf_size<256>};
     compat::experimental::launch_policy policy{sycl_grid, sycl_block, launch_props, kernel_props};
-    auto event = compat::experimental::launch<cutlass::device_kernel<FMHAKernel>, FMHAKernel>(policy, params);
+    auto event = compat::experimental::launch<cutlass::device_kernel<FMHAKernel>, FMHAKernel>(policy, queue, params);
 
     EventManager::getInstance().addEvent(event);
   }
@@ -562,9 +658,10 @@ struct SageKernelRunner {
     problem_size_for_launch.batch = get<0>(problem_size);
     problem_size_for_launch.num_heads_q = get<1>(problem_size);
     problem_size_for_launch.num_heads_kv = get<2>(problem_size);
-    problem_size_for_launch.seq_len_qo = cutlass::fmha::collective::VariableLength{options.max_seqlen_q};
-    problem_size_for_launch.seq_len_kv = cutlass::fmha::collective::VariableLength{options.max_seqlen_kv};
-    problem_size_for_launch.seq_len_kv_cache = cutlass::fmha::collective::VariableLength{options.max_seqlen_kv_cache};
+    using SeqLenType = typename ProblemShapeType::SeqLenType;
+    problem_size_for_launch.seq_len_qo = SeqLenType{options.max_seqlen_q};
+    problem_size_for_launch.seq_len_kv = SeqLenType{options.max_seqlen_kv};
+    problem_size_for_launch.seq_len_kv_cache = SeqLenType{options.max_seqlen_kv_cache};
     problem_size_for_launch.seq_len_qo.cumulative_length = const_cast<int*>(options.cu_seqlens_q);
     problem_size_for_launch.seq_len_kv.cumulative_length = const_cast<int*>(options.cu_seqlens_k);
     if (options.cu_seqlens_kv_cache) {
@@ -681,7 +778,12 @@ struct SageKernelRunner {
     // Convert host-side arguments to device-side arguments to be passed to the kernel
     auto params = FMHAKernel::to_underlying_arguments(arguments, workspace.get());
 
-    run(params);
+    if (options.queue) {
+      run(params, *options.queue);
+    } else {
+      auto queue = compat::get_default_queue();
+      run(params, queue);
+    }
 
     return cutlass::Status::kSuccess;
   }
@@ -709,7 +811,7 @@ struct SageConfig {
                                              XE_DPAS_TT<cute::gcd(SGTileQ, 8), float, ElementO>, MMAOperation_>;
   using SubgroupLayoutPV =
       cute::conditional_t<is_void_v<SubgroupLayoutPV_>,
-                          decltype(cutlass::fmha::collective::get_sg_layout_pv(SubgroupLayoutQK{})), SubgroupLayoutPV_>;
+                          decltype(cutlass::mha::collective::get_sg_layout_pv(SubgroupLayoutQK{})), SubgroupLayoutPV_>;
 
   template <bool isVarLen, bool CachedKV, bool PagedKV, class Scheduler>
   static int run(const Options& options) {
@@ -819,14 +921,14 @@ struct SageConfig {
             << std::endl;
         return -1;
       }
-      return run<false, false, false, cutlass::fmha::kernel::XeFHMAIndividualPersistentTileScheduler>(options);
+      return run<false, false, false, PersistentTileScheduler>(options);
     } else if (options.use_paged_kv && !options.varlen) {
       throw std::runtime_error("Paged KV without varlen is not supported yet");
       // return run<false, true, true, cutlass::fmha::kernel::XeFHMAIndividualTileScheduler>(options);
     } else if (!options.use_paged_kv && options.varlen && !cached_kv) {
-      return run<true, false, false, cutlass::fmha::kernel::XeFHMAIndividualTileScheduler>(options);
+      return run<true, false, false, TileScheduler>(options);
     } else if (!options.use_paged_kv && !options.varlen && !cached_kv) {
-      return run<false, false, false, cutlass::fmha::kernel::XeFHMAIndividualTileScheduler>(options);
+      return run<false, false, false, TileScheduler>(options);
     } else if (!options.use_paged_kv && options.varlen && cached_kv) {
       throw std::runtime_error("Varlen with cached KV but without paged KV is not supported yet");
       // return run<true, true, false, cutlass::fmha::kernel::XeFHMAIndividualTileScheduler>(options);

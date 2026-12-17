@@ -1,0 +1,117 @@
+// Copyright (C) 2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include "cute/config.hpp"
+
+namespace cutlass::sage {
+
+#if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
+CUTE_DEVICE float horizontal_add16(float const values[16]) {
+  float sum;
+  asm(
+      "{\n"
+      ".decl INTERLEAVE_2 v_type=P num_elts=16\n"
+      ".decl INTERLEAVE_4 v_type=P num_elts=16\n"
+      ".decl INTERLEAVE_8 v_type=P num_elts=16\n"
+      ".decl IN0 v_type=G type=UD num_elts=16 alias=<%1,0>\n"
+      ".decl IN1 v_type=G type=UD num_elts=16 alias=<%2,0>\n"
+      ".decl IN2 v_type=G type=UD num_elts=16 alias=<%3,0>\n"
+      ".decl IN3 v_type=G type=UD num_elts=16 alias=<%4,0>\n"
+      ".decl IN4 v_type=G type=UD num_elts=16 alias=<%5,0>\n"
+      ".decl IN5 v_type=G type=UD num_elts=16 alias=<%6,0>\n"
+      ".decl IN6 v_type=G type=UD num_elts=16 alias=<%7,0>\n"
+      ".decl IN7 v_type=G type=UD num_elts=16 alias=<%8,0>\n"
+      ".decl IN8 v_type=G type=UD num_elts=16 alias=<%9,0>\n"
+      ".decl IN9 v_type=G type=UD num_elts=16 alias=<%10,0>\n"
+      ".decl IN10 v_type=G type=UD num_elts=16 alias=<%11,0>\n"
+      ".decl IN11 v_type=G type=UD num_elts=16 alias=<%12,0>\n"
+      ".decl IN12 v_type=G type=UD num_elts=16 alias=<%13,0>\n"
+      ".decl IN13 v_type=G type=UD num_elts=16 alias=<%14,0>\n"
+      ".decl IN14 v_type=G type=UD num_elts=16 alias=<%15,0>\n"
+      ".decl IN15 v_type=G type=UD num_elts=16 alias=<%16,0>\n"
+      ".decl RA0 v_type=G type=UD num_elts=32 align=64\n"
+      ".decl RA2 v_type=G type=UD num_elts=32 align=64\n"
+      ".decl RA4 v_type=G type=UD num_elts=32 align=64\n"
+      ".decl RA6 v_type=G type=UD num_elts=32 align=64\n"
+      ".decl RA8 v_type=G type=UD num_elts=32 align=64\n"
+      ".decl RA10 v_type=G type=UD num_elts=32 align=64\n"
+      ".decl RA12 v_type=G type=UD num_elts=32 align=64\n"
+      ".decl RA14 v_type=G type=UD num_elts=32 align=64\n"
+      ".decl RF0 v_type=G type=F num_elts=16 alias=<RA0,0>\n"
+      ".decl RF1 v_type=G type=F num_elts=16 alias=<RA0,64>\n"
+      ".decl RF2 v_type=G type=F num_elts=16 alias=<RA2,0>\n"
+      ".decl RF3 v_type=G type=F num_elts=16 alias=<RA2,64>\n"
+      ".decl RF4 v_type=G type=F num_elts=16 alias=<RA4,0>\n"
+      ".decl RF5 v_type=G type=F num_elts=16 alias=<RA4,64>\n"
+      ".decl RF6 v_type=G type=F num_elts=16 alias=<RA6,0>\n"
+      ".decl RF7 v_type=G type=F num_elts=16 alias=<RA6,64>\n"
+      ".decl RF8 v_type=G type=F num_elts=16 alias=<RA8,0>\n"
+      ".decl RF9 v_type=G type=F num_elts=16 alias=<RA8,64>\n"
+      ".decl RF10 v_type=G type=F num_elts=16 alias=<RA10,0>\n"
+      ".decl RF11 v_type=G type=F num_elts=16 alias=<RA10,64>\n"
+      ".decl RF12 v_type=G type=F num_elts=16 alias=<RA12,0>\n"
+      ".decl RF13 v_type=G type=F num_elts=16 alias=<RA12,64>\n"
+      ".decl RF14 v_type=G type=F num_elts=16 alias=<RA14,0>\n"
+      ".decl RF15 v_type=G type=F num_elts=16 alias=<RA14,64>\n"
+      "setp (M1_NM,16) INTERLEAVE_2 0x5555:uw\n"
+      "setp (M1_NM,16) INTERLEAVE_4 0x3333:uw\n"
+      "setp (M1_NM,16) INTERLEAVE_8 0x0F0F:uw\n"
+      "(!INTERLEAVE_2) sel (M1_NM,16) RA0(0,0)<1>  IN1(0,0)<2;2,0>  IN0(0,0)<1;1,0>\n"
+      " (INTERLEAVE_2) sel (M1_NM,16) RA0(1,0)<1>  IN0(0,1)<2;2,0>  IN1(0,0)<1;1,0>\n"
+      "(!INTERLEAVE_2) sel (M1_NM,16) RA2(0,0)<1>  IN3(0,0)<2;2,0>  IN2(0,0)<1;1,0>\n"
+      " (INTERLEAVE_2) sel (M1_NM,16) RA2(1,0)<1>  IN2(0,1)<2;2,0>  IN3(0,0)<1;1,0>\n"
+      "(!INTERLEAVE_2) sel (M1_NM,16) RA4(0,0)<1>  IN5(0,0)<2;2,0>  IN4(0,0)<1;1,0>\n"
+      " (INTERLEAVE_2) sel (M1_NM,16) RA4(1,0)<1>  IN4(0,1)<2;2,0>  IN5(0,0)<1;1,0>\n"
+      "(!INTERLEAVE_2) sel (M1_NM,16) RA6(0,0)<1>  IN7(0,0)<2;2,0>  IN6(0,0)<1;1,0>\n"
+      " (INTERLEAVE_2) sel (M1_NM,16) RA6(1,0)<1>  IN6(0,1)<2;2,0>  IN7(0,0)<1;1,0>\n"
+      "(!INTERLEAVE_2) sel (M1_NM,16) RA8(0,0)<1>  IN9(0,0)<2;2,0>  IN8(0,0)<1;1,0>\n"
+      " (INTERLEAVE_2) sel (M1_NM,16) RA8(1,0)<1>  IN8(0,1)<2;2,0>  IN9(0,0)<1;1,0>\n"
+      "(!INTERLEAVE_2) sel (M1_NM,16) RA10(0,0)<1> IN11(0,0)<2;2,0> IN10(0,0)<1;1,0>\n"
+      " (INTERLEAVE_2) sel (M1_NM,16) RA10(1,0)<1> IN10(0,1)<2;2,0> IN11(0,0)<1;1,0>\n"
+      "(!INTERLEAVE_2) sel (M1_NM,16) RA12(0,0)<1> IN13(0,0)<2;2,0> IN12(0,0)<1;1,0>\n"
+      " (INTERLEAVE_2) sel (M1_NM,16) RA12(1,0)<1> IN12(0,1)<2;2,0> IN13(0,0)<1;1,0>\n"
+      "(!INTERLEAVE_2) sel (M1_NM,16) RA14(0,0)<1> IN15(0,0)<2;2,0> IN14(0,0)<1;1,0>\n"
+      " (INTERLEAVE_2) sel (M1_NM,16) RA14(1,0)<1> IN14(0,1)<2;2,0> IN15(0,0)<1;1,0>\n"
+      "add (M1_NM,16) RF0(0,0)<1> RF0(0,0)<1;1,0> RF1(0,0)<1;1,0>\n"
+      "add (M1_NM,16) RF3(0,0)<1> RF2(0,0)<1;1,0> RF3(0,0)<1;1,0>\n"
+      "add (M1_NM,16) RF4(0,0)<1> RF4(0,0)<1;1,0> RF5(0,0)<1;1,0>\n"
+      "add (M1_NM,16) RF7(0,0)<1> RF6(0,0)<1;1,0> RF7(0,0)<1;1,0>\n"
+      "add (M1_NM,16) RF8(0,0)<1> RF8(0,0)<1;1,0> RF9(0,0)<1;1,0>\n"
+      "add (M1_NM,16) RF11(0,0)<1> RF10(0,0)<1;1,0> RF11(0,0)<1;1,0>\n"
+      "add (M1_NM,16) RF12(0,0)<1> RF12(0,0)<1;1,0> RF13(0,0)<1;1,0>\n"
+      "add (M1_NM,16) RF15(0,0)<1> RF14(0,0)<1;1,0> RF15(0,0)<1;1,0>\n"
+      "(!INTERLEAVE_4) sel (M1_NM,16) RA0(1,0)<1>  RA2(0,14)<1;1,0>  RA0(0,0)<1;1,0>\n"
+      " (INTERLEAVE_4) sel (M1_NM,16) RA0(0,0)<1>  RA0(0,2)<1;1,0>   RA2(1,0)<1;1,0>\n"
+      "(!INTERLEAVE_4) sel (M1_NM,16) RA4(1,0)<1>  RA6(0,14)<1;1,0>  RA4(0,0)<1;1,0>\n"
+      " (INTERLEAVE_4) sel (M1_NM,16) RA4(0,0)<1>  RA4(0,2)<1;1,0>   RA6(1,0)<1;1,0>\n"
+      "(!INTERLEAVE_4) sel (M1_NM,16) RA8(1,0)<1>  RA10(0,14)<1;1,0> RA8(0,0)<1;1,0>\n"
+      " (INTERLEAVE_4) sel (M1_NM,16) RA8(0,0)<1>  RA8(0,2)<1;1,0>   RA10(1,0)<1;1,0>\n"
+      "(!INTERLEAVE_4) sel (M1_NM,16) RA12(1,0)<1> RA14(0,14)<1;1,0> RA12(0,0)<1;1,0>\n"
+      " (INTERLEAVE_4) sel (M1_NM,16) RA12(0,0)<1> RA12(0,2)<1;1,0>  RA14(1,0)<1;1,0>\n"
+      "add (M1_NM,16) RF0(0,0)<1>  RF0(0,0)<1;1,0>  RF1(0,0)<1;1,0>\n"
+      "add (M1_NM,16) RF5(0,0)<1>  RF4(0,0)<1;1,0>  RF5(0,0)<1;1,0>\n"
+      "add (M1_NM,16) RF8(0,0)<1>  RF8(0,0)<1;1,0>  RF9(0,0)<1;1,0>\n"
+      "add (M1_NM,16) RF13(0,0)<1> RF12(0,0)<1;1,0> RF13(0,0)<1;1,0>\n"
+      "(!INTERLEAVE_8) sel (M1_NM,16) RA0(1,0)<1>  RA4(0,12)<1;1,0>  RA0(0,0)<1;1,0>\n"
+      " (INTERLEAVE_8) sel (M1_NM,16) RA0(0,0)<1>  RA0(0,4)<1;1,0>   RA4(1,0)<1;1,0>\n"
+      "(!INTERLEAVE_8) sel (M1_NM,16) RA8(1,0)<1>  RA12(0,12)<1;1,0> RA8(0,0)<1;1,0>\n"
+      " (INTERLEAVE_8) sel (M1_NM,16) RA8(0,0)<1>  RA8(0,4)<1;1,0>   RA12(1,0)<1;1,0>\n"
+      "add (M1_NM,16) RF0(0,0)<1>  RF0(0,0)<1;1,0>  RF1(0,0)<1;1,0>\n"
+      "add (M1_NM,16) RF8(0,0)<1>  RF8(0,0)<1;1,0>  RF9(0,0)<1;1,0>\n"
+      "mov (M1_NM, 8) RA0(1,0)<1> RA0(0,8)<1;1,0>\n"
+      "mov (M1_NM, 8) RA8(1,8)<1> RA8(0,0)<1;1,0>\n"
+      "add (M1_NM,8) %0(0,0)<1> RF0(0,0)<1;1,0> RF1(0,0)<1;1,0>\n"
+      "add (M1_NM,8) %0(0,8)<1> RF8(0,8)<1;1,0> RF9(0,8)<1;1,0>\n"
+      "}\n"
+      : "=rw"(sum)
+      : "rw"(values[0]), "rw"(values[1]), "rw"(values[2]), "rw"(values[3]),
+        "rw"(values[4]), "rw"(values[5]), "rw"(values[6]), "rw"(values[7]),
+        "rw"(values[8]), "rw"(values[9]), "rw"(values[10]), "rw"(values[11]),
+        "rw"(values[12]), "rw"(values[13]), "rw"(values[14]), "rw"(values[15]));
+  return sum;
+}
+#endif
+
+}  // namespace cutlass::sage

@@ -19,6 +19,13 @@ Fixes or relates to #
 - [ ] My code has been tested locally.
 - [ ] Documentation has been updated as needed.
 - [ ] New or updated tests are included where applicable.
-- [ ] The CUDA CI has passed. You can trigger it by commenting `/azp run Unit-Test-CUDA-AutoRound`.
+
+## CI for Fork PRs
+
+For fork PRs, CI pipelines must be manually triggered by a repository member. Fork PR authors should ask a repository member to post the following comma-separated command on the PR:
+
+```text
+/azp run Unit-Test-AutoRound,Unit-Test-XPU-AutoRound,Unit-Test-CUDA-AutoRound,Performance-Test-AutoRound,Compatibility-Test-AutoRound
+```
 
 <!-- Optional: Tag reviewers or add extra notes below -->

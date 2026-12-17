@@ -50,8 +50,12 @@ AutoRound 旨在以合理的量化成本在低比特场景下实现出色的精�
 
 ## 🆕 最新进展
 
-* [2026/11] 权重量化精度为 4 bit 及以上时，如果未指定 `dataset`，LLM 及仅量化文本模块的 MLLM（`quant_nontext_module=False`）现默认使用 75% UltraChat + 25% OpenCode。UltraChat 使用模型的 chat template；没有可用模板时回退到 `NeelNanda/pile-10k`。W2/W3 和完整多模态量化保留原默认方案；代码模型保留专用校准方案。对于 4 bit 及以上的量化，我们建议采用该混合方案，以提升模型的推理能力和 Agentic 任务能力。如需显式指定，请使用 `--dataset "HuggingFaceH4/ultrachat_200k:apply_chat_template=true:ratio=0.75,nvidia/OpenCodeInstruct:ratio=0.25"`，样本数会随 `nsamples` 自动按比例缩放。详情请参阅校准数据集[文档](./docs/calibration_acc.md)。
+* [WIP] [2026/12] 我们发现，**量化感知蒸馏（QAD）**可以恢复量化后损失的复杂推理和代码任务精度。在 Qwen3-8B W2A16G64 上，使用相同的 Pile-10k 校准数据，在 AutoRound V2 之后加入 QAD，MATH-500 平均精度由 **25.00% 提升至 52.13%**。使用**代码/数学校准数据**后，V2 + QAD 平均精度达到 **MATH-500 86.10%**、**HumanEval+ 75.31%**。详见[完整结果和命令](./docs/qad_acc_CN.md)。
 
+* [WIP] 对于 4 bit 及以上的量化，我们目前建议采用 75% UltraChat + 25% OpenCode 的混合数据集，以提升模型的推理能力和 Agentic 任务能力。使用默认配置 nsamples=128 时，请指定 --dataset "HuggingFaceH4/ultrachat_200k:num=96,nvidia/OpenCodeInstruct:num=32"。详情请参阅校准数据集[文档](./docs/calibration_acc.md)。待评测全部完成后，我们将更新默认校准数据集。
+
+* [2026/11] 权重量化精度为 4 bit 及以上时，如果未指定 `dataset`，LLM 及仅量化文本模块的 MLLM（`quant_nontext_module=False`）现默认使用 75% UltraChat + 25% OpenCode。UltraChat 使用模型的 chat template；没有可用模板时回退到 `NeelNanda/pile-10k`。W2/W3 和完整多模态量化保留原默认方案；代码模型保留专用校准方案。对于 4 bit 及以上的量化，我们建议采用该混合方案，以提升模型的推理能力和 Agentic 任务能力。如需显式指定，请使用 `--dataset "HuggingFaceH4/ultrachat_200k:apply_chat_template=true:ratio=0.75,nvidia/OpenCodeInstruct:ratio=0.25"`，样本数会随 `nsamples` 自动按比例缩放。详情请参阅校准数据集[文档](./docs/calibration_acc.md)。
+  
 * [2026/11] 我们实验性地支持**递归残差量化（RRQ）**。单个 checkpoint 即可在加载时选择 2/4/6/8-bit（以及逐层混合精度），无需重新量化：[*论文*](https://arxiv.org/abs/2608.04048)。注意：该功能仍处于实验阶段，尚不支持生产级部署场景。
 
 * [2026/10] 我们现在展示：**W2A16** 的精度会随着调优成本的增加而稳步提升。详细精度数据见 [W2A16 精度数据](./docs/alg_202508.md)。
