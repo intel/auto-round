@@ -635,11 +635,7 @@ class XpuWrapper {
     const bool k32_split4 = m > 32 && setting && std::strcmp(setting, "k32_split4") == 0;
     const bool device_split4 = params->n >= 256 && params->n <= 3072 &&
                    (!setting || !*setting || std::strcmp(setting, "auto") == 0);
-    // m=32 with blocksize==k is the single-group N=256 path; the K64 route has
-    // no N=256 m32 tile, so fall back to the unsplit route for that case.
-    const bool m32_n256 = (m == 32) && (params->blocksize == params->k);
-    if ((!split4 && !k32_split4 && !device_split4) || m32_n256 ||
-      (!device_split4 && m > 32 && params->n > 2048) ||
+    if ((!split4 && !k32_split4 && !device_split4) || (!device_split4 && m > 32 && params->n > 2048) ||
         params->n > kWoqS4SplitK4MaxN ||
         params->n % woq_s4_dpas_tile_n(m, params) != 0 ||
         outt != BTLA_DTYPE::F16 || !has_dpas_scale_layout(params, blob_count) ||

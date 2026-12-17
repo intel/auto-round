@@ -48,9 +48,11 @@ ARK 算子已集成到以下项目：
 
 K64 split-K4（`M=1`）**默认开启**。调用满足以下条件时走 split-K4：`N <= 65536` 且 `N % 128 == 0`，`K` 可均分为 4 段且每段与分组边界对齐（`K % (4*max(64, blocksize)) == 0`），打包权重大于 8 MiB（INT4 元素数 `K*N > 16 * 1024 * 1024`）。设置 `ARK_WOQ_S4_DPAS_SPLIT_K4_M1=0` 可显式回退到 GEMV。
 
-split-K4 路由支持 `32` 到 `4096` 范围内为 2 的幂的 group size，与 `M>1` dense S4 DPAS 路由一致。该路由还要求对称 INT4 权重、FP16 内核输入输出、group-major FP16 scale，以及未处于图录制状态的有序队列。每个队列复用 1 MiB 的 FP32 临时空间（`4 * 65536` 个 float）；四份 FP32 partial 求和后加一次可选 bias，再转为 FP16。Split-K 改变累加顺序，输出不保证与不切分 DPAS 逐位相等。
+split-K4 路由支持 `32` 到 `4096` 范围内为 2 的幂的 group size，与 `M>1` dense S4 DPAS 路由一致。该路由还要求对称 INT4 权重、FP16 内核输入输出、group-major FP16 scale，以及未处于图录制状态的有序队列。`M=1` 从同一队列与多行路由共享的缓冲区申请 1 MiB FP32 临时空间（`4 * 65536` 个 float），缓冲区按需增长。四份 FP32 partial 求和后加一次可选 bias，再转为 FP16。Split-K 改变累加顺序，输出不保证与不切分 DPAS 逐位相等。
 
-不满足这些条件的单行调用回退到 GEMV。权重打包和 dtype 转换不变。split-K4 调度检查的是内核 dtype，因此已转为 FP16 的 BF16 输入也可能命中。8 MiB 打包权重门槛让小规模调用继续走 GEMV，避免内核启动与临时空间开销抵消 split-K4 的收益。
+不满足这些条件的单行调用回退到 GEMV。dtype 转换不变。split-K4 调度检查的是内核 dtype，因此已转为 FP16 的 BF16 输入也可能命中。8 MiB 打包权重门槛让小规模调用继续走 GEMV，避免内核启动与临时空间开销抵消 split-K4 的收益。
+
+对于符合条件且 group size 为 `256` 到 `4096` 的权重，ARK 现在在 XPU 打包权重末尾追加 group-major scale 区段，不改变已有字段的偏移。满足其他守卫条件时，`M=1` 可命中 split-K4，`M>1` 不切分 DPAS 也可使用 group-major scale。旧版 ARK 会忽略新增区段；新版读取不含该区段的权重时，仍会回退到 GEMV 或原有 scale 布局。若要让已保存的 ARK 打包权重使用新路径，请重新打包。
 
 **XPU 上的稠密 W4A16（SYCL TLA），`M=2..128`**
 

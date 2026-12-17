@@ -2,6 +2,8 @@
 # # SPDX-License-Identifier: Apache-2.0
 
 import importlib
+import os
+import subprocess
 import sys
 import time
 import unittest
@@ -385,6 +387,55 @@ def test_dense_s4_dpas_split4_mgt1_accuracy_and_output_bounds(monkeypatch, m, n,
     else:
         monkeypatch.setenv(MGT1_SPLIT4_SWITCH, policy)
     _assert_ark_woqgemm_matches_reference_with_output_bounds(m, n=n, k=k, blocksize=128)
+
+
+def test_dense_s4_dpas_mgt1_default_launches():
+    if not hasattr(torch, "xpu") or not torch.xpu.is_available():
+        raise unittest.SkipTest("No XPU Device")
+
+    device = torch.xpu.current_device()
+    device_id = getattr(torch.xpu.get_device_properties(device), "device_id", None)
+    if device_id is None:
+        pytest.skip("Torch XPU does not report the device ID")
+
+    is_bmg = device_id in (0xE211, 0xE223)
+    large_m_kernel = "m_64_n256_k64_split4" if device_id == 0x674F else "m_64_n256_k32_split4"
+    cases = [
+        (2, 2048, 12288, "m_4_n128_k64_split4", "m_4_n128"),
+        (4, 2048, 12288, "m_4_n128_k64_split4", "m_4_n128"),
+        (8, 2048, 12288, "m_8_n128_k64_split4", "m_8_n128"),
+        (32, 3072, 5632, "m_32_n128_k64_split4", "m_32"),
+        (33, 3072, 5632, "m_64_n256_k32_split4", "m_64_n256"),
+        (64, 2048, 12288, "m_64_n256_k32_split4", large_m_kernel),
+        (64, 3328, 5632, "m_64_n256", "m_64_n256"),
+    ]
+    shapes = [(m, n, k) for m, n, k, _, _ in cases]
+    script = (
+        "import torch\n"
+        "from test_woq_s4 import _assert_ark_woqgemm_matches_reference_with_output_bounds\n"
+        f"torch.xpu.set_device({device})\n"
+        f"for m, n, k in {shapes!r}:\n"
+        "    _assert_ark_woqgemm_matches_reference_with_output_bounds(m, n=n, k=k, blocksize=128)\n"
+    )
+    env = dict(os.environ, ARK_VERBOSE="1")
+    env.pop(MGT1_SPLIT4_SWITCH, None)
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parent,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    prefix = "[ARK_WOQ_S4_DPAS] launch:dpas_w4a16_dense_policy_"
+    launches = [line for line in result.stdout.splitlines() if line.startswith(prefix)]
+    expected = [
+        f"{prefix}{bmg if is_bmg else other} m={m} n={n} k={k} blocksize=128 scale_layout=group_n"
+        for m, n, k, bmg, other in cases
+    ]
+    assert launches == expected
 
 
 def test_dense_s4_dpas_split4_scratch_growth(monkeypatch):
