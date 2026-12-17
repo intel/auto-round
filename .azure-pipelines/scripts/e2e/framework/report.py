@@ -27,7 +27,8 @@ import sys
 import time
 from pathlib import Path
 
-COLUMNS = ("device", "group", "tier", "case", "status", "rc", "secs", "compile", "metric", "baseline", "note")
+# ``cmd`` stays last so the TSV remains readable; it holds the executed commands joined by " && ".
+COLUMNS = ("device", "group", "tier", "case", "status", "rc", "secs", "compile", "metric", "baseline", "note", "cmd")
 
 
 class Recorder:
@@ -130,7 +131,8 @@ h1{margin-bottom:4px}.muted{color:var(--muted)}
 th,td{border-bottom:1px solid var(--bd);padding:4px 8px;text-align:left;vertical-align:top}
 th{background:var(--panel)}td.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .PASS{color:var(--ok)}.FAIL{color:var(--bad);font-weight:600}.SKIP,.REG{color:var(--warn)}
-code{font-family:ui-monospace,Consolas,monospace}details{margin:6px 0}summary{cursor:pointer}
+code{font-family:ui-monospace,Consolas,monospace}td.cmd{min-width:28em;font-size:.85em;word-break:break-all}
+td.cmd code{white-space:pre-wrap}details{margin:6px 0}summary{cursor:pointer}
 """
 
 
@@ -146,6 +148,13 @@ def _fmt(value, digits=4) -> str:
     if isinstance(value, float):
         return f"{value:.{digits}f}"
     return "-" if value is None else str(value)
+
+
+def _cmd_html(cmd: str | None) -> str:
+    """One executed command per line (quantize, then eval/probe)."""
+    if not cmd:
+        return "-"
+    return "<code>" + " &amp;&amp;\n".join(html.escape(c) for c in cmd.split(" && ")) + "</code>"
 
 
 def _table(headers: list[str], rows: list[list[str]]) -> str:
@@ -282,6 +291,7 @@ def render_html(cur: dict, prev: dict, tol: float, title: str, meta: str) -> str
                 esc(r["group"]),
                 esc(r.get("tier") or "-"),
                 f"<code>{esc(c)}</code>",
+                (_cmd_html(r.get("cmd")), "cmd"),
                 (_mark(r["status"]), _cls(r["status"])),
                 (_fmt(r.get("metric")), "num"),
                 (_fmt(r.get("secs")), "num"),
@@ -293,7 +303,7 @@ def render_html(cur: dict, prev: dict, tol: float, title: str, meta: str) -> str
         ]
         parts.append(
             f"<details><summary>{device.upper()} ({len(rows)} cases)</summary>"
-            + _table(["Group", "Tier", "Case", "Status", "Metric", "Secs", "Compile", "Note"], rows)
+            + _table(["Group", "Tier", "Case", "Command", "Status", "Metric", "Secs", "Compile", "Note"], rows)
             + "</details>"
         )
     return (

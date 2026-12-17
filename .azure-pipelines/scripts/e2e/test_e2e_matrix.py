@@ -54,9 +54,11 @@ def _tail(log: Path | None, n: int = 40) -> str:
     return "\n".join(log.read_text(errors="ignore").splitlines()[-n:])
 
 
-def _probe(case: Case, e2e, art: Path, log: Path, timeout: int, **extra) -> dict:
+def _probe(case: Case, e2e, art: Path, log: Path, timeout: int, cmds: list[str], **extra) -> dict:
     kwargs = {"model": art, "device": e2e.device, **dict(case.probe), **extra}
-    res = runner.run(runner.probe_cmd(case.check, **kwargs), log, timeout)
+    cmd = runner.probe_cmd(case.check, **kwargs)
+    cmds.append(shlex.join(cmd))
+    res = runner.run(cmd, log, timeout)
     if res.timed_out:
         raise CaseFailure("FAIL-timeout", f"{case.check} probe exceeded {timeout}s", log)
     result = runner.parse_probe(res.text) if res.rc == 0 else None
@@ -97,15 +99,20 @@ def _check_ppl(case: Case, e2e, text: str, limit: int, log: Path) -> tuple[float
     return ppl, base["ppl"], f"ppl<={ceiling:.4g} limit={limit}"
 
 
-def _run_case(case: Case, e2e) -> tuple[float | None, float | None, str, str | None]:
-    """Quantize + verify. Returns (metric, baseline, note, compile_state); raises CaseFailure."""
+def _run_case(case: Case, e2e, cmds: list[str]) -> tuple[float | None, float | None, str, str | None]:
+    """Quantize + verify. Returns (metric, baseline, note, compile_state); raises CaseFailure.
+
+    Every command actually executed is appended to ``cmds`` (shell-quoted) for the report.
+    """
     logs = e2e.out / "logs"
     out = e2e.out / "cases" / e2e.device / case.id
     shutil.rmtree(out, ignore_errors=True)
     model, extra = resolve(case.model)
     env = {"AR_WORK_SPACE": str(e2e.out / "work" / e2e.device / case.id), **case.env}
     quant_log = logs / f"{case.id}.quant.log"
-    q = runner.run(runner.quant_cmd(model, extra, case.args, e2e.device, out, case.calib), quant_log, case.budget, env)
+    cmd = runner.quant_cmd(model, extra, case.args, e2e.device, out, case.calib)
+    cmds.append(shlex.join(cmd))
+    q = runner.run(cmd, quant_log, case.budget, env)
     text = q.text
     got = runner.compile_state(text)
     if q.timed_out:
@@ -127,7 +134,9 @@ def _run_case(case: Case, e2e) -> tuple[float | None, float | None, str, str | N
 
     if case.check in ("load", "acc"):
         limit = runner.SMOKE_LIMIT if case.check == "load" else runner.EVAL_LIMIT
-        res = runner.run(runner.eval_cmd(str(art), e2e.device, limit), check_log, remaining)
+        cmd = runner.eval_cmd(str(art), e2e.device, limit)
+        cmds.append(shlex.join(cmd))
+        res = runner.run(cmd, check_log, remaining)
         acc = runner.parse_acc(res.text) if res.ok else None
         if res.timed_out:
             raise CaseFailure("FAIL-timeout", f"lm-eval exceeded {remaining}s", check_log)
@@ -150,7 +159,9 @@ def _run_case(case: Case, e2e) -> tuple[float | None, float | None, str, str | N
     if case.check == "diffusion":
         stamp = "-".join([case.model, e2e.device, *(f"{k}{v}" for k, v in case.probe)])
         ref_cache = Path(CACHE_ROOT) / "diffusion_refs" / f"{stamp}.npy"
-        result = _probe(case, e2e, art, check_log, remaining, reference=reference_path(case.model), ref_cache=ref_cache)
+        result = _probe(
+            case, e2e, art, check_log, remaining, cmds, reference=reference_path(case.model), ref_cache=ref_cache
+        )
         if not result["finite"]:
             raise CaseFailure("FAIL-nan", "non-finite image", check_log)
         cos = result["cosine"]
@@ -158,7 +169,7 @@ def _run_case(case: Case, e2e) -> tuple[float | None, float | None, str, str | N
             raise CaseFailure("FAIL-acc", f"cosine={cos:.4f} < {case.min_ratio}", check_log)
         return cos, None, f"mae={result['mae']:.4f}", got
 
-    result = _probe(case, e2e, art, check_log, remaining)
+    result = _probe(case, e2e, art, check_log, remaining, cmds)
     note = _check_text(case, result, check_log)
     if case.check == "omni" and not result.get("quantized_prefixes", {}).get("thinker"):
         raise CaseFailure("FAIL-layout", f"thinker not quantized: {result.get('quantized_prefixes')}", check_log)
@@ -169,24 +180,28 @@ def test_case(case: Case, e2e):
     row = dict(device=e2e.device, group=case.group, tier=case.tier, case=case.id)
     needed = (*NEEDS.get(case.check, ()), *case.requires)
     missing = [m for m in needed if importlib.util.find_spec(m) is None]
-    if missing:
-        e2e.recorder.record(**row, status="SKIP-deps", note=f"missing {','.join(missing)}")
-        pytest.skip(f"missing modules: {missing}")
-    if e2e.dry_run:
+    if missing or e2e.dry_run:
         spec = MODELS[case.model]
         model = spec.source if spec.builder is None else f"<{case.model} built from {spec.source}>"
-        cmd = runner.quant_cmd(model, spec.extra_args, case.args, e2e.device, Path("<out>"), case.calib)
-        e2e.recorder.record(**row, status="DRY", note=shlex.join(cmd))
+        planned = shlex.join(runner.quant_cmd(model, spec.extra_args, case.args, e2e.device, Path("<out>"), case.calib))
+    if missing:
+        e2e.recorder.record(**row, status="SKIP-deps", note=f"missing {','.join(missing)}", cmd=planned)
+        pytest.skip(f"missing modules: {missing}")
+    if e2e.dry_run:
+        e2e.recorder.record(**row, status="DRY", cmd=planned)
         return
     t0, b0 = time.monotonic(), e2e.baseline_secs
 
     def elapsed() -> float:  # BF16 baselines triggered by this case carry their own time
         return round(time.monotonic() - t0 - (e2e.baseline_secs - b0), 1)
 
+    cmds: list[str] = []
     try:
-        metric, base, note, got = _run_case(case, e2e)
+        metric, base, note, got = _run_case(case, e2e, cmds)
     except CaseFailure as err:
-        e2e.recorder.record(**row, status=err.status, secs=elapsed(), note=err.note, compile=f"{case.compile}/-")
+        e2e.recorder.record(
+            **row, status=err.status, secs=elapsed(), note=err.note, compile=f"{case.compile}/-", cmd=" && ".join(cmds)
+        )
         pytest.fail(f"[{case.id}] {err}\nlog: {err.log}\n{_tail(err.log)}", pytrace=False)
     finally:
         # Quantized checkpoints are large and are not uploaded; logs and results stay.
@@ -194,7 +209,14 @@ def test_case(case: Case, e2e):
             for sub in ("cases", "work"):
                 shutil.rmtree(e2e.out / sub / e2e.device / case.id, ignore_errors=True)
     e2e.recorder.record(
-        **row, status="PASS", secs=elapsed(), metric=metric, baseline=base, note=note, compile=f"{case.compile}/{got}"
+        **row,
+        status="PASS",
+        secs=elapsed(),
+        metric=metric,
+        baseline=base,
+        note=note,
+        compile=f"{case.compile}/{got}",
+        cmd=" && ".join(cmds),
     )
 
 

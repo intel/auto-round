@@ -15,6 +15,7 @@
 
 import json
 import os
+import shlex
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -97,12 +98,14 @@ class E2EContext:
         cache = Path(CACHE_ROOT) / "baselines" / f"{stamp}.json"
         metrics = None
         secs = None
+        cmd = None
         if cache.is_file():
             metrics = json.loads(cache.read_text())
             note = f"cached {cache.name}"
         else:
+            cmd = runner.eval_cmd(reference_path(model_key), self.device, limit)
             res = runner.run(
-                runner.eval_cmd(reference_path(model_key), self.device, limit),
+                cmd,
                 self.out / "logs" / f"baseline-{model_key}-limit{limit}.log",
                 timeout=3 * 3600,
             )
@@ -117,7 +120,7 @@ class E2EContext:
         self.recorder.record(
             device=self.device, group=group, tier="baseline", case=f"bf16:{model_key}@{limit}",
             status="PASS" if metrics is not None else "FAIL-infer", secs=secs,
-            metric=None if metrics is None else metrics["acc"], note=note,
+            metric=None if metrics is None else metrics["acc"], note=note, cmd=cmd and shlex.join(cmd),
         )  # fmt: skip
         self._baselines[key] = metrics
         return metrics

@@ -64,7 +64,8 @@ python framework/report.py html --current <out> --previous <old_out> --output re
 ```
 
 结果写入 `--e2e-out`（默认 `.azure-pipelines/scripts/e2e/tmp/out`）：`summary_<device>.tsv`、`results_<device>.jsonl`，
-以及 `logs/` 下每一步的日志。除非设置 `E2E_KEEP_ARTIFACTS=1`，每个用例结束后会删除量化产物。
+以及 `logs/` 下每一步的日志。每行记录的 `cmd` 字段保存该用例实际执行的命令（先量化，再 eval/probe，用 ` && ` 连接），
+HTML 报告在 *All cases* 表的 *Command* 列中展示。除非设置 `E2E_KEEP_ARTIFACTS=1`，每个用例结束后会删除量化产物。
 
 环境变量：
 

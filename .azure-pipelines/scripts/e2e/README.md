@@ -65,8 +65,9 @@ python framework/report.py html --current <out> --previous <old_out> --output re
 ```
 
 Results go to `--e2e-out` (default `.azure-pipelines/scripts/e2e/tmp/out`): `summary_<device>.tsv`,
-`results_<device>.jsonl` and per-step logs under `logs/`. Quantized checkpoints are deleted
-after each case unless `E2E_KEEP_ARTIFACTS=1` is set.
+`results_<device>.jsonl` and per-step logs under `logs/`. Each row's `cmd` field holds the commands the case
+actually ran (quantize, then eval/probe, joined by ` && `); the HTML report shows it in the *Command* column of
+*All cases*. Quantized checkpoints are deleted after each case unless `E2E_KEEP_ARTIFACTS=1` is set.
 
 Environment variables:
 
