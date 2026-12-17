@@ -677,48 +677,27 @@ class XpuWrapper {
     auto* partials = woq_get_s4_split4_scratch(queue, scratch_bytes);
     if (!partials) return false;
     const auto* scales = reinterpret_cast<const int8_t*>(blobB) + get_dpas_scale_offset(params);
-    const int im = static_cast<int>(m);
+    const auto launch = [&](auto run, int tile_m, int tile_n, int tile_k) {
+      if (env_params::Instance()->verbose <= 1) {
+        std::fprintf(stdout, "[ARK_WOQ_S4_DPAS] launch:dpas_w4a16_dense_policy_m_%d_n%d_k%d_split4 "
+                             "m=%zu n=%d k=%d blocksize=%d scale_layout=group_n\n",
+                     tile_m, tile_n, tile_k, m, params->n, params->k, params->blocksize);
+      }
+      run(queue, matA, blobB, scales, bias, matC, partials, static_cast<int>(m), params->n, params->k,
+          params->blocksize);
+      return true;
+    };
     if (use_k32_split4) {
       const int tile_m = m <= 64 ? 64 : 128;
-      if (env_params::Instance()->verbose <= 1) {
-        std::fprintf(stdout, "[ARK_WOQ_S4_DPAS] launch:dpas_w4a16_dense_policy_m_%d_n256_k32_split4 "
-                             "m=%zu n=%d k=%d blocksize=%d scale_layout=group_n\n",
-                     tile_m, m, params->n, params->k, params->blocksize);
-      }
       const auto run = tile_m == 64 ? detail::run_m64_n256_k32_split4_group_n : detail::run_m128_n256_k32_split4_group_n;
-      run(queue, matA, blobB, scales, bias, matC, partials, im, params->n, params->k, params->blocksize);
-      return true;
+      return launch(run, tile_m, 256, 32);
     }
-    if (env_params::Instance()->verbose <= 1) {
-      const char* name = (m <= 4)   ? "dpas_w4a16_dense_policy_m_4_n128_k64_split4"
-                      : (m <= 8)    ? "dpas_w4a16_dense_policy_m_8_n128_k64_split4"
-                      : (m <= 16)   ? "dpas_w4a16_dense_policy_m_16_n128_k64_split4"
-                      : (m <= 32)   ? "dpas_w4a16_dense_policy_m_32_n128_k64_split4"
-                      : (m <= 64)   ? "dpas_w4a16_dense_policy_m_64_n256_k64_split4"
-                                    : "dpas_w4a16_dense_policy_m_128_n256_k64_split4";
-      std::fprintf(stdout, "[ARK_WOQ_S4_DPAS] launch:%s m=%zu n=%d k=%d blocksize=%d scale_layout=group_n\n",
-                   name, m, params->n, params->k, params->blocksize);
-    }
-    if (m <= 4) {
-      dense_woq_s4_dpas::detail::run_m4_n128_k64_group_n(queue, matA, blobB, scales, bias, matC, partials,
-                                                         im, params->n, params->k, params->blocksize);
-    } else if (m <= 8) {
-      dense_woq_s4_dpas::detail::run_m8_n128_k64_group_n(queue, matA, blobB, scales, bias, matC, partials,
-                                                         im, params->n, params->k, params->blocksize);
-    } else if (m <= 16) {
-      dense_woq_s4_dpas::detail::run_m16_n128_k64_group_n(queue, matA, blobB, scales, bias, matC, partials,
-                                                          im, params->n, params->k, params->blocksize);
-    } else if (m <= 32) {
-      dense_woq_s4_dpas::detail::run_m32_n128_k64_group_n(queue, matA, blobB, scales, bias, matC, partials,
-                                                          im, params->n, params->k, params->blocksize);
-    } else if (m <= 64) {
-      dense_woq_s4_dpas::detail::run_m64_n256_k64_group_n(queue, matA, blobB, scales, bias, matC, partials,
-                                                          im, params->n, params->k, params->blocksize);
-    } else {
-      dense_woq_s4_dpas::detail::run_m128_n256_k64_group_n(queue, matA, blobB, scales, bias, matC, partials,
-                                                           im, params->n, params->k, params->blocksize);
-    }
-    return true;
+    if (m <= 4) return launch(detail::run_m4_n128_k64_group_n, 4, 128, 64);
+    if (m <= 8) return launch(detail::run_m8_n128_k64_group_n, 8, 128, 64);
+    if (m <= 16) return launch(detail::run_m16_n128_k64_group_n, 16, 128, 64);
+    if (m <= 32) return launch(detail::run_m32_n128_k64_group_n, 32, 128, 64);
+    if (m <= 64) return launch(detail::run_m64_n256_k64_group_n, 64, 256, 64);
+    return launch(detail::run_m128_n256_k64_group_n, 128, 256, 64);
   }
 
   static bool woq_try_s4_dpas(sycl::queue* q, size_t m, QuantParam* p, const void* matA, const void* blobB,
