@@ -987,6 +987,7 @@ def materialize_module(module: nn.Module, module_name: str, index: SafetensorsIn
     targets = []  # (param_name, full_checkpoint_name, declared_meta_dtype)
     fused_targets = []  # (param_name, sliced_value)
     buffer_names = {name for name, _ in module.named_buffers()}
+    runtime_buffers = set(getattr(module, "_disk_stream_runtime_buffers", ()))
     for name, tensor in list(module.named_parameters()) + list(module.named_buffers()):
         is_meta = str(tensor.device) == "meta"
         is_checkpoint_backed_buffer = name in buffer_names
@@ -995,6 +996,7 @@ def materialize_module(module: nn.Module, module_name: str, index: SafetensorsIn
         full_name = f"{module_name}.{name}".replace(".orig_layer.", ".")
         resolved_name = _resolve_checkpoint_name(index, full_name)
         if not is_meta and resolved_name is None:
+            runtime_buffers.add(name)
             continue  # runtime buffer without a checkpoint counterpart
         if resolved_name is None:
             sliced = _fused_lookup(full_name, tensor.shape)
@@ -1017,6 +1019,7 @@ def materialize_module(module: nn.Module, module_name: str, index: SafetensorsIn
             continue
         targets.append((name, resolved_name, tensor.dtype))
 
+    module._disk_stream_runtime_buffers = runtime_buffers
     for name, value in fused_targets:
         try:
             set_module_tensor_to_device(module, name, device, value=value, dtype=value.dtype)
@@ -1057,9 +1060,16 @@ def materialize_module(module: nn.Module, module_name: str, index: SafetensorsIn
 
 
 def free_module(module: nn.Module) -> None:
-    """Release a module's real tensors back to the meta device, freeing memory."""
+    """Release a module's checkpoint-backed tensors back to the meta device, freeing memory.
+
+    Wrapper-owned parameters/buffers and runtime buffers without a checkpoint counterpart
+    (recorded by ``materialize_module``, such as ``WrapperLinear``'s scalar buffers or rotary
+    ``inv_freq``) are preserved rather than discarded to ``meta`` so subsequent replay passes
+    stay valid.
+    """
     from auto_round.wrapper import WrapperLinear
 
+    runtime_buffers = getattr(module, "_disk_stream_runtime_buffers", ())
     wrapper_prefixes = [
         f"{name}." if name else "" for name, child in module.named_modules() if isinstance(child, WrapperLinear)
     ]
@@ -1069,6 +1079,10 @@ def free_module(module: nn.Module) -> None:
         ):
             continue
         if str(tensor.device) == "meta":
+            continue
+        if name in runtime_buffers:
+            if tensor.device.type != "cpu":
+                set_module_tensor_to_device(module, name, "cpu", value=tensor.detach().to("cpu"))
             continue
         set_module_tensor_to_device(module, name, "meta")
 
