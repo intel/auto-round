@@ -1689,6 +1689,8 @@ def get_expert_linear_names(module: torch.nn.Module) -> list[str]:
             "Qwen3VLMoeTextSparseMoeBlock",
             "Qwen3OmniMoeThinkerTextSparseMoeBlock",
             "Qwen3OmniMoeTalkerTextSparseMoeBlock",
+            "SequentialGPTOSSMoE",
+            "GptOssMLP",
         ],
     ):
         return ["gate_proj", "down_proj", "up_proj"]
@@ -1730,6 +1732,8 @@ def get_expert_input_proj_names(module: torch.nn.Module) -> list[str]:
             "DeepseekMoE",
             "DeepseekV2MoE",
             "DeepseekV3MoE",
+            "SequentialGPTOSSMoE",
+            "GptOssMLP",
         ],
     ):
         # gate_proj and up_proj are input projections, down_proj is output
