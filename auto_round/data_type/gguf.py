@@ -145,8 +145,11 @@ def quant_tensor_asym_float_zp(
     zp = -wmin / scale  # pylint: disable=E1130
     scale = scale.unsqueeze(dim=-1)
     zp = zp.unsqueeze(dim=-1)
-    int_w = round_ste(tensor / scale + v)
-    q = torch.clamp(int_w + zp, 0, maxq)
+    # GGUF q4_1/q5_1 store ``w = d * q + m`` with an integer ``q`` and ``m = -zp * d``,
+    # so the zero point has to be added *before* rounding. Rounding ``tensor / scale``
+    # first and adding the fractional ``zp`` afterwards puts the values on the grid
+    # ``k * scale``, which q4_1/q5_1 cannot store, so the export rounds them again.
+    q = torch.clamp(round_ste(tensor / scale + zp + v), 0, maxq)
     qdq_result = (scale * (q - zp)).to(tensor.dtype)
     qdq_result = revert_tensor_by_pad(qdq_result, orig_shape=orig_shape, pad_len=pad_len)
     return qdq_result, scale, zp
@@ -205,7 +208,9 @@ def quant_tensor_asym_float_zp_rtn(
     if tensor.dtype != torch.float32:
         tensor = tensor.float()
     inverse_scale = get_reciprocal(scale)
-    tensor.mul_(inverse_scale).round_().add_(zp).clamp_(0, maxq).sub_(zp).mul_(scale)
+    # Add the floating zero point before rounding so ``q`` is the integer GGUF stores
+    # (see ``quant_tensor_asym_float_zp``).
+    tensor.mul_(inverse_scale).add_(zp).round_().clamp_(0, maxq).sub_(zp).mul_(scale)
     tensor = tensor.to(orig_dtype)
     tensor = revert_tensor_by_pad(tensor, orig_shape=orig_shape, pad_len=pad_len)
     return tensor, scale, zp
@@ -623,9 +628,20 @@ def quant_tensor_gguf_asym_dq(
 
     Args:
         tensor (torch.Tensor): Input tensor to quantize.
-        bits (int): Number of bits for quantization.
+        bits (int): Number of bits for quantization. Only 2, 4 and 5 are accepted, for
+            `q2_k`, `q4_k` and `q5_k`; anything else raises `ValueError`.
+        v: Rounding value perturbation.
         scale_dtype (torch.dtype): Data type for quantized scale.
         imatrix (torch.Tensor, optional): Importance matrix for weighted quantization.
+        scale: Scale from a previous call, reused when `prev_scale` is set. Defaults to None.
+        wmin: Per-group minimum carried with `scale`. Defaults to None.
+        d_scale: Double-quantization scale paired with `scale`. Defaults to None.
+        d_wmin: Double-quantization minimum paired with `wmin`. Defaults to None.
+        prev_scale: Scale carried over from an earlier iteration, reused while `iter % 10 != 0`.
+        prev_wmin: Minimum carried over with `prev_scale`.
+        prev_d_scale: Double-quantization scale paired with `prev_scale`.
+        prev_d_wmin: Double-quantization minimum paired with `prev_wmin`.
+        iter: Iteration counter driving the scale-reuse heuristic. Defaults to None, read as 0.
 
     Returns:
         Tuple: (Quantized-dequantized tensor, scale dictionary, zero-point dictionary)
@@ -920,13 +936,17 @@ def quant_tensor_gguf_sym_dq(
 
     Args:
         tensor: Tensor containing the tensor to be quantized
-        bits: Number of bits for quantization (e.g., 2, 3, 4, 8)
-        min_scale: Minimum scale coefficient for tensor
-        max_scale: Maximum scale coefficient for tensor
-        tensor_min (Tensor, optional): Minimum tensor value for quantization. Defaults to None.
-        tensor_max (Tensor, optional): Maximum tensor value for quantization. Defaults to None.
+        bits: Number of bits for quantization. Only 3 and 6 are accepted, for `q3_k` and
+            `q6_k`; anything else raises `KeyError`.
+        v: Rounding value perturbation
+        imatrix: Importance matrix used to weight the scale search. Defaults to None.
+        scale: Scale from a previous call, reused when `prev_scale` is set. Defaults to None.
+        d_scale: Double-quantization scale paired with `scale`. Defaults to None.
+        prev_scale: Scale carried over from an earlier iteration, reused while `iter % 10 != 0`
+        prev_d_scale: Double-quantization scale paired with `prev_scale`
+        iter: Iteration counter driving the scale-reuse heuristic. Defaults to None, read as 0
         scale_dtype: dtype of the quantized scale,as most kernels only support FP16 or FP32, while this value is import
-        q_scale_thresh: clip the quantized scale's magnitude to this value to improve the numerical stability
+        split_num: Chunk count for the scale search on very large tensors. Defaults to 1
 
     Returns:
         Quantized and de-quantized tensor, scale, zero-point

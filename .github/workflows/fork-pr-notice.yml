@@ -1,0 +1,30 @@
+name: Fork PR Notice
+
+on:
+  pull_request_target:
+    types: [opened, reopened]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  notify:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const body = [
+              "CI for fork PRs must be triggered manually by a repository member after review, with:",
+              "",
+              "```text",
+              "/azp run Unit-Test-AutoRound,Unit-Test-XPU-AutoRound,Unit-Test-CUDA-AutoRound,Performance-Test-AutoRound,Compatibility-Test-AutoRound",
+              "```",
+            ].join("\n");
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.pull_request.number,
+              body,
+            });

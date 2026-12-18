@@ -20,7 +20,7 @@ class TestModelScope:
 
     @classmethod
     def setup_class(self):
-        self.source_path, self.cache_path = "/tf_dataset/auto_round/modelscope", "/home/hostuser/.cache/modelscope"
+        self.source_path, self.cache_path = "/data/auto_round/modelscope", "/home/hostuser/.cache/modelscope"
         if os.path.exists(self.source_path):
             if not os.path.exists("/home/hostuser/.cache"):
                 os.makedirs("/home/hostuser/.cache")
