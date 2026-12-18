@@ -97,3 +97,12 @@ artifact（含 `summary.txt`、`regressions.txt` 和自包含的 `report.html`�
 且该 token 需已获得 gated 模型 `meta-llama/Llama-3.2-1B`、`black-forest-labs/FLUX.1-schnell`
 和 `black-forest-labs/FLUX.1-dev`（tiny FLUX 冒烟用例仅使用其配置文件构建，不下载权重）的访问权限。
 XPU 镜像中未预装 vLLM 时，`engine_vllm` 的用例记为 `SKIP-deps`。
+
+### 已知问题 / TODO
+
+每周运行（build 20261216.2）发现、待后续处理的问题：
+
+| 类别 | 用例 | 问题 | 状态 |
+|---|---|---|---|
+| 框架 | `opt-mxfp4`（XPU） | 32 条样本下 PPL 58.04 超过 BF16 3 倍门限 47.26（CPU 为 37.85），门限或样本量可能过紧 | TODO：用更多样本重新评估 |
+| 框架 | `engine_vllm` | 未安装 vLLM-XPU，用例全部记为 `SKIP-deps` | TODO |
