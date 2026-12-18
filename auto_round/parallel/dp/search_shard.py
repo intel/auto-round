@@ -17,17 +17,18 @@ Preprocessor searches (AWQ's smoothing-ratio grid, its per-layer clip
 search) run on the home block before the collection pool exists. The seam
 spreads them over the same devices the collection passes use:
 
-- :meth:`SearchShardSeam.reduce` splits a list of items (cached calibration
+- :meth:`SearchShardSeam.gather` splits a list of items (cached calibration
   calls) into contiguous ceil/floor slices, runs ``fn`` once per device on a
-  private copy of a module, and sums the per-device partial vectors on the
-  home device. Additive statistics (loss sums plus an element count) merge
-  exactly, so the result does not depend on the split.
+  private copy of a module, and returns the per-device partials in device
+  order -- the item order of the slices. The caller merges them in that
+  order, so a per-item statistic can be re-accumulated exactly as its serial
+  loop does (fp32 sums depend on the order of the additions).
 - :meth:`SearchShardSeam.map` runs independent per-item searches (one result
   per item) on the devices and returns the results in item order.
 
 Both return ``None`` when fewer than two devices or items remain; the caller
 then runs its serial loop. The home block is never written by another device:
-the reduce copies are private and die with the call, and ``map`` callers only
+the gather copies are private and die with the call, and ``map`` callers only
 read home state. The device threads run under ``torch.no_grad()`` (grad mode is
 thread-local) with the device pinned, the same scopes the tune ranks use.
 """
@@ -117,29 +118,30 @@ class SearchShardSeam:
 
     def __init__(self, devices: Sequence[torch.device]) -> None:
         self.devices = [torch.device(d) for d in devices]
-        # wall of the last reduce's replica build (the [perf] awq grid split line)
+        # wall of the last gather's replica build (the [perf] awq grid split line)
         self.last_build_s = 0.0
 
     def _world(self, n_items: int) -> int:
         world = min(len(self.devices), n_items)
         return world if world >= 2 else 0
 
-    def reduce(
+    def gather(
         self,
         module: torch.nn.Module,
-        fn: Callable[[torch.nn.Module, Callable[[torch.nn.Module], torch.nn.Module], list], torch.Tensor],
+        fn: Callable[[torch.nn.Module, Callable[[torch.nn.Module], torch.nn.Module], list], Any],
         items: Sequence,
-    ) -> torch.Tensor | None:
-        """Sum ``fn``'s per-device partials over contiguous item slices.
+    ) -> list | None:
+        """Run ``fn`` per device over contiguous item slices; partials in item order.
 
-        ``fn(replica, remap, items_slice)`` returns a 1-D tensor of the same
-        length on every device. ``replica`` is ``module`` itself on the
-        module's own device (``fn`` must restore any state it mutates) and a
-        private relocated deepcopy on every other device; ``remap(m)`` maps a
-        submodule of ``module`` to its counterpart in the replica (a module
-        outside ``module`` raises ``KeyError``: the caller must gate on
-        containment). The partials are summed on the home device in device
-        order. Returns ``None`` when the items cannot shard.
+        ``fn(replica, remap, items_slice)`` evaluates one slice. ``replica`` is
+        ``module`` itself on the module's own device (``fn`` must restore any
+        state it mutates) and a private relocated deepcopy on every other
+        device; ``remap(m)`` maps a submodule of ``module`` to its counterpart
+        in the replica (a module outside ``module`` raises ``KeyError``: the
+        caller must gate on containment). Returns the per-device results in
+        device order, which is the item order of the contiguous slices; they
+        stay where ``fn`` left them and nothing is reduced here. Returns
+        ``None`` when the items cannot shard.
         """
         items = list(items)
         world = self._world(len(items))
@@ -180,11 +182,8 @@ class SearchShardSeam:
             partials = _run_on_devices([_job(r) for r in range(world)], devices)
         finally:
             replicas.clear()
-        merged = partials[0].to(home_dev)
-        for part in partials[1:]:
-            merged = merged + part.to(home_dev)
-        logger.debug("[search-shard] reduce: world=%d items=%d", world, len(items))
-        return merged
+        logger.debug("[search-shard] gather: world=%d items=%d", world, len(items))
+        return partials
 
     def map(self, fn: Callable[[torch.device, list], list], items: Sequence) -> list | None:
         """Run ``fn(device, items_slice)`` per device; results in item order.

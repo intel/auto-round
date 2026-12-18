@@ -46,17 +46,17 @@ BLOCK = "model.layers.0"
 
 
 class SpySeam(SearchShardSeam):
-    """Records every reduce/map call and the merged reduce result."""
+    """Records every gather/map call and the gathered partials."""
 
     def __init__(self, devices=CPU2):
         super().__init__(devices)
-        self.reduces = []
+        self.gathers = []
         self.maps = []
 
-    def reduce(self, module, fn, items):
-        merged = super().reduce(module, fn, items)
-        self.reduces.append((module, len(items), merged))
-        return merged
+    def gather(self, module, fn, items):
+        parts = super().gather(module, fn, items)
+        self.gathers.append((module, len(items), parts))
+        return parts
 
     def map(self, fn, items):
         res = super().map(fn, items)
@@ -68,20 +68,12 @@ class SpySeam(SearchShardSeam):
 
 
 class TestSeam:
-    def test_reduce_sums_contiguous_slices(self):
+    def test_gather_returns_contiguous_slices_in_item_order(self):
         block = nn.Linear(2, 2)
-        seen = {}
+        parts = SearchShardSeam(CPU2).gather(block, lambda rep, remap, items: list(items), [1, 2, 3, 4, 5])
+        assert parts == [[1, 2, 3], [4, 5]]  # ceil/floor, remainder first, device order
 
-        def fn(rep, remap, items):
-            seen[len(seen)] = (rep, list(items))
-            return torch.tensor([float(sum(items)), float(len(items))])
-
-        merged = SearchShardSeam(CPU2).reduce(block, fn, [1, 2, 3, 4, 5])
-        assert merged.tolist() == [15.0, 5.0]
-        slices = sorted(v[1] for v in seen.values())
-        assert slices == [[1, 2, 3], [4, 5]]  # ceil/floor, remainder first
-
-    def test_reduce_home_slot_uses_module_and_others_private_copies(self):
+    def test_gather_home_slot_uses_module_and_others_private_copies(self):
         torch.manual_seed(0)
         block = nn.Sequential(nn.Linear(3, 3), nn.ReLU(), nn.Linear(3, 3))
         orig = [p.detach().clone() for p in block.parameters()]
@@ -96,7 +88,7 @@ class TestSeam:
                 r_lin.weight.data.zero_()  # private: must not reach home
             return torch.zeros(1)
 
-        SearchShardSeam(CPU2).reduce(block, fn, [0, 1])
+        SearchShardSeam(CPU2).gather(block, fn, [0, 1])
         assert reps[0][0] is block and reps[0][1] is block[2]
         assert reps[1][0] is not block and reps[1][1] is not block[2]
         for p, o in zip(block.parameters(), orig):
@@ -113,7 +105,7 @@ class TestSeam:
             sums[items[0]] = float(rep.weight.sum())
             return torch.zeros(1)
 
-        SearchShardSeam(CPU2).reduce(block, fn, [0, 1])
+        SearchShardSeam(CPU2).gather(block, fn, [0, 1])
         block.weight.data.fill_(1.0)
         assert sums[1] == 16.0  # the copy was taken before the mutation
 
@@ -126,12 +118,12 @@ class TestSeam:
         assert r[0].weight.data_ptr() != m[0].weight.data_ptr()
         assert r.buf.data_ptr() != m.buf.data_ptr()
 
-    def test_reduce_and_map_decline_below_two(self):
+    def test_gather_and_map_decline_below_two(self):
         seam = SearchShardSeam(CPU2)
-        assert seam.reduce(nn.Linear(1, 1), lambda *a: torch.zeros(1), [0]) is None
+        assert seam.gather(nn.Linear(1, 1), lambda *a: torch.zeros(1), [0]) is None
         assert seam.map(lambda d, xs: xs, [0]) is None
         single = SearchShardSeam(CPU2[:1])
-        assert single.reduce(nn.Linear(1, 1), lambda *a: torch.zeros(1), [0, 1]) is None
+        assert single.gather(nn.Linear(1, 1), lambda *a: torch.zeros(1), [0, 1]) is None
         assert single.map(lambda d, xs: xs, [0, 1]) is None
 
     def test_map_keeps_item_order(self):
@@ -149,7 +141,7 @@ class TestSeam:
             return torch.zeros(1)
 
         with pytest.raises(ValueError, match="boom"):
-            SearchShardSeam(CPU2).reduce(nn.Linear(1, 1), fn, [0, 1])
+            SearchShardSeam(CPU2).gather(nn.Linear(1, 1), fn, [0, 1])
 
     def test_workers_run_without_grad(self):
         modes = []
@@ -256,8 +248,11 @@ class TestShardedGrid:
             {"duo_scaling": True},
             {"duo_scaling": "both"},
             {"duo_scaling": True, "smooth_batch_size": 1},  # bounded replay path
+            # more calls per shard: per-shard fp32 partial sums differ from the
+            # serial running sum for several candidates here
+            {"duo_scaling": "both", "n_calls": 16},
         ],
-        ids=["no-duo", "duo", "both", "microbatch"],
+        ids=["no-duo", "duo", "both", "microbatch", "many-calls"],
     )
     def test_matches_the_serial_search(self, cfg):
         block, transform, mapping, x_mean = _setup(**cfg)
@@ -271,12 +266,14 @@ class TestShardedGrid:
         sharded = transform._grid_search_scales(mapping, x_mean, BLOCK)
         transform.set_parallel_search(None)
 
-        assert len(seam.reduces) == 1
-        _module, n_items, merged = seam.reduces[0]
+        assert len(seam.gathers) == 1
+        _module, n_items, parts = seam.gathers[0]
         assert _module is block.mlp
-        assert n_items == (10 if cfg.get("smooth_batch_size") else 5)
-        losses = (merged[:-1] / merged[-1]).tolist()
-        assert losses == pytest.approx(serial_losses, rel=1e-5)
+        assert n_items == cfg.get("n_calls", 5) * (2 if cfg.get("smooth_batch_size") else 1)
+        per_call = torch.cat([part for part, _numels in parts], dim=1)
+        count = sum(n for _part, numels in parts for n in numels)
+        losses = [awq_smooth.serial_order_mean(row, count) for row in per_call]
+        assert losses == serial_losses  # exact: the serial additions in the serial order
         assert torch.equal(sharded, serial)
         # the home block is left exactly as found (the home slot restores it)
         for n, p in block.named_parameters():
@@ -289,7 +286,7 @@ class TestShardedGrid:
         seam = SpySeam()
         transform.set_parallel_search(seam)
         assert torch.equal(transform._grid_search_scales(mapping, x_mean, BLOCK), serial)
-        assert seam.reduces == []
+        assert seam.gathers == []
 
     def test_balance_layer_outside_the_parent_stays_serial(self):
         block, transform, mapping, x_mean = _setup()
@@ -297,7 +294,7 @@ class TestShardedGrid:
         seam = SpySeam()
         transform.set_parallel_search(seam)
         transform._grid_search_scales(mapping, x_mean, BLOCK)
-        assert seam.reduces == []
+        assert seam.gathers == []
 
     @pytest.mark.parametrize("n_calls", [0, 1])
     def test_too_few_parent_calls_stay_serial(self, n_calls):
@@ -308,12 +305,13 @@ class TestShardedGrid:
         seam = SpySeam()
         transform.set_parallel_search(seam)
         assert torch.equal(transform._grid_search_scales(mapping, x_mean, BLOCK), serial)
-        assert seam.reduces == []
+        assert seam.gathers == []
 
     def test_empty_replay_declines_to_the_serial_fallback(self):
         block, transform, mapping, x_mean = _setup()
+        n = len(transform._get_grid_search_params())
         seam = SpySeam()
-        seam.reduce = lambda module, fn, items: torch.zeros(len(transform._get_grid_search_params()) + 1)
+        seam.gather = lambda module, fn, items: [(torch.zeros(n, 1), [0]), (torch.zeros(n, 1), [0])]
         transform.set_parallel_search(seam)
         best = awq_smooth.sharded_grid_search(transform, mapping, x_mean, BLOCK, seam)
         assert best is awq_smooth.SHARD_DECLINED
@@ -322,8 +320,34 @@ class TestShardedGrid:
         block, transform, mapping, x_mean = _setup()
         n = len(transform._get_grid_search_params())
         seam = SpySeam()
-        seam.reduce = lambda module, fn, items: torch.tensor([float("nan")] * n + [4.0])
+        seam.gather = lambda module, fn, items: [(torch.full((n, 2), float("nan")), [2, 2])]
         assert awq_smooth.sharded_grid_search(transform, mapping, x_mean, BLOCK, seam) is None
+
+    def test_merge_repeats_the_serial_additions(self):
+        # fp32: 1e8 + 1 == 1e8, so the serial running sum of [1e8, 1 x 9] stays
+        # 1e8; per-shard partials (1e8 from [1e8, 1, 1, 1] plus 6 from [1 x 6])
+        # round to 1e8 + 8 instead and give a different loss
+        values = [1e8] + [1.0] * 9
+        transform = _bind_awq(AWQTransform(AWQConfig(n_grid=2)))
+
+        class _Echo(nn.Module):
+            def forward(self, x):
+                return x
+
+        # each call's MSE sum against a zero reference is exactly its value
+        calls = [((torch.tensor([v**0.5]),), {}) for v in values]
+        serial = transform._compute_parent_loss(_Echo(), calls, [torch.zeros(1) for _ in values])
+        merged = awq_smooth.serial_order_mean(torch.tensor(values, dtype=torch.float32), len(values))
+        assert merged == serial
+
+        def _running(vs):
+            total = torch.tensor(0.0)
+            for v in vs:
+                total += v
+            return total
+
+        per_shard = ((_running(values[:4]) + _running(values[4:])) / torch.tensor(len(values))).item()
+        assert per_shard != serial
 
 
 # ── AWQ clip search ──────────────────────────────────────────────────────

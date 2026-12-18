@@ -433,6 +433,21 @@ def _parent_shardable(mapping: ResolvedMapping, block_prefix: str | None) -> boo
 SHARD_DECLINED = object()
 
 
+def serial_order_mean(per_call_losses: torch.Tensor, count: int) -> float:
+    """``sum(per_call_losses) / count`` with the serial parent replay's arithmetic.
+
+    ``AWQTransform._compute_parent_loss`` adds one call's fp32 loss sum at a
+    time, in call order, to a scalar and divides by the int64 element count.
+    fp32 addition is not associative, so the sharded search repeats exactly
+    those steps (no per-shard partial sums, no pairwise or wider accumulator):
+    the candidate losses, and hence the selected ratio, equal the serial ones.
+    """
+    total = torch.tensor(0.0)
+    for value in per_call_losses:
+        total += value
+    return (total / torch.tensor(count, dtype=torch.long)).item()
+
+
 @torch.no_grad()
 def sharded_grid_search(owner: AWQTransform, mapping: ResolvedMapping, x_mean: torch.Tensor, block_prefix, seam):
     """Evaluate the smoothing grid with the parent replay sharded over ``seam``.
@@ -440,11 +455,13 @@ def sharded_grid_search(owner: AWQTransform, mapping: ResolvedMapping, x_mean: t
     The cached parent calls split into contiguous slices, one per device.
     Each device replays its slice on a private copy of the parent: reference
     outputs at the current weights first, then every candidate's QDQ weights.
-    It returns the per-candidate loss SUMS plus its element count; the seam
-    sums the partials, so ``sum / count`` is the serial per-candidate loss over
-    all calls (up to fp32 summation order) and the selection is the serial
-    one. Returns the best scales, ``None`` when no candidate is finite (as the
-    serial search), or :data:`SHARD_DECLINED` when the search cannot shard
+    It returns every call's loss sum per candidate plus the calls' element
+    counts. The seam hands the slices back in call order, and each
+    candidate's loss is re-accumulated one call at a time
+    (:func:`serial_order_mean`), the additions the serial replay makes, so the
+    losses and the selection are the serial ones. Returns the best scales,
+    ``None`` when no candidate is finite (as the serial search), or
+    :data:`SHARD_DECLINED` when the search cannot shard
     (no cached parent calls, a parent outside the block, a rotation-aware
     mapping, tensor-parallel weights, an empty replay).
     """
@@ -500,8 +517,10 @@ def sharded_grid_search(owner: AWQTransform, mapping: ResolvedMapping, x_mean: t
             for args, kwargs in _calls():
                 ref = owner._normalize_parent_output(parent(*args, **kwargs)).detach()
                 refs.append(ref.to("cpu") if bounded else ref)
-        out = torch.zeros(len(grid) + 1, dtype=torch.float32, device=dev)
-        out[-1] = float(sum(r.numel() for r in refs))
+        # one fp32 loss sum per (candidate, call): merged in call order on
+        # the host, as the serial replay accumulates them
+        per_call = torch.zeros(len(grid), len(refs), dtype=torch.float32, device=dev)
+        numels = [r.numel() for r in refs]
         orig = {r_bl: tensor_ops.local(r_bl.weight).detach().clone() for _bl, r_bl in pairs}
         init = {r_bl: qdq.init_scales[bl].to(dev) for bl, r_bl in pairs if bl in qdq.init_scales}
         try:
@@ -520,21 +539,21 @@ def sharded_grid_search(owner: AWQTransform, mapping: ResolvedMapping, x_mean: t
                         )
                         tensor_ops.copy_weight(r_bl, (w_qdq / scales_view).to(r_bl.weight.dtype))
                 with perf.bucket("replay", dev):
-                    loss = torch.zeros((), dtype=torch.float32, device=dev)
-                    for (args, kwargs), ref in zip(_calls(), refs):
+                    for ci, ((args, kwargs), ref) in enumerate(zip(_calls(), refs)):
                         cand = owner._normalize_parent_output(parent(*args, **kwargs))
-                        loss += torch.nn.functional.mse_loss(ref.to(dev).float(), cand.float(), reduction="sum")
+                        per_call[gi, ci] = torch.nn.functional.mse_loss(
+                            ref.to(dev).float(), cand.float(), reduction="sum"
+                        )
                         del cand
-                    out[gi] = loss
         finally:
             # the home slot replays on the home parent itself
             for r_bl, w in orig.items():
                 tensor_ops.copy_weight(r_bl, w)
-        return out
+        return per_call, numels
 
     _t0 = time.perf_counter()
-    merged = seam.reduce(mapping.parent, per_replica, calls)
-    if merged is None:
+    parts = seam.gather(mapping.parent, per_replica, calls)
+    if parts is None:
         return SHARD_DECLINED
     if perf_on and rank_perf:
         # per-bucket wall = the slowest device (the devices run concurrently)
@@ -552,13 +571,14 @@ def sharded_grid_search(owner: AWQTransform, mapping: ResolvedMapping, x_mean: t
             walls["qdq"],
             walls["replay"],
         )
-    merged = merged.cpu()
-    count = float(merged[-1])
+    # device order == call order (contiguous slices)
+    per_call = torch.cat([part.cpu() for part, _numels in parts], dim=1)
+    count = sum(n for _part, numels in parts for n in numels)
     if count <= 0:
         # no reference output survived anywhere: the serial search owns
         # the weight-space fallback
         return SHARD_DECLINED
-    losses = (merged[:-1] / count).tolist()
+    losses = [serial_order_mean(row, count) for row in per_call]
     try:
         best, error = search_candidates(
             range(len(grid)),
