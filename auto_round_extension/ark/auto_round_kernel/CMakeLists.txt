@@ -133,12 +133,21 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 if(ARK_XPU AND ARK_SYCL_TLA)
   # Fetch sycl-tla headers (header-only, don't build)
   set(SYCL_TLA_GIT_REPOSITORY "https://github.com/intel/sycl-tla.git" CACHE STRING "sycl-tla git repository")
-  set(SYCL_TLA_GIT_TAG "8da17e5b6604e9a1d6e671dd2d2ac7bf1dd4950b" CACHE STRING "sycl-tla git tag/commit")
+  set(_sycl_tla_block2d_backport_tag "8da17e5b6604e9a1d6e671dd2d2ac7bf1dd4950b")
+  set(SYCL_TLA_GIT_TAG "${_sycl_tla_block2d_backport_tag}" CACHE STRING "sycl-tla git tag/commit")
+
+  set(_sycl_tla_patch_args)
+  if(WIN32 AND SYCL_TLA_GIT_TAG STREQUAL _sycl_tla_block2d_backport_tag AND NOT FETCHCONTENT_SOURCE_DIR_SYCL_TLA)
+    find_package(Git REQUIRED)
+    set(_sycl_tla_patch_args PATCH_COMMAND "${CMAKE_COMMAND}" "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
+        -P "${CMAKE_CURRENT_LIST_DIR}/apply_sycl_tla_block2d_backport.cmake")
+  endif()
 
   FetchContent_Declare(
     sycl_tla
     GIT_REPOSITORY ${SYCL_TLA_GIT_REPOSITORY}
     GIT_TAG ${SYCL_TLA_GIT_TAG}
+    ${_sycl_tla_patch_args}
   )
 
   # Map target to device name for -Xs flag
