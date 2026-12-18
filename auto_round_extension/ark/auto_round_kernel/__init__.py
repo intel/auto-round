@@ -808,6 +808,17 @@ def woqgemm(
             raise ValueError("out must be contiguous")
         C = out
     stream = get_stream(A)
+    graph_workspace_factory = None
+    if A.device.type == "xpu" and _xpu_capturing():
+
+        def allocate_graph_partials(elements):
+            """Use the capture pool, not ARK's resizable eager scratch slot."""
+            try:
+                return torch.empty(elements, dtype=torch.float32, device=A.device)
+            except torch.OutOfMemoryError:
+                return None
+
+        graph_workspace_factory = allocate_graph_partials
     lib.woqgemm(
         stream,
         m,
@@ -824,6 +835,7 @@ def woqgemm(
         st,
         asym,
         B.numel(),
+        graph_workspace_factory=graph_workspace_factory,
     )
     return C
 
