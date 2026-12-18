@@ -22,6 +22,7 @@ import random
 import ssl
 import sys
 import tempfile
+from fractions import Fraction
 from importlib.metadata import PackageNotFoundError, version
 
 logging.getLogger("datasets").setLevel(logging.WARNING)
@@ -50,6 +51,7 @@ from .utils.dataset_utils import (
     auto_detect_text_field_from_sample,
     extract_text_from_sample,
     normalize_dataset_spec,
+    parse_dataset_spec,
     split_unescaped,
     unescape_spec_value,
 )
@@ -136,6 +138,22 @@ def _preprocess_dataset_in_subprocess(
         result_queue.put((_DATASET_RESULT_ERROR, str(network_error) if network_error is not None else None))
         raise
     result_queue.put((_DATASET_RESULT_SUCCESS, output_path))
+
+
+def get_default_calibration_dataset(tokenizer):
+    """Use the default calibration mix for chat models, falling back to pile without a usable template."""
+    try:
+        rendered = tokenizer.apply_chat_template(
+            [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}],
+            tokenize=False,
+            add_generation_prompt=False,
+        )
+        if not isinstance(rendered, str) or not rendered.strip():
+            raise ValueError("The tokenizer did not render a chat conversation.")
+    except Exception:
+        logger.info("Using NeelNanda/pile-10k for calibration because the tokenizer has no usable chat template.")
+        return "NeelNanda/pile-10k"
+    return "HuggingFaceH4/ultrachat_200k:apply_chat_template=true:ratio=0.75," "nvidia/OpenCodeInstruct:ratio=0.25"
 
 
 def get_code_calibration_dataset(nsamples, datasets_version=None):
@@ -242,6 +260,16 @@ def render_chat_sample(tokenizer, text, system_prompt=None, tools=None):
             return tokenizer.apply_chat_template(message_modified, **template_kwargs)
 
 
+def tokenize_rendered_chat(tokenizer, texts, seqlen):
+    """Tokenize text that was already rendered with the chat template.
+
+    Chat templates such as Llama 3's or Gemma's emit the BOS token themselves, so the
+    tokenizer must not add special tokens again (``apply_chat_template(tokenize=True)``
+    does the same). Otherwise every calibration sample starts with two BOS tokens.
+    """
+    return tokenizer(texts, truncation=True, max_length=seqlen, add_special_tokens=False)
+
+
 def apply_chat_template_to_samples(samples, tokenizer, seqlen, system_prompt=None, tools=None):
     """Render samples with the tokenizer chat template.
 
@@ -265,7 +293,7 @@ def apply_chat_template_to_samples(samples, tokenizer, seqlen, system_prompt=Non
     for idx, text in enumerate(samples):
         sample_tools = tools[idx] if (tools is not None and idx < len(tools)) else None
         rendered_messages.append(render_chat_sample(tokenizer, text, system_prompt, sample_tools))
-    example = tokenizer(rendered_messages, truncation=True, max_length=seqlen)
+    example = tokenize_rendered_chat(tokenizer, rendered_messages, seqlen)
     return example
 
 
@@ -290,6 +318,9 @@ def _make_map_fingerprint(dataset, tokenizer, seqlen, apply_chat_template, syste
         str(system_prompt),
         text_key,
     ]
+    if apply_chat_template:
+        # Invalidates caches built when rendered chat text was tokenized with special tokens (double BOS).
+        parts.append("chat-template-no-special-tokens")
     return hashlib.sha256("|".join(parts).encode()).hexdigest()
 
 
@@ -377,7 +408,7 @@ def get_pile_dataset(
     Args:
     tokenizer: The tokenizer to be used for tokenization.
     seqlen: The maximum sequence length.
-    data_name: The name of the dataset.
+    dataset_name: The name of the dataset.
     split: The data split to be used (e.g., "train", "test").
     seed: The random seed for shuffling the dataset.
     apply_chat_template: Whether to apply chat template in tokenization.
@@ -498,7 +529,7 @@ def get_cci3_hq_dataset(
     Args:
     tokenizer: The tokenizer to be used for tokenization.
     seqlen: The maximum sequence length.
-    data_name: The name of the dataset.
+    dataset_name: The name of the dataset.
     split: The data split to be used (e.g., "train", "test").
     seed: The random seed for shuffling the dataset.
     apply_chat_template: Whether to apply chat template in tokenization.
@@ -535,7 +566,7 @@ def get_github_code_clean_dataset(
     Args:
     tokenizer: The tokenizer to be used for tokenization.
     seqlen: The maximum sequence length.
-    data_name: The name of the dataset.
+    dataset_name: The name of the dataset.
     split: The data split to be used (e.g., "train", "test").
     seed: The random seed for shuffling the dataset.
     apply_chat_template: Whether to apply chat template in tokenization.
@@ -655,9 +686,8 @@ def get_opencode_instruct_dataset(
     attention_mask_list, attention_mask = [], torch.ones([seqlen]).to(torch.int64)
     buffer_input_id = torch.Tensor().to(torch.int64)
     bos_token_id, eos_token_id = tokenizer.bos_token_id, tokenizer.eos_token_id
-    os_cnt, have_bos, have_eos = 0, False, False
-
     for input_id in input_ids:
+        os_cnt, have_bos, have_eos = 0, False, False
         if input_id[0] == bos_token_id:
             input_id = input_id[1:]
             os_cnt, have_bos = os_cnt + 1, True
@@ -737,7 +767,13 @@ def get_competition_math_dataset(
     # The chat template (when requested) is already rendered per-sample in the
     # loop below, so tokenize the resulting "text" plainly here to avoid applying
     # the template a second time (which would duplicate role markers/prompts).
-    tokenizer_function = get_tokenizer_function(tokenizer, seqlen)
+    if apply_chat_template:
+
+        def tokenizer_function(examples):
+            return tokenize_rendered_chat(tokenizer, examples["text"], seqlen)
+
+    else:
+        tokenizer_function = get_tokenizer_function(tokenizer, seqlen)
 
     # competition_math is small; load it fully instead of streaming.
     # Always use the canonical Hub repo id (the short "competition_math" alias
@@ -1067,7 +1103,7 @@ def get_ultradata_agent_dataset(
 
     calib_dataset = datasets.Dataset.from_list([{"text": t} for t in texts])
     calib_dataset = calib_dataset.map(
-        lambda examples: tokenizer(examples["text"], truncation=True, max_length=seqlen),
+        lambda examples: tokenize_rendered_chat(tokenizer, examples["text"], seqlen),
         batched=True,
         remove_columns=["text"],
     )
@@ -1160,7 +1196,7 @@ def get_new_chinese_title_dataset(
         apply_chat_template: Whether to apply chat template in tokenization.
 
         Returns: A default tokenizer function that applies the provided tokenizer with truncation and a maximum length
-        of seqlen to the "text" field of examples.
+        of seqlen to the "content" field of examples.
         """
 
         def default_tokenizer_function(examples):
@@ -1208,7 +1244,7 @@ def get_mbpp_dataset(
     Args:
     tokenizer: The tokenizer to be used for tokenization.
     seqlen: The maximum sequence length.
-    data_name: The name of the dataset.
+    dataset_name: The name of the dataset.
     split: The data split to be used (e.g., "train", "test").
     seed: The random seed for shuffling the dataset.
     apply_chat_template: Whether to apply chat template in tokenization.
@@ -1325,7 +1361,7 @@ def get_local_dataset(
     Args:
     tokenizer: The tokenizer to be used for tokenization.
     seqlen: The maximum sequence length.
-    data_name: The name or path of the dataset, which is a json or jsonl file.
+    dataset_name: The name or path of the dataset, which is a json or jsonl file.
     split: The data split to be used (e.g., "train", "test").
     seed: The random seed for shuffling the dataset.
     apply_chat_template: Whether to apply chat template in tokenization.
@@ -1858,6 +1894,28 @@ def _get_dataset_impl(
     # Split on unescaped commas so that commas inside option values (e.g. a
     # system_prompt or template) are not mistaken for dataset separators.
     dataset_names = split_unescaped(dataset_name, ",")
+    specs = [parse_dataset_spec(name) for name in dataset_names]
+    using_ratios = any("ratio" in spec for spec in specs)
+    if using_ratios:
+        if any("ratio" not in spec or spec["num"] is not None for spec in specs):
+            raise ValueError("Specify ratio for every dataset, without mixing ratio and num.")
+        ratios = [Fraction(str(spec["ratio"])) for spec in specs]
+        ratio_sum = sum(ratios)
+        if any(ratio < 0 or ratio > 1 for ratio in ratios) or abs(ratio_sum - 1) >= Fraction("0.001"):
+            raise ValueError("Dataset ratios must be between 0 and 1 and sum to 1 within a tolerance of 1e-3.")
+        if nsamples <= 0:
+            raise ValueError("nsamples must be positive when using dataset ratios.")
+        quotas = [nsamples * ratio / ratio_sum for ratio in ratios]
+        counts = [int(quota) for quota in quotas]
+        order = sorted(range(len(counts)), key=lambda index: (-(quotas[index] - counts[index]), index))
+        for index in order[: nsamples - sum(counts)]:
+            counts[index] += 1
+        dataset_names = [
+            ":".join(segment for segment in split_unescaped(name, ":") if segment.split("=", 1)[0].strip() != "ratio")
+            + f":num={count}"
+            for name, count in zip(dataset_names, counts)
+            if count
+        ]
 
     def cast_dataset_columns(dataset):
         features = dict(dataset.features)
@@ -1875,13 +1933,12 @@ def _get_dataset_impl(
         return not (len(input_ids_list) > 1 and seqlen > 2 and input_ids_list.count(input_ids_list[-1]) > seqlen // 2)
 
     def concat_dataset_element(dataset):
-        input_ids, concat_input_ids = [eg["input_ids"] for eg in dataset], []
-        attention_mask_list, attention_mask = [], torch.ones([1, seqlen]).to(torch.int64)
+        input_ids, concat_input_ids = [torch.as_tensor(eg["input_ids"], dtype=torch.int64) for eg in dataset], []
+        attention_mask_list, attention_mask = [], torch.ones([seqlen]).to(torch.int64)
         buffer_input_id = torch.Tensor().to(torch.int64)
         bos_token_id, eos_token_id = tokenizer.bos_token_id, tokenizer.eos_token_id
-        os_cnt, have_bos, have_eos = 0, False, False
-
         for input_id in input_ids:
+            os_cnt, have_bos, have_eos = 0, False, False
             if input_id[0] == bos_token_id:
                 input_id = input_id[1:]
                 os_cnt, have_bos = os_cnt + 1, True
@@ -2010,10 +2067,16 @@ def _get_dataset_impl(
             calib_name = name
             if name not in CALIB_DATASETS:
                 calib_name = name.split("/")[-1]
-                for key in CALIB_DATASETS:
-                    if calib_name in key:
-                        calib_name = key
-                        break
+                # Only a bare short name may be matched as a substring of a
+                # registered key. "org/name" is a real dataset id: if neither it
+                # nor its last part is registered, use the generic loader rather
+                # than e.g. loading "HuggingFaceFW/fineweb-edu" for
+                # "HuggingFaceFW/fineweb".
+                if calib_name not in CALIB_DATASETS and "/" not in name:
+                    for key in CALIB_DATASETS:
+                        if calib_name in key:
+                            calib_name = key
+                            break
             get_dataset = CALIB_DATASETS.get(calib_name)
             if get_dataset is None:
                 # Fallback: use generic loader for any HuggingFace dataset
@@ -2095,6 +2158,11 @@ def _get_dataset_impl(
         # Format last: tensorizing whole batches during filter/select would run torch ops that
         # are not fork-safe (libgomp) in the preprocessing subprocess.
         dataset.set_format(type="torch", columns=["input_ids", "attention_mask"])
+        if using_ratios and len(dataset) != data_lens[name]:
+            raise ValueError(
+                f"Dataset {name!r} cannot supply its ratio quota: "
+                f"requested {data_lens[name]} samples, found {len(dataset)} after filtering."
+            )
         datasets.append(dataset)
 
     if len(datasets) == 1:

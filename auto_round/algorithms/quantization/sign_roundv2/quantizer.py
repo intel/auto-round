@@ -24,12 +24,14 @@ from torch import autocast
 
 from auto_round.algorithms.quantization.sign_round.config import SignRoundConfig, SignRoundV2Config
 from auto_round.algorithms.quantization.sign_round.quantizer import SignRoundQuantizer
+from auto_round.algorithms.transforms.teq.protocol import apply_teq_equivalent_input_transform
 
 if TYPE_CHECKING:
     from auto_round.algorithms.composer import AlgorithmComposer
+    from auto_round.parallel.execution import ParallelCapabilities
 
 from auto_round import envs
-from auto_round.algorithms.registry import register_pipeline_member
+from auto_round.algorithms.registry import register_quantizer
 from auto_round.data_type.gguf import (
     double_quant_tensor_sym_rtn,
     quant_tensor_gguf_asym_dq,
@@ -67,7 +69,7 @@ def _dq_asym_qdq(tensor, scale, wmin, bits, group_size, v=0):
 
 def _dq_sym_qdq(tensor, scale, bits, v=0):
     """Pure sym double-quant qdq math given precomputed scale (compilable)."""
-    from auto_round.export.export_to_gguf.config import GGML_QUANT_SIZES, QK_K
+    from auto_round.export.formats.gguf.config import GGML_QUANT_SIZES, QK_K
 
     group_size = 16
     super_group_size = 16
@@ -104,6 +106,7 @@ def _dq_asym_group_size(bits: int) -> int:
 
 
 class SignRoundOptimizedWrapperLinear(WrapperLinear):
+    supports_tensor_parallel = True
     minmax_scale_bound = (0.1, 10.0)  # TODO widened from 2.0 for low-bit QAD; verify correctness
     # Opt-in protocol for wrapper_block: the init-scale search is weight-local
     # and row-independent, so same-shape modules can be searched as one stacked
@@ -157,6 +160,8 @@ class SignRoundOptimizedWrapperLinear(WrapperLinear):
         # wrap phase -- N x weight bytes -- while the batched call needs it
         # only transiently per chunk (bounded by the batch cap)
         imatrix_raw = getattr(layer, "imatrix", None)
+        # The imatrix hook records the activation after the complete input
+        # equivalence transform, so no channel-wise correction belongs here.
         imatrix = None if defer_search else reshape_imatrix_for_weight(imatrix_raw, weight_reshape, layer.group_size)
 
         self.weight_quant_func = get_optimized_quant_func(data_type)
@@ -188,6 +193,7 @@ class SignRoundOptimizedWrapperLinear(WrapperLinear):
 
         if hasattr(layer, "imatrix"):
             del layer.imatrix
+        self.weight_quant_func_eager = self.weight_quant_func
         if self.enable_torch_compile:
             self.weight_quant_func = compile_func(self.weight_quant_func, self.device)
 
@@ -246,6 +252,8 @@ class SignRoundOptimizedWrapperLinear(WrapperLinear):
         weight = layer.get_weight() if hasattr(layer, "get_weight") else layer.weight
         if isinstance(layer, transformers.pytorch_utils.Conv1D):
             weight = weight.t()
+        weight = self._apply_teq_weight(weight)
+        weight = self._apply_equivalent_weight_transform(weight)
         weight_reshape, _, _ = reshape_pad_tensor_by_group_size(weight.data, layer.group_size)
 
         clip_min = getattr(layer, "awq_clip_min", None)
@@ -280,6 +288,7 @@ class SignRoundOptimizedAsymWrapperLinear(SignRoundOptimizedWrapperLinear):
     ``min_scale``/``max_scale`` tunable around that anchor (both shrink and expand).
     """
 
+    supports_tensor_parallel = True
     minmax_scale_bound = (0.5, 1.5)
     # The asymmetric anchor search runs inline and does not stage init-scale inputs.
     supports_batched_search = False
@@ -378,7 +387,7 @@ class SignRoundDQWrapperLinear(WrapperLinear):
 
     @torch.no_grad()
     def _run_search(self, weight, v):
-        from auto_round.export.export_to_gguf.config import GGML_QUANT_SIZES, QK_K
+        from auto_round.export.formats.gguf.config import GGML_QUANT_SIZES, QK_K
 
         bits = self.orig_layer.bits
         scale_dtype = self.orig_layer.scale_dtype
@@ -429,7 +438,7 @@ class SignRoundDQWrapperLinear(WrapperLinear):
             return super()._qdq_weight(value, min_scale, max_scale)
 
         if self.orig_layer.bits >= 16:
-            return self.orig_layer.weight, None, None
+            return super()._qdq_weight(value, min_scale, max_scale)
         min_bound, max_bound = self.minmax_scale_bound
         min_scale.data.clamp_(min_bound, max_bound)
         max_scale.data.clamp_(min_bound, max_bound)
@@ -438,6 +447,8 @@ class SignRoundDQWrapperLinear(WrapperLinear):
             weight = self.orig_layer.get_weight().to(self.device)
         if isinstance(self.orig_layer, transformers.pytorch_utils.Conv1D):
             weight = weight.t()
+        weight = self._apply_teq_weight(weight)
+        weight = self._apply_equivalent_weight_transform(weight)
 
         iter_v = getattr(self, "cur_iter", 0)
         need_search = (iter_v == 0) or (iter_v == -1) or (self.prev_scale is None)
@@ -486,8 +497,17 @@ class SignRoundDQWrapperLinear(WrapperLinear):
         return weight_q, scale_out, zp_out
 
 
-@register_pipeline_member(SignRoundV2Config)
+@register_quantizer(SignRoundV2Config)
 class SignRoundV2Quantizer(SignRoundQuantizer):
+    @classmethod
+    def parallel_capabilities(cls) -> "ParallelCapabilities":
+        """Retain SignRound's parallel contract for the V2 quantizer.
+
+        Returns:
+            ParallelCapabilities: The parallel capabilities inherited from SignRound.
+        """
+        return super().parallel_capabilities()
+
     """SignRound variant using the open algorithm-extension path in the new architecture."""
 
     calibration_stats = {"imatrix": "sum"}
@@ -596,6 +616,10 @@ class SignRoundV2Quantizer(SignRoundQuantizer):
     def _register_imatrix_hooks(self, model):
         def collect_imatrix(module, input, output):
             input = input[0] if isinstance(input, (tuple, list)) else input
+            input = self.parallel.replicated(input)
+            # Match the final optimized QDQ activation basis without changing
+            # the FP block reference: rotate after x / alpha, never before it.
+            input = apply_teq_equivalent_input_transform(module, input)
             flattened = input.reshape(-1, input.shape[-1]).to(torch.float32)
             squared = torch.sum(torch.pow(flattened, 2), dim=0).to(torch.float32)
 

@@ -1,14 +1,16 @@
 import inspect
 import logging
+from unittest.mock import MagicMock
 
 import pytest
 
-from auto_round import AutoRound
+from auto_round import AutoRound, SignRoundConfig
 from auto_round.auto_scheme import AutoScheme
 from auto_round.cli.main import _to_autoround_kwargs
 from auto_round.cli.parser import build_quantize_parser
 from auto_round.compressors.base import MIN_ITERS_FOR_TORCH_COMPILE, BaseOrchestrator
 from auto_round.logger import logger
+from auto_round.recipes.recipe import UNSET
 from auto_round.utils.device_manager import default_enable_torch_compile
 
 
@@ -18,7 +20,7 @@ def test_torch_compile_platform_default_is_deferred():
 
 
 def test_dataset_default_is_deferred():
-    assert inspect.signature(AutoRound.__new__).parameters["dataset"].default is None
+    assert inspect.signature(AutoRound.__new__).parameters["dataset"].default is UNSET
     assert inspect.signature(BaseOrchestrator.__init__).parameters["dataset"].default is None
 
 
@@ -27,6 +29,16 @@ def test_cli_torch_compile_flags():
     assert parser.parse_args(["--model", "test-model"]).enable_torch_compile is None
     assert parser.parse_args(["--model", "test-model", "--enable_torch_compile"]).enable_torch_compile is True
     assert parser.parse_args(["--model", "test-model", "--disable_torch_compile"]).enable_torch_compile is False
+
+
+def test_cli_trust_remote_code_is_opt_in():
+    def _kwargs(argv):
+        args = build_quantize_parser().parse_args(["--model", "test-model", *argv])
+        return _to_autoround_kwargs(args, low_cpu_mem_usage=True, enable_torch_compile=None, layer_config={})
+
+    assert _kwargs([])["trust_remote_code"] is False
+    assert _kwargs(["--trust_remote_code"])["trust_remote_code"] is True
+    assert _kwargs(["--disable_trust_remote_code"])["trust_remote_code"] is False
 
 
 def test_cli_deterministic_algorithms_flags_are_forwarded():
@@ -85,6 +97,96 @@ def test_cli_dataset_tracks_explicit_value():
     )
 
 
+@pytest.mark.parametrize(
+    "kind,overrides,code_model,template_state,expected",
+    [
+        pytest.param("llm", {}, False, "valid", "mix", id="llm-w4"),
+        pytest.param("mllm", {}, False, "valid", "mix", id="text-only-mllm-w4"),
+        pytest.param("llm", {"scheme": "W8A16"}, False, "valid", "mix", id="llm-w8"),
+        pytest.param("llm", {"scheme": "W2A16"}, False, "valid", "pile", id="llm-w2"),
+        pytest.param("llm", {"scheme": "W3A16"}, False, "valid", "pile", id="llm-w3"),
+        pytest.param("mllm", {"scheme": "W3A16"}, False, "valid", "pile", id="text-only-mllm-w3"),
+        pytest.param("llm", {}, True, "valid", "code", id="code-model"),
+        pytest.param("llm", {"scheme": "W2A16"}, True, "valid", "code", id="code-model-w2"),
+        pytest.param("llm", {}, False, "raises", "pile", id="missing-template"),
+        pytest.param("mllm", {}, False, "raises", "pile", id="text-only-mllm-missing-template"),
+        pytest.param("llm", {}, False, "empty", "pile", id="empty-template"),
+        pytest.param("llm", {}, False, "non-string", "pile", id="non-string-template"),
+        pytest.param("mllm", {"quant_nontext_module": True}, False, "valid", "pile", id="full-multimodal"),
+        pytest.param(
+            "llm", {"dataset": "custom/calibration"}, False, "valid", "custom/calibration", id="explicit-dataset"
+        ),
+        pytest.param("llm", {"dataset": "NeelNanda/pile-10k"}, False, "valid", "pile", id="explicit-pile"),
+        pytest.param("llm", {"scheme_overrides": {"bits": 3}}, False, "valid", "pile", id="w4-overridden-to-w3"),
+        pytest.param(
+            "llm", {"scheme": "W3A16", "scheme_overrides": {"bits": 4}}, False, "valid", "mix", id="w3-overridden-to-w4"
+        ),
+    ],
+)
+def test_default_calibration_dataset_selection(monkeypatch, kind, overrides, code_model, template_state, expected):
+    from transformers import OPTConfig, OPTForCausalLM
+
+    import auto_round.calib_dataset as calib_dataset
+
+    model = OPTForCausalLM(
+        OPTConfig(
+            vocab_size=32,
+            hidden_size=8,
+            ffn_dim=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            max_position_embeddings=32,
+            word_embed_proj_dim=8,
+        )
+    )
+    tokenizer = MagicMock()
+    if template_state == "raises":
+        tokenizer.apply_chat_template.side_effect = ValueError("No chat template")
+    else:
+        tokenizer.apply_chat_template.return_value = {
+            "valid": "user: Hi assistant: Hello",
+            "empty": "   ",
+            "non-string": None,
+        }[template_state]
+    code_recipe = MagicMock(return_value="code-calibration")
+    monkeypatch.setattr(calib_dataset, "get_code_calibration_dataset", code_recipe)
+    monkeypatch.setattr("auto_round.utils.model.is_code_model", lambda *args: code_model)
+    monkeypatch.setattr(BaseOrchestrator, "_get_calibrator_kind", lambda self: kind, raising=False)
+    kwargs = {"scheme": "W4A16", **overrides}
+
+    compressor = BaseOrchestrator(
+        config=SignRoundConfig(iters=1),
+        model=model,
+        tokenizer=tokenizer,
+        nsamples=8,
+        seqlen=8,
+        device_map="cpu",
+        low_cpu_mem_usage=False,
+        enable_torch_compile=False,
+        **kwargs,
+    )
+
+    expected_dataset = {
+        "mix": "HuggingFaceH4/ultrachat_200k:apply_chat_template=true:ratio=0.75,nvidia/OpenCodeInstruct:ratio=0.25",
+        "pile": "NeelNanda/pile-10k",
+        "code": "code-calibration",
+    }.get(expected, expected)
+    assert compressor.dataset == expected_dataset
+    assert compressor.calibration_context.dataset == expected_dataset
+    if expected == "code":
+        code_recipe.assert_called_once_with(8)
+    else:
+        code_recipe.assert_not_called()
+    if expected == "mix" or template_state != "valid":
+        tokenizer.apply_chat_template.assert_called_once_with(
+            [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}],
+            tokenize=False,
+            add_generation_prompt=False,
+        )
+    else:
+        tokenizer.apply_chat_template.assert_not_called()
+
+
 def test_auto_scheme_inherits_torch_compile_setting():
     auto_scheme = AutoScheme(avg_bits=4.0, options=["W4A16"])
     assert auto_scheme.enable_torch_compile is None
@@ -109,7 +211,19 @@ def test_torch_compile_runtime_defaults(tiny_opt_model_path):
     assert not ar.enable_torch_compile
 
     ar = AutoRound(model=tiny_opt_model_path, scheme="NVFP4", iters=200, nsamples=1)
+    # NVFP4 keeps per-layer quant kernels compilable; calibration hooks run eagerly.
     assert ar.enable_torch_compile == default_enable_torch_compile(ar.device)
+
+
+def test_static_kv_keeps_block_forward_eager():
+    compressor = object.__new__(BaseOrchestrator)
+    compressor.enable_torch_compile = True
+    compressor.static_kv_dtype = "fp8_e4m3"
+    compressor.static_attention_dtype = None
+    assert not compressor.enable_block_forward_compile
+
+    compressor.static_kv_dtype = None
+    assert compressor.enable_block_forward_compile
 
 
 def test_hf_model_id_sets_resolved_checkpoint_on_compressor_offloader(tiny_opt_model_path, monkeypatch):
@@ -247,3 +361,16 @@ def test_torch_compile_windows_defaults(monkeypatch, caplog, tiny_opt_model_path
         enable_torch_compile=False,
     )
     assert not ar.enable_torch_compile
+
+
+@pytest.mark.parametrize("scheme,static", [("W4A16", False), ("NVFP4", False), ("FP8_STATIC", True)])
+def test_torch_compile_static_activation_guard_before_scheme_resolution(scheme, static):
+    compressor = BaseOrchestrator.__new__(BaseOrchestrator)
+    compressor.scheme = scheme
+    compressor.scheme_context = None
+    compressor._user_scheme_overrides = {}
+    compressor._torch_compile_user_specified = True
+    compressor._apply_torch_compile_constraints(True)
+    assert compressor.enable_torch_compile is (not static)
+    if static:
+        assert compressor._torch_compile_off_reason == "activation is static"

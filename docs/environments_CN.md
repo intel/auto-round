@@ -40,6 +40,27 @@ export AR_ENABLE_COMPILE_PACKING=1
 export AR_NVFP4_FUSED_LAYER_GLOBAL_SCALE=0
 ```
 
+### AR_NVFP_ACT_AMAX_ALPHA
+- **描述**：在校准统计 NVFP 静态激活 amax 时乘以的系数，后续激活 global scale 直接由该 amax 推导（`global_scale = scale_max * FLOAT4_E2M1_MAX / amax`）。alpha 越大，global scale 越小，使 outlier 更稳定地由 block scale 表达。权重 amax 和 KV cache amax 不受影响。
+- **默认值**：`1`
+- **有效值**：正的有限浮点数（如 `1.5`、`2`、`2.5`）。`0`、负数、`nan`、`inf`、`auto`、空值或非数字字符串会抛出 `ValueError`。
+- **用途**：仅作用于输入/激活 global scale，不影响权重 global scale。增大 alpha 会降低 global scale，使 FP8 block scale 的有效表达范围收窄。对 NVFP4 的 E4M3FN scale，alpha=2 时最大 scale 从 448 降至约 224；高于该上限的 scale 编码仍可表示，但相应范围会为 outlier 预留，可能造成其他 scale 表达空间的浪费。DeepSeek-V3.2 MoE 的 NVFP4 量化实测中，alpha=2 时 AIME25 精度显著提高；alpha=4 时 GPQA 精度开始下降。常规 NVFP4 建议从 alpha=2 开始，并结合目标数据集验证；NVFP4_E5M3_GS 使用动态范围更宽的 UE5M3 block scale，可在验证后尝试更大的值。
+
+```bash
+export AR_NVFP_ACT_AMAX_ALPHA=1     # 默认值
+export AR_NVFP_ACT_AMAX_ALPHA=2     # 增大激活 amax 余量
+```
+
+### AR_DISABLE_DEFAULT_SHARED_LAYERS
+- **描述**：关闭 AutoScheme 的默认行为：为 vLLM/SGLang 在推理时融合的投影层（`q_proj`/`k_proj`/`v_proj`、MLA 的 `q_a_proj`/`kv_a_proj_with_mqa`、`gate_proj`/`up_proj`）共享同一量化配置。由于单个融合 kernel 只能使用一种量化方案，该共享默认开启。等价于 `AutoScheme(default_shared_layers=False)` 以及命令行参数 `--disable_default_shared_layers`。
+- **默认值**：`False`（等价于 `"0"`）
+- **有效值**：`"1"`、`"true"`、`"yes"`（不区分大小写）表示关闭默认共享；其他任何值均保持开启。
+- **用途**：仅当目标运行时不对这些投影层做融合，或确实希望各投影层使用不同方案时才需要关闭。
+
+```bash
+export AR_DISABLE_DEFAULT_SHARED_LAYERS=1
+```
+
 ### AR_USE_MODELSCOPE
 - **描述**：控制是否使用 ModelScope 下载模型
 - **默认值**：`False`
@@ -68,6 +89,25 @@ export AR_QUANTIZE_BAGEL_MOE_GEN=1
 
 ```bash
 export AR_WORK_SPACE=/path/to/custom/workspace
+```
+
+### AR_CACHE
+- **描述**：覆盖扩散模型标定数据集和已下载 GGUF 转换器的持久缓存根目录。
+- **默认值**：未设置（`None`）；数据集使用 `~/.cache/auto_round`，GGUF 转换器使用 `~/.cache/auto-round`。
+- **用途**：数据集缓存在 `$AR_CACHE/datasets` 下，GGUF 转换器缓存在 `$AR_CACHE/gguf_conversion` 下。此设置不影响 `AR_WORK_SPACE`。
+
+```bash
+export AR_CACHE=/path/to/cache
+```
+
+### AR_GGUF_AUTO_UPDATE
+- **描述**：当内置转换器不支持某个模型时，允许下载较新的 llama.cpp 转换器。
+- **默认值**：`False`（等价于 `"0"`）
+- **有效值**：`"1"`、`"true"`、`"yes"` 或 `"on"`（不区分大小写）表示启用；其他值表示禁用。
+- **用途**：启用后允许自动下载转换器；下载文件存放在 GGUF 转换器缓存目录中。
+
+```bash
+export AR_GGUF_AUTO_UPDATE=1
 ```
 
 ### AR_DISABLE_OFFLOAD
@@ -200,6 +240,27 @@ export AR_AUTO_SCHEME_NSAMPLES=1
 
 ```bash
 export AR_AUTO_SCHEME_BATCH_SIZE=1
+```
+
+### AR_AUTO_SCHEME_LOSS
+- **描述**：选择 AutoScheme 候选方案评分时使用的校准目标函数。KL 目标以未量化模型输出作为 teacher 分布。当至少有两个候选方案需要评分时，teacher 输出会缓存到 `AR_WORK_SPACE` 下并在各方案（包括并行 worker）间共享，使每个 batch 的 teacher 前向只计算一次；运行时会打印预估磁盘占用，评分结束后立即删除缓存。`reverse_kl` 保存完整 logits，约占 `nsamples × seqlen × vocab_size × dtype 字节数`（例如 BF16 下 16 × 256 × 152k × 2 B ≈ 1.25 GB）；`topk_kl` 只保存 Top-K 的值和索引。
+- **默认值**：`ce`
+- **有效值**：`ce`、`reverse_kl`、`topk_kl`
+- **用途**：将其设为 `reverse_kl` 或 `topk_kl`，使用 KL 散度替代基于标签的交叉熵。
+
+```bash
+export AR_AUTO_SCHEME_LOSS=reverse_kl
+```
+
+### AR_AUTO_SCHEME_TOPK
+- **描述**：`topk_kl` 目标每个 token 保留的 teacher logits 数量。teacher 和 student 分布都会在 teacher 的 Top-K 索引集合内重新归一化。
+- **默认值**：`128`
+- **有效值**：任意正整数；若大于词表大小则使用完整词表。
+- **用途**：配置 `AR_AUTO_SCHEME_LOSS=topk_kl` 时使用。
+
+```bash
+export AR_AUTO_SCHEME_LOSS=topk_kl
+export AR_AUTO_SCHEME_TOPK=128
 ```
 
 ### AR_AUTO_SCHEME_SEQLEN

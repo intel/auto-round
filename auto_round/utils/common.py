@@ -27,8 +27,9 @@ import torch
 import transformers
 from packaging import version
 
-from auto_round.export.export_to_gguf.config import GGUF_CONFIG
+from auto_round.export.formats.gguf.config import GGUF_CONFIG
 from auto_round.logger import logger
+from auto_round.utils.regex import matches_any_regex, to_standard_regex  # noqa: F401
 
 
 def _normalize_tensor_name_for_warning(name: str, numeric_replacement: str = "<idx>") -> str:
@@ -418,51 +419,148 @@ def monkey_patch_transformers():
         _patch_tensor_get_dtype_for_prequantized_loading()
     _patch_default_rope_init()
     _patch_rotary_embedding_init_for_legacy_remote_code()
-    _patch_nvfp4_e5m3_compressed_tensors_quantizer()
+    _patch_nvfp4_quantizers()
+    _patch_qwen4_exp_qsa_indexer()
     if parsed_version >= version.parse("4.56.0"):
         _patch_classmethod_kwargs(transformers.AutoModelForCausalLM, "from_pretrained", torch_dtype="dtype")
     else:
         _patch_classmethod_kwargs(transformers.AutoModelForCausalLM, "from_pretrained", dtype="torch_dtype")
 
 
-def _patch_nvfp4_e5m3_compressed_tensors_quantizer():
-    """Route the global-scale-free E5M3 format through AutoRound qmodules."""
+def _patch_qwen4_exp_qsa_indexer():
+    """Vectorize the Qwen4-Exp / Qwen3.8-Flash-Next QSA indexer.
+
+    The upstream indexer walks every (batch, query) pair in Python and issues a
+    handful of tiny kernels per token, so the full-attention blocks of
+    Qwen3.8-Flash-Next take minutes each during tuning. See
+    ``auto_round/modeling/qwen4_exp_qsa.py`` and intel/auto-round#2323.
+    """
+    from auto_round.modeling.qwen4_exp_qsa import patch_qwen4_exp_indexer
+
+    if patch_qwen4_exp_indexer():
+        logger.debug("Applied vectorized QSA indexer patch for Qwen4-Exp.")
+
+
+_NVFP4_E5M3_FORMATS = ("nvfp4-e5m3-pack-quantized", "nvfp4-e5m3-gs-pack-quantized")
+# Related issues & PR:
+# https://github.com/huggingface/transformers/issues/48371
+# https://github.com/huggingface/transformers/pull/50245
+_NVFP4_OVERRIDE_WARNING = (
+    "AutoRound's NVFP4 implementation is used for this model; Transformers' native NVFP4 implementation is bypassed."
+)
+
+
+def _has_activation_quant(ct_config) -> bool:
+    groups = getattr(ct_config, "config_groups", None) or {}
+    return bool(groups) and all(getattr(group, "input_activations", None) is not None for group in groups.values())
+
+
+def _patch_nvfp4_quantizers():
+    """Route NVFP4 checkpoints through AutoRound qmodules where supported."""
+    _patch_nvfp4_compressed_tensors_quantizer()
+    _patch_nvfp4_auto_round_quantizer()
+
+
+def _patch_nvfp4_compressed_tensors_quantizer():
     try:
         from transformers.quantizers.quantizer_compressed_tensors import CompressedTensorsHfQuantizer
     except ImportError:
         return
 
     original_before = CompressedTensorsHfQuantizer._process_model_before_weight_loading
-    if getattr(original_before, "_auto_round_nvfp4_e5m3_patch", False):
+    if getattr(original_before, "_auto_round_nvfp4_quantizer_patch", False):
         return
     original_after = CompressedTensorsHfQuantizer._process_model_after_weight_loading
 
-    def is_nvfp4_e5m3(self):
-        compression_config = getattr(getattr(self, "compressor", None), "quantization_config", None)
-        return getattr(compression_config, "format", None) in (
-            "nvfp4-e5m3-pack-quantized",
-            "nvfp4-e5m3-gs-pack-quantized",
-        )
-
     def patched_before(self, model, **kwargs):
-        if not is_nvfp4_e5m3(self):
+        ct_config = getattr(getattr(self, "compressor", None), "quantization_config", None)
+        config_format = getattr(ct_config, "format", None)
+        # Only W4A4 NVFP4 has an AutoRound backend; NVFP4A16 shares the format name.
+        is_standard_nvfp4 = config_format == "nvfp4-pack-quantized" and _has_activation_quant(ct_config)
+        if config_format not in _NVFP4_E5M3_FORMATS and not is_standard_nvfp4:
             return original_before(self, model, **kwargs)
+        logger.warning_once(_NVFP4_OVERRIDE_WARNING)
         from auto_round.inference.convert_model import convert_hf_model
+        from auto_round.utils.device_manager import get_major_device
 
         model.config.quantization_config = self.compressor.quantization_config
-        target_device = "cuda" if torch.cuda.is_available() else "cpu"
-        model, _ = convert_hf_model(model, target_device=target_device)
+        model, _ = convert_hf_model(model, target_device=get_major_device())
         self.run_compressed = True
+        self._auto_round_converted = True
+        if hasattr(self.quantization_config, "dequantize"):
+            self.quantization_config.dequantize = False
         return model
 
     def patched_after(self, model, **kwargs):
-        if is_nvfp4_e5m3(self):
+        if getattr(self, "_auto_round_converted", False):
             return model
         return original_after(self, model, **kwargs)
 
-    patched_before._auto_round_nvfp4_e5m3_patch = True
+    patched_before._auto_round_nvfp4_quantizer_patch = True
     CompressedTensorsHfQuantizer._process_model_before_weight_loading = patched_before
     CompressedTensorsHfQuantizer._process_model_after_weight_loading = patched_after
+
+    if hasattr(CompressedTensorsHfQuantizer, "get_load_operations"):
+        original_get_load_operations = CompressedTensorsHfQuantizer.get_load_operations
+
+        def patched_get_load_operations(self):
+            if getattr(self, "_auto_round_converted", False):
+                return {}
+            return original_get_load_operations(self)
+
+        CompressedTensorsHfQuantizer.get_load_operations = patched_get_load_operations
+
+    if hasattr(CompressedTensorsHfQuantizer, "get_weight_conversions"):
+        original_get_weight_conversions = CompressedTensorsHfQuantizer.get_weight_conversions
+
+        def patched_get_weight_conversions(self):
+            if getattr(self, "_auto_round_converted", False):
+                return []
+            return original_get_weight_conversions(self)
+
+        CompressedTensorsHfQuantizer.get_weight_conversions = patched_get_weight_conversions
+
+    if hasattr(CompressedTensorsHfQuantizer, "update_weight_conversions"):
+        original_update_weight_conversions = CompressedTensorsHfQuantizer.update_weight_conversions
+
+        def patched_update_weight_conversions(self, weight_conversions, model):
+            if getattr(self, "_auto_round_converted", False):
+                return weight_conversions
+            return original_update_weight_conversions(self, weight_conversions, model)
+
+        CompressedTensorsHfQuantizer.update_weight_conversions = patched_update_weight_conversions
+
+
+def _patch_nvfp4_auto_round_quantizer():
+    try:
+        from transformers.quantizers.quantizer_auto_round import AutoRoundQuantizer
+    except ImportError:
+        return
+
+    original_auto_round_before = AutoRoundQuantizer._process_model_before_weight_loading
+    if getattr(original_auto_round_before, "_auto_round_nvfp4_quantizer_patch", False):
+        return
+
+    def patched_auto_round_before(self, model, **kwargs):
+        config = self.quantization_config
+        is_standard_nvfp4 = (
+            getattr(config, "packing_format", None) == "auto_round:llm_compressor"
+            and getattr(config, "data_type", None) == "nv_fp"
+            and getattr(config, "act_data_type", None) == "nv_fp4_with_static_gs"
+        )
+        if is_standard_nvfp4:
+            from auto_round.inference.convert_model import get_moe_router_names
+
+            logger.warning_once(_NVFP4_OVERRIDE_WARNING)
+            model_config = model.config.quantization_config
+            extra_config = dict(getattr(model_config, "extra_config", None) or {})
+            for name in get_moe_router_names(model):
+                extra_config.setdefault(name, {"bits": 16, "act_bits": 16})
+            model_config.extra_config = extra_config
+        return original_auto_round_before(self, model, **kwargs)
+
+    patched_auto_round_before._auto_round_nvfp4_quantizer_patch = True
+    AutoRoundQuantizer._process_model_before_weight_loading = patched_auto_round_before
 
 
 @lru_cache(None)
@@ -709,37 +807,22 @@ htcore = LazyImport("habana_frameworks.torch.core")
 
 
 class SupportedFormats:
+    """Live view of public registered formats and GGUF configuration aliases."""
 
-    def __init__(self):
-        self._support_format = (
-            "auto_round",
-            "auto_gptq",
-            "auto_awq",
-            "auto_round:auto_gptq",
-            "auto_round:gptqmodel",
-            "auto_round:auto_awq",
-            "auto_round:llm_compressor",
-            "fake",
-            "llm_compressor",
-            "fp8",
-            "auto_round:fp8",
-            "mlx",
-            "auto_round:mlx",
-            "svdquant_nunchaku",
-            "svdquant_omni",
-        )
-        self._gguf_format = tuple(sorted(GGUF_CONFIG.keys()))
-        self._support_list = self._support_format + self._gguf_format
+    @staticmethod
+    def _names():
+        from auto_round.export.registry import public_format_names
+
+        return public_format_names()
 
     def __contains__(self, key):
-        return key in self._support_list
+        return key in self._names()
 
     def __str__(self):
-        # Return "(%s)" % ', '.join(self._support_format + ("gguf:q*_0", "gguf:q*_1", "gguf:q*_k_s"))
-        return f"({', '.join(self._support_list)})"
+        return f"({', '.join(self._names())})"
 
     def __getitem__(self, key):
-        return self._support_list[key]
+        return self._names()[key]
 
 
 SHARED_CACHE_KEYS = ("position_ids", "cache_position", "position_embeddings", "cu_seqlens")
@@ -877,92 +960,6 @@ def flatten_list(nested_list):
         else:
             flattened.append(item)
     return flattened
-
-
-def to_standard_regex(pattern: str) -> str:
-    """
-    Convert a user-specified string into a standardized regex for layer matching.
-
-    Rules:
-    - If the pattern already contains regex tokens ('.*', '^', '$', etc.),
-      keep them as-is.
-    - Otherwise, wrap the pattern with `.*` on both sides to allow substring matching.
-    - Always ensure the returned regex is valid (compilable by re).
-
-    Examples:
-    >>> to_standard_regex("model.embed_tokens")
-    '.*model\\.embed_tokens.*'
-    >>> to_standard_regex("mlp.gate")
-    '.*mlp\\.gate.*'
-    >>> to_standard_regex("mlp.gate$")
-    '.*mlp\\.gate$'
-    >>> to_standard_regex("mlp.*gate")
-    '.*mlp.*gate.*'
-    """
-    # Heuristic: if pattern contains regex meta characters, assume partial regex
-    meta_chars = {"*", "{", "}", "^", "$", "|", "(", ")", "[", "]", "?", "+", "\\"}
-    has_regex = any(tok in pattern for tok in meta_chars)
-    if not has_regex:
-        # Escape literal dots, etc., and wrap with .* for substring matching
-        pattern = re.escape(pattern)
-        regex = f".*{pattern}.*"
-    else:
-        # Only escape bare dots that are not already part of regex constructs:
-        # keep escape sequences (e.g. "\\.", "\\d") and quantified dots
-        # (".*", ".+", ".?", ".{n}") unchanged.
-        tmp = []
-        i = 0
-        while i < len(pattern):
-            if pattern[i] == "\\" and i + 1 < len(pattern):
-                tmp.append(pattern[i : i + 2])  # keep escape sequence
-                i += 2
-                continue
-            if pattern[i] == ".":
-                if i + 1 < len(pattern) and pattern[i + 1] in "*+?{":
-                    tmp.append(".")  # keep regex token
-                else:
-                    tmp.append("\\.")  # escape bare dot
-            else:
-                tmp.append(pattern[i])
-            i += 1
-        regex = "".join(tmp)
-        # If no anchors are provided, allow substring matching
-        if not regex.startswith("^") and not regex.startswith(".*"):
-            regex = ".*" + regex
-        if not regex.endswith("$") and not regex.endswith(".*"):
-            regex = regex + ".*"
-    # Validate regex
-    try:
-        re.compile(regex)
-    except re.error as e:
-        raise ValueError(f"Invalid regex generated from pattern '{pattern}': {e}")
-    return regex
-
-
-def matches_any_regex(layer_name: str, regex_config: dict[str, dict]) -> bool:
-    """
-    Check whether `layer_name` matches any regex pattern key in `regex_config`.
-    Args:
-        layer_name (str): The layer name to test.
-        regex_config (dict[str, dict]): A mapping of regex patterns to configs.
-    Returns:
-        bool: True if any pattern matches `layer_name`, otherwise False.
-    """
-    if not regex_config:
-        return False
-
-    for pattern in regex_config:
-        # Strip dynamic prefixes (e.g., "+:" or "-:")
-        raw_pattern = pattern[2:] if pattern.startswith(("+:", "-:")) else pattern
-
-        try:
-            if re.search(raw_pattern, layer_name):
-                return True
-        except re.error as e:
-            logger.warning("Skipping invalid regex pattern %r: %s", pattern, e)
-            continue
-
-    return False
 
 
 def json_serialize(obj: Any):
@@ -1544,6 +1541,21 @@ def preserve_original_visual_block_name(original_name: str | None, reverted_name
         elif original_part.startswith("model.language_model.") and reverted_part.startswith("model.layers"):
             preserved_parts.append(original_part)
             preserved_parts.append(reverted_part)
+        elif original_part.startswith("thinker.model.language_model.") and reverted_part.startswith(
+            "thinker.model.layers"
+        ):
+            # Qwen-Omni checkpoints use ``thinker.model.layers`` while newer
+            # Transformers exposes them as ``thinker.model.language_model.layers``.
+            # Keep both so runtimes can match either layout.
+            preserved_parts.append(original_part)
+            preserved_parts.append(reverted_part)
+        elif original_part.startswith("thinker.model.") and reverted_part == original_part.replace(
+            "thinker.model.", "thinker.", 1
+        ):
+            # Vision/audio towers move between ``thinker.<tower>`` and
+            # ``thinker.model.<tower>`` across Transformers releases.
+            preserved_parts.append(original_part)
+            preserved_parts.append(reverted_part)
         else:
             preserved_parts.append(reverted_part)
 
@@ -1586,6 +1598,11 @@ def expand_layer_config_for_weight_renames(
 
     if model is None:
         model = SimpleNamespace(config=SimpleNamespace(model_type=model_type))
+
+    if to_model_names and getattr(getattr(model, "config", None), "model_type", None) == "deepseek_v4":
+        from auto_round.modeling.deepseek_v4 import expand_layer_config
+
+        return expand_layer_config(expanded)
 
     if to_model_names:
         # get_reverse_checkpoint_conversion_mapping is intended.

@@ -16,7 +16,7 @@ from auto_round.auto_scheme.delta_loss import (
     _vram_inventory_text,
 )
 from auto_round.auto_scheme.utils import _build_layer_config_header_rows, _short_summary_name
-from auto_round.export.export_to_gguf.export import _clear_gguf_model_instances
+from auto_round.export.formats.gguf.writer import _clear_gguf_model_instances
 
 
 def _make_local_calibration_dataset(tmp_path):
@@ -82,6 +82,242 @@ def test_env_ar_auto_scheme_batch_size_zero_raises(monkeypatch):
     monkeypatch.setenv("AR_AUTO_SCHEME_BATCH_SIZE", "0")
     with pytest.raises(ValueError):
         _ = envs.AR_AUTO_SCHEME_BATCH_SIZE
+
+
+def test_env_ar_auto_scheme_loss_options(monkeypatch):
+    import auto_round.envs as envs
+
+    monkeypatch.delenv("AR_AUTO_SCHEME_LOSS", raising=False)
+    assert envs.AR_AUTO_SCHEME_LOSS == "ce"
+    monkeypatch.setenv("AR_AUTO_SCHEME_LOSS", "TOPK_KL")
+    assert envs.AR_AUTO_SCHEME_LOSS == "topk_kl"
+    monkeypatch.setenv("AR_AUTO_SCHEME_TOPK", "64")
+    assert envs.AR_AUTO_SCHEME_TOPK == 64
+
+
+def test_auto_scheme_api_loss_and_top_k_override_environment(monkeypatch):
+    monkeypatch.setenv("AR_AUTO_SCHEME_LOSS", "reverse_kl")
+    monkeypatch.setenv("AR_AUTO_SCHEME_TOPK", "64")
+    scheme = AutoScheme(avg_bits=5, options=("MXFP4", "MXFP8"), loss_type="TOPK_KL", top_k=32)
+    assert scheme.loss_type == "topk_kl"
+    assert scheme.top_k == 32
+
+
+@pytest.mark.parametrize("loss_type", ["forward_kl", ""])
+def test_auto_scheme_api_rejects_invalid_loss_type(loss_type):
+    with pytest.raises(ValueError, match="loss_type"):
+        AutoScheme(avg_bits=5, options=("MXFP4", "MXFP8"), loss_type=loss_type)
+
+
+@pytest.mark.parametrize("top_k", [0, -1, True, 1.5])
+def test_auto_scheme_api_rejects_invalid_top_k(top_k):
+    with pytest.raises(ValueError, match="top_k"):
+        AutoScheme(avg_bits=5, options=("MXFP4", "MXFP8"), top_k=top_k)
+
+
+def test_env_ar_auto_scheme_topk_zero_raises(monkeypatch):
+    import auto_round.envs as envs
+
+    monkeypatch.setenv("AR_AUTO_SCHEME_TOPK", "0")
+    with pytest.raises(ValueError):
+        _ = envs.AR_AUTO_SCHEME_TOPK
+
+
+def test_env_ar_auto_scheme_loss_invalid_raises(monkeypatch):
+    import auto_round.envs as envs
+
+    monkeypatch.setenv("AR_AUTO_SCHEME_LOSS", "forward_kl")
+    with pytest.raises(ValueError):
+        _ = envs.AR_AUTO_SCHEME_LOSS
+
+
+def test_autoscheme_cache_config_keeps_ce_compatible(monkeypatch):
+    from auto_round.auto_scheme.delta_loss import _autoscheme_cache_config
+
+    args = ("m", "pile-10k", 1, 16, 1, ["a"], {}, "W4A16", False, True)
+    monkeypatch.delenv("AR_AUTO_SCHEME_LOSS", raising=False)
+    ce_config = _autoscheme_cache_config(*args)
+    assert "loss_type" not in ce_config and "top_k" not in ce_config
+
+    monkeypatch.setenv("AR_AUTO_SCHEME_LOSS", "reverse_kl")
+    assert _autoscheme_cache_config(*args)["loss_type"] == "reverse_kl"
+    assert "top_k" not in _autoscheme_cache_config(*args)
+
+    monkeypatch.setenv("AR_AUTO_SCHEME_LOSS", "topk_kl")
+    monkeypatch.setenv("AR_AUTO_SCHEME_TOPK", "32")
+    assert _autoscheme_cache_config(*args)["top_k"] == 32
+
+    explicit_config = _autoscheme_cache_config(*args, loss_type="topk_kl", top_k=32)
+    assert explicit_config["loss_type"] == "topk_kl"
+    assert explicit_config["top_k"] == 32
+
+
+def test_autoscheme_wrapper_teacher_mode_uses_unquantized_paths():
+    import types
+
+    from auto_round.auto_scheme.delta_loss import AutoSchemeWrapperLinear
+
+    wrapper = AutoSchemeWrapperLinear.__new__(AutoSchemeWrapperLinear)
+    torch.nn.Module.__init__(wrapper)
+    weight = torch.randn(3, 4)
+    wrapper.orig_layer = types.SimpleNamespace(weight=weight, bits=4, act_bits=4)
+    wrapper.device = "cpu"
+    wrapper.act_qdq_func = lambda x, *_args, **_kwargs: (x * 0.5, 1.0, None)
+    wrapper._teacher_mode = True
+
+    teacher_weight, _, _ = wrapper._qdq_weight(None, None, None)
+    assert torch.equal(teacher_weight, weight)
+    x = torch.randn(2, 4)
+    assert torch.equal(wrapper._qdq_act(x)[0], x)
+
+
+@pytest.mark.parametrize("loss_type", ["reverse_kl", "topk_kl"])
+def test_autoscheme_kl_loss_is_zero_for_equal_logits(loss_type):
+    from auto_round.auto_scheme.delta_loss import _compute_autoscheme_loss, _teacher_target
+
+    logits = torch.randn(2, 5, 11)
+    labels = torch.tensor([[1, 2, 3, 4, 5], [6, 7, -100, 9, 10]])
+    target = _teacher_target(logits, loss_type, top_k=4)
+    loss = _compute_autoscheme_loss(logits, labels, target, loss_type)
+    assert loss.item() == pytest.approx(0.0, abs=1e-6)
+
+
+def test_autoscheme_reverse_kl_masks_ignored_tokens_and_backpropagates():
+    from auto_round.auto_scheme.delta_loss import _compute_autoscheme_loss
+
+    student = torch.randn(1, 4, 7, requires_grad=True)
+    teacher = torch.randn(1, 4, 7)
+    labels = torch.tensor([[1, -100, -100, -100]])
+    loss = _compute_autoscheme_loss(student, labels, teacher, "reverse_kl")
+    assert loss.item() == pytest.approx(0.0, abs=1e-7)
+    loss.backward()
+    assert torch.isfinite(student.grad).all()
+
+
+def test_autoscheme_topk_teacher_target_keeps_only_topk():
+    from auto_round.auto_scheme.delta_loss import _teacher_target
+
+    logits = torch.randn(2, 5, 11, dtype=torch.bfloat16)
+    values, indices = _teacher_target(logits, "topk_kl", top_k=4)
+    assert values.shape == indices.shape == (2, 5, 4)
+    assert values.dtype == torch.bfloat16 and values.device.type == "cpu"
+    assert torch.equal(indices.long(), logits.topk(4, dim=-1).indices)
+
+
+def test_autoscheme_teacher_cache_reuses_and_validates_inputs(tmp_path):
+    from auto_round.auto_scheme.delta_loss import _get_teacher_target, _TeacherCache
+
+    cache = _TeacherCache(str(tmp_path))
+    data = {"input_ids": torch.tensor([[1, 2, 3]])}
+    calls = []
+
+    def compute():
+        calls.append(1)
+        return torch.randn(1, 3, 5, dtype=torch.bfloat16)
+
+    first = _get_teacher_target(None, data, 1, "reverse_kl", 4, cache, compute)
+    second = _get_teacher_target(None, data, 1, "reverse_kl", 4, _TeacherCache(str(tmp_path)), compute)
+    assert len(calls) == 1 and torch.equal(first, second)
+
+    other = {"input_ids": torch.tensor([[1, 2, 4]])}
+    assert cache.load(1, other) is None
+    same_tokens_different_inputs = {
+        "input_ids": data["input_ids"],
+        "attention_mask": torch.tensor([[1, 1, 0]]),
+        "pixel_values": torch.zeros(1, 3, 8, 8),
+    }
+    assert cache.load(1, same_tokens_different_inputs) is None
+    assert not any(name.endswith(".tmp") for name in os.listdir(tmp_path))
+
+
+def test_autoscheme_teacher_cache_computes_concurrent_batch_once(tmp_path):
+    import concurrent.futures
+    import threading
+    import time
+
+    from auto_round.auto_scheme.delta_loss import _TeacherCache
+
+    data = {"input_ids": torch.tensor([[1, 2, 3]]), "attention_mask": torch.ones(1, 3)}
+    calls = []
+    calls_lock = threading.Lock()
+
+    def compute():
+        with calls_lock:
+            calls.append(1)
+        time.sleep(0.1)
+        return torch.randn(1, 3, 5)
+
+    def score_with_new_cache():
+        return _TeacherCache(str(tmp_path)).get_or_compute(1, data, compute)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = [
+            future.result() for future in (pool.submit(score_with_new_cache), pool.submit(score_with_new_cache))
+        ]
+
+    assert len(calls) == 1
+    assert torch.equal(first, second)
+
+
+def test_autoscheme_teacher_cache_takes_over_dead_owner_lock(tmp_path):
+    import subprocess
+    import sys
+    import time
+
+    from auto_round.auto_scheme.delta_loss import _TeacherCache
+
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    cache = _TeacherCache(str(tmp_path))
+    with open(cache._path(1) + ".lock", "w", encoding="utf-8") as lock_file:
+        lock_file.write(str(dead.pid))
+
+    data = {"input_ids": torch.tensor([[1, 2, 3]]), "scale": torch.tensor(1.0)}
+    started = time.monotonic()
+    target = cache.get_or_compute(1, data, lambda: torch.ones(1, 3, 5))
+    assert time.monotonic() - started < 5
+    assert torch.equal(target, torch.ones(1, 3, 5))
+    assert not os.path.exists(cache._path(1) + ".lock")
+
+
+def test_autoscheme_teacher_cache_dir_lifecycle(monkeypatch, tmp_path):
+    import gc
+    import types
+
+    from auto_round.auto_scheme.delta_loss import (
+        _create_teacher_cache_dir,
+        _estimate_teacher_cache_bytes,
+        _remove_teacher_cache_dir,
+    )
+
+    model = torch.nn.Linear(2, 2).to(torch.bfloat16)
+    model.config = types.SimpleNamespace(vocab_size=1000)
+    assert _estimate_teacher_cache_bytes(model, 16, 256, "reverse_kl", 128) == 16 * 256 * 1000 * 2
+    assert _estimate_teacher_cache_bytes(model, 16, 256, "topk_kl", 128) == 16 * 256 * 128 * (2 + 4)
+
+    monkeypatch.setenv("AR_WORK_SPACE", str(tmp_path))
+    cache_dir, cleanup = _create_teacher_cache_dir(model, 16, 256, "topk_kl", 128)
+    assert os.path.isdir(cache_dir) and cache_dir.startswith(str(tmp_path))
+    _remove_teacher_cache_dir(cache_dir, cleanup)
+    assert not os.path.exists(cache_dir)
+
+    abandoned_dir, abandoned_cleanup = _create_teacher_cache_dir(model, 16, 256, "reverse_kl", 128)
+    del abandoned_cleanup
+    gc.collect()
+    assert not os.path.exists(abandoned_dir)
+
+
+def test_autoscheme_topk_kl_uses_teacher_topk():
+    from auto_round.auto_scheme.delta_loss import _compute_autoscheme_loss, _teacher_target
+
+    student = torch.tensor([[[0.0, 0.0, 4.0], [0.0, 0.0, 4.0]]], requires_grad=True)
+    teacher = torch.tensor([[[4.0, 3.0, 0.0], [4.0, 3.0, 0.0]]])
+    labels = torch.tensor([[1, 2]])
+    loss = _compute_autoscheme_loss(student, labels, _teacher_target(teacher, "topk_kl", top_k=2), "topk_kl")
+    assert loss.item() > 0
+    loss.backward()
+    # logits outside the teacher's top-K receive no gradient
+    assert student.grad[0, 0, 2] == 0
 
 
 def test_env_ar_auto_scheme_cache(monkeypatch, tmp_path):
@@ -292,6 +528,234 @@ def test_build_expert_groups_skips_fixed_layers():
 
     groups = build_expert_groups(model, quant_layer_names, fixed_layer_scheme)
     assert len(groups) == 0
+
+
+def _fake_transformer(num_blocks=2, mlp_names=("gate_proj", "up_proj", "down_proj")):
+    """Build a minimal transformer-like model for shared-layer grouping tests."""
+    from torch import nn
+
+    class FakeModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList()
+            for _ in range(num_blocks):
+                block = nn.Module()
+                block.self_attn = nn.Module()
+                for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                    setattr(block.self_attn, proj, nn.Linear(8, 8, bias=False))
+                block.mlp = nn.Module()
+                for proj in mlp_names:
+                    setattr(block.mlp, proj, nn.Linear(8, 8, bias=False))
+                self.model.layers.append(block)
+
+    return FakeModel()
+
+
+def test_build_default_shared_layers_groups_vllm_fused_projections():
+    """Default groups mirror vLLM fusion: q/k/v per attention, gate/up per MLP."""
+    from auto_round.auto_scheme.utils import build_default_shared_layers
+
+    model = _fake_transformer(num_blocks=2)
+    groups = build_default_shared_layers(model)
+
+    assert len(groups) == 4  # 2 blocks x (qkv + gate/up)
+    qkv_groups = [g for g in groups if any(n.endswith(".q_proj") for n in g)]
+    gate_up_groups = [g for g in groups if any(n.endswith(".gate_proj") for n in g)]
+    assert len(qkv_groups) == 2 and len(gate_up_groups) == 2
+    for group in qkv_groups:
+        assert [n.rsplit(".", 1)[-1] for n in group] == ["k_proj", "q_proj", "v_proj"]
+        # o_proj is not fused into qkv_proj and must stay independent.
+        assert all(not n.endswith(".o_proj") for n in group)
+    for group in gate_up_groups:
+        assert [n.rsplit(".", 1)[-1] for n in group] == ["gate_proj", "up_proj"]
+        assert all(not n.endswith(".down_proj") for n in group)
+
+
+def test_build_default_shared_layers_uses_exact_leaf_names():
+    """A layer merely containing 'q_proj' as a substring must not join the qkv group."""
+    from auto_round.auto_scheme.utils import build_default_shared_layers
+
+    class FakeModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.block = torch.nn.Module()
+            self.block.self_attn = torch.nn.Module()
+            for proj in ("q_proj", "k_proj", "v_proj"):
+                setattr(self.block.self_attn, proj, torch.nn.Linear(8, 8, bias=False))
+            self.block.self_attn.q_proj_moe_gen = torch.nn.Linear(8, 8, bias=False)
+
+    groups = build_default_shared_layers(FakeModel())
+    assert len(groups) == 1
+    assert "block.self_attn.q_proj_moe_gen" not in groups[0]
+    assert len(groups[0]) == 3
+
+
+def test_build_default_shared_layers_groups_mla_qkv_a():
+    """DeepSeek-style MLA fuses q_a_proj + kv_a_proj_with_mqa into fused_qkv_a_proj."""
+    from auto_round.auto_scheme.utils import build_default_shared_layers
+
+    class FakeModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.block = torch.nn.Module()
+            self.block.self_attn = torch.nn.Module()
+            self.block.self_attn.q_a_proj = torch.nn.Linear(8, 8, bias=False)
+            self.block.self_attn.kv_a_proj_with_mqa = torch.nn.Linear(8, 8, bias=False)
+            self.block.self_attn.q_b_proj = torch.nn.Linear(8, 8, bias=False)
+
+    groups = build_default_shared_layers(FakeModel())
+    assert groups == [["block.self_attn.kv_a_proj_with_mqa", "block.self_attn.q_a_proj"]]
+
+
+def test_build_default_shared_layers_leaves_fused_kv_proj_alone():
+    """A checkpoint storing a fused `kv_proj` gets no default qkv group.
+
+    vLLM fuses k/v into `kv_proj` for some MQA models, but this leaf is not part
+    of the default groups; callers must add it via `shared_layers` explicitly.
+    """
+    from torch import nn
+
+    from auto_round.auto_scheme.utils import build_default_shared_layers, resolve_shared_layers
+
+    class FakeModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList()
+            block = nn.Module()
+            block.self_attn = nn.Module()
+            block.self_attn.q_proj = nn.Linear(8, 8, bias=False)
+            block.self_attn.kv_proj = nn.Linear(8, 16, bias=False)
+            self.model.layers.append(block)
+
+    model = FakeModel()
+    assert build_default_shared_layers(model) == []
+    # ... and the escape hatch for aligning them is an explicit user group.
+    user_groups = [["model.layers.0.self_attn.q_proj", "model.layers.0.self_attn.kv_proj"]]
+    assert [sorted(g) for g in resolve_shared_layers(model, user_groups)] == [
+        ["model.layers.0.self_attn.kv_proj", "model.layers.0.self_attn.q_proj"]
+    ]
+
+
+def test_resolve_shared_layers_default_on_unions_user_groups():
+    """User groups are unioned with the default vLLM groups (merged if interleaved)."""
+    from auto_round.auto_scheme.utils import resolve_shared_layers
+
+    model = _fake_transformer(num_blocks=1)
+    user_groups = [["model.layers.0.self_attn.q_proj", "model.layers.0.mlp.down_proj"]]
+    groups = resolve_shared_layers(model, user_groups)
+
+    # The user group links q_proj to down_proj, so union-find merges the qkv
+    # group and the down_proj into one 4-member group.
+    merged = [g for g in groups if "model.layers.0.mlp.down_proj" in g]
+    assert len(merged) == 1
+    assert set(merged[0]) >= {
+        "model.layers.0.self_attn.q_proj",
+        "model.layers.0.self_attn.k_proj",
+        "model.layers.0.self_attn.v_proj",
+        "model.layers.0.mlp.down_proj",
+    }
+    # gate/up stays its own group, unrelated to the user request.
+    assert ["model.layers.0.mlp.gate_proj", "model.layers.0.mlp.up_proj"] in groups
+
+
+def test_resolve_shared_layers_can_disable_defaults():
+    """default_shared_layers=False restores the pre-feature behavior (user groups only)."""
+    from auto_round.auto_scheme.utils import resolve_shared_layers
+
+    model = _fake_transformer(num_blocks=2)
+    assert resolve_shared_layers(model, None, default_shared_layers=False) == []
+    # User patterns still apply.
+    groups = resolve_shared_layers(
+        model, [["model.layers.0.mlp.gate_proj", "model.layers.0.mlp.down_proj"]], default_shared_layers=False
+    )
+    assert len(groups) == 1
+    assert set(groups[0]) == {"model.layers.0.mlp.gate_proj", "model.layers.0.mlp.down_proj"}
+
+
+def test_resolve_shared_layers_env_escape_hatch(monkeypatch):
+    """AR_DISABLE_DEFAULT_SHARED_LAYERS=1 disables the vLLM defaults globally."""
+    from auto_round.auto_scheme.utils import resolve_shared_layers
+
+    model = _fake_transformer(num_blocks=1)
+    monkeypatch.setenv("AR_DISABLE_DEFAULT_SHARED_LAYERS", "1")
+    assert resolve_shared_layers(model, None) == []
+
+
+def test_default_shared_layers_composes_with_expert_grouping():
+    """Default fused groups and auto MoE expert groups must not clobber each other.
+
+    ``_gen_layer_config`` unions the default/user shared groups with the
+    per-block expert groups, so expert projections land in one group per block
+    while q/k/v and gate/up keep their own fused groups.
+    """
+    from torch import nn
+
+    from auto_round.auto_scheme.utils import build_expert_groups, merge_lists_unionfind, resolve_shared_layers
+
+    class FakeMoeModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList()
+            for _ in range(1):
+                block = nn.Module()
+                block.self_attn = nn.Module()
+                for proj in ("q_proj", "k_proj", "v_proj"):
+                    setattr(block.self_attn, proj, nn.Linear(8, 8, bias=False))
+                block.mlp = nn.Module()
+                block.mlp.experts = nn.ModuleList()
+                for _ in range(2):
+                    expert = nn.Module()
+                    for proj in ("gate_proj", "up_proj", "down_proj"):
+                        setattr(expert, proj, nn.Linear(8, 8, bias=False))
+                    block.mlp.experts.append(expert)
+                self.model.layers.append(block)
+
+    model = FakeMoeModel()
+    quant_layer_names = [n for n, m in model.named_modules() if isinstance(m, nn.Linear)]
+
+    shared = resolve_shared_layers(model, None)
+    expert_groups = build_expert_groups(model, quant_layer_names, {})
+    merged = merge_lists_unionfind(shared + expert_groups)
+
+    # Every expert projection in the block ends up in exactly one combined group.
+    expert_members = {n for n in quant_layer_names if "experts" in n}
+    covering = [g for g in merged if expert_members & set(g)]
+    assert len(covering) == 1
+    assert expert_members <= set(covering[0])
+    # q/k/v stays in its own fused group, outside the expert group.
+    qkv = [g for g in merged if any(n.endswith(".q_proj") for n in g)]
+    assert len(qkv) == 1 and not (set(qkv[0]) & expert_members)
+
+
+def test_autoscheme_default_shared_layers_field_defaults_true():
+    """AutoScheme shares vLLM-fused projections unless explicitly opted out."""
+    assert AutoScheme(avg_bits=4.5, options=("W4A16", "W8A16")).default_shared_layers is True
+    assert (
+        AutoScheme(avg_bits=4.5, options=("W4A16", "W8A16"), default_shared_layers=False).default_shared_layers is False
+    )
+
+
+def test_entry_threads_default_shared_layers_into_auto_scheme():
+    """AutoRound(scheme=(...), default_shared_layers=False) reaches the AutoScheme object."""
+    from auto_round.scheme_entry import resolve_entry_scheme
+
+    scheme, kwargs = resolve_entry_scheme(("W4A16", "W8A16"), {"bits": 4.5, "default_shared_layers": False})
+    assert scheme.default_shared_layers is False
+    assert "default_shared_layers" not in kwargs
+
+
+def test_entry_warns_and_drops_shared_layers_without_schemes():
+    """shared_layers/default_shared_layers are AutoScheme-only and must not leak into configs."""
+    from auto_round.scheme_entry import resolve_entry_scheme
+
+    scheme, kwargs = resolve_entry_scheme(
+        "W4A16", {"shared_layers": [["q_proj", "k_proj"]], "default_shared_layers": False}
+    )
+    assert scheme == "W4A16"
+    assert "shared_layers" not in kwargs and "default_shared_layers" not in kwargs
 
 
 class TestAutoScheme:
@@ -590,6 +1054,70 @@ class TestAutoScheme:
                 f"Block {prefix!r}: q/k/v should all have the same bits with shared_layers, "
                 f"got {dict(zip(present, bits_values))}"
             )
+
+    def test_default_shared_layers_aligns_vllm_fused_projections(self, micro_opt_model_path, tmp_path):
+        """With no explicit shared_layers, q/k/v and gate/up must share bits per block.
+
+        vLLM fuses these projections at serving time, so a mixed-bit assignment
+        there is not servable. This is the default behavior (issue #2183).
+        """
+        scheme = AutoScheme(avg_bits=5, options=("MXFP4", "MXFP8"), nsamples=1, ignore_scale_zp_bits=True)
+        assert scheme.shared_layers is None  # relies on the built-in defaults
+        ar = AutoRound(
+            model=micro_opt_model_path,
+            scheme=scheme,
+            iters=0,
+            nsamples=1,
+            seqlen=8,
+            dataset=_make_local_calibration_dataset(tmp_path),
+        )
+        _, layer_config = ar.quantize()
+
+        fused_proj_groups = {
+            "qkv": ("q_proj", "k_proj", "v_proj"),
+            "gate_up": ("gate_proj", "up_proj"),
+        }
+        seen_any = False
+        for group_name, projs in fused_proj_groups.items():
+            block_proj_bits: dict[str, dict[str, int]] = {}
+            for name, cfg in layer_config.items():
+                if "bits" not in cfg:
+                    continue
+                for proj in projs:
+                    if name.endswith("." + proj):
+                        prefix = name[: -len(proj) - 1]
+                        block_proj_bits.setdefault(prefix, {})[proj] = cfg["bits"]
+            for prefix, proj_bits in block_proj_bits.items():
+                if len(proj_bits) < 2:
+                    continue
+                seen_any = True
+                assert (
+                    len(set(proj_bits.values())) == 1
+                ), f"Block {prefix!r} ({group_name}): fused projections must share bits, got {proj_bits}"
+        assert seen_any, "expected at least one fused projection group in layer_config"
+
+    def test_disable_default_shared_layers_allows_independent_bits(self, micro_opt_model_path, tmp_path):
+        """default_shared_layers=False must not force q/k/v onto one scheme."""
+        from auto_round.auto_scheme.utils import resolve_shared_layers
+
+        scheme = AutoScheme(
+            avg_bits=5,
+            options=("MXFP4", "MXFP8"),
+            nsamples=1,
+            ignore_scale_zp_bits=True,
+            default_shared_layers=False,
+        )
+        ar = AutoRound(
+            model=micro_opt_model_path,
+            scheme=scheme,
+            iters=0,
+            nsamples=1,
+            seqlen=8,
+            dataset=_make_local_calibration_dataset(tmp_path),
+        )
+        # The opt-out reaches resolve_shared_layers via the AutoScheme object.
+        assert resolve_shared_layers(ar.model, scheme.shared_layers, scheme.default_shared_layers) == []
+        ar.quantize()
 
 
 def test_autoscheme_cache_key_different_for_different_schemes():
@@ -1005,6 +1533,7 @@ def test_opt_scheme_worker_uses_low_cpu_memory_loading(monkeypatch):
         "use_auto_mapping": False,
         "use_model_replacements": True,
         "low_cpu_mem_usage": True,
+        "trust_remote_code": False,
     }
 
 
@@ -1021,7 +1550,7 @@ def test_disk_stream_scheme_worker_builds_meta_model(monkeypatch):
 
     model, tokenizer, disk_index = FakeMetaModel(), object(), object()
     expected = (model, tokenizer, disk_index)
-    monkeypatch.setattr(disk_stream_util, "build_meta_model", lambda model_name: expected)
+    monkeypatch.setattr(disk_stream_util, "build_meta_model", lambda model_name, trust_remote_code=False: expected)
 
     assert delta_loss._load_disk_stream_scheme_worker_model("local-model") == expected
 
@@ -1042,9 +1571,13 @@ def test_disk_stream_scheme_worker_applies_model_replacements(monkeypatch):
     disk_index = object()
     calls = []
 
-    monkeypatch.setattr(disk_stream_util, "build_meta_model", lambda model_name: (model, tokenizer, disk_index))
+    monkeypatch.setattr(
+        disk_stream_util,
+        "build_meta_model",
+        lambda model_name, trust_remote_code=False: (model, tokenizer, disk_index),
+    )
 
-    def fake_update_module(input_model, formats, cleanup_original):
+    def fake_update_module(input_model, formats, cleanup_original, trust_remote_code=False):
         calls.append(("update", input_model, formats, cleanup_original))
         return updated_model
 
@@ -1262,6 +1795,72 @@ class TestScoreAnchorWeightScoring:
         assert wrapper._score_qdq_cpu is not None
         _clear_wrapper_score_caches(block)
         assert wrapper._score_qdq_cpu is None
+
+    def test_ggufk_wrappers_are_lazy_and_do_not_register_qdq_w_buffer(self, monkeypatch):
+        """GGUF-K wrappers must not eagerly allocate a full-model ``qdq_w`` buffer in
+        __init__ (which caused >150 GB host RAM growth and crashed on meta tensors)."""
+        import torch.nn as nn
+
+        from auto_round.auto_scheme.delta_loss import (
+            AutoSchemeWrapperLinearForGGUFK,
+            AutoSchemeWrapperLinearForGGUFKImatrix,
+        )
+
+        def _make_gguf_linear(with_imatrix=False):
+            layer = nn.Linear(32, 16, bias=False)
+            layer.bits = 4
+            layer.group_size = 32
+            layer.sym = True
+            layer.data_type = "int"
+            layer.act_bits = 16
+            layer.act_group_size = 128
+            layer.act_sym = True
+            layer.act_data_type = "fp"
+            layer.act_dynamic = True
+            layer.super_bits = 6
+            layer.super_group_size = 8
+            layer.scale_dtype = torch.float32
+            if with_imatrix:
+                layer.imatrix = torch.ones(32)
+            return layer
+
+        w_plain = AutoSchemeWrapperLinearForGGUFK(
+            _make_gguf_linear(False),
+            device="cpu",
+            enable_minmax_tuning=False,
+            enable_norm_bias_tuning=False,
+            enable_round_tuning=False,
+            need_weight_grad=True,
+            enable_torch_compile=False,
+        )
+        assert not hasattr(w_plain, "qdq_w")
+        assert w_plain._custom_score_forward is True
+        assert w_plain._score_qdq_cpu is None
+
+        layer_imat = _make_gguf_linear(True)
+        w_imat = AutoSchemeWrapperLinearForGGUFKImatrix(
+            layer_imat,
+            device="cpu",
+            enable_minmax_tuning=False,
+            enable_norm_bias_tuning=False,
+            enable_round_tuning=False,
+            need_weight_grad=True,
+            enable_torch_compile=False,
+        )
+        assert not hasattr(w_imat, "qdq_w")
+        assert w_imat._custom_score_forward is True
+        assert w_imat._score_qdq_cpu is None
+
+        # Verify lazy _compute_qdq_weight + _ScoreLinear accumulates weight_score and clears cache
+        monkeypatch.setattr(w_imat, "_init_scale", lambda dev: layer_imat.weight.detach().to(dev) * 0.5)
+        w_imat.grad_mode = True
+        x = torch.randn(2, 32, requires_grad=True)
+        out = w_imat(x)
+        out.sum().backward()
+        assert w_imat.weight_score > 0.0
+        assert w_imat._score_qdq_cpu is not None
+        _clear_wrapper_score_caches(nn.Sequential(w_imat))
+        assert w_imat._score_qdq_cpu is None
 
 
 class TestOomCensus:
@@ -1616,3 +2215,47 @@ def test_w8_asym_allowance_derived_at_generation_time():
         __import__("auto_round.auto_scheme.delta_loss", fromlist=["gen_layer_config"]).gen_layer_config
     )
     assert "export_format" in gen_sig.parameters
+
+
+def test_autoscheme_no_warning_on_bf16_plus_int(caplog, monkeypatch, tiny_opt_model_path, tmp_path):
+    """BF16 + integer schemes should not emit the mixed data_type warning."""
+    import logging
+
+    from auto_round.logger import logger
+
+    calibration_dataset = _make_local_calibration_dataset(tmp_path)
+    scheme = AutoScheme(avg_bits=5, options=("W4A16", "BF16"), nsamples=1)
+    ar = AutoRound(
+        model=tiny_opt_model_path,
+        scheme=scheme,
+        iters=0,
+        nsamples=1,
+        seqlen=8,
+        dataset=calibration_dataset,
+    )
+    with caplog.at_level(logging.WARNING, logger="auto_round"):
+        ar.quantize()
+    assert not any("mixed data_types" in record.message for record in caplog.records)
+
+
+def test_autoscheme_warning_on_mixed_non_fp(caplog, monkeypatch, tiny_opt_model_path, tmp_path):
+    """Multiple non-fp quantized data types should still warn."""
+    import logging
+
+    calibration_dataset = _make_local_calibration_dataset(tmp_path)
+    # Use options that map to different non-fp data types if possible; fallback to known mixed
+    scheme = AutoScheme(avg_bits=4, options=("W4A16", "MXFP4"), nsamples=1)
+    ar = AutoRound(
+        model=tiny_opt_model_path,
+        scheme=scheme,
+        iters=0,
+        nsamples=1,
+        seqlen=8,
+        dataset=calibration_dataset,
+    )
+    with caplog.at_level(logging.WARNING, logger="auto_round"):
+        try:
+            ar.quantize()
+        except Exception:
+            pass  # Some combos may not be fully supported in tiny model; we care about the warning
+    assert any("mixed data_types" in record.message for record in caplog.records)

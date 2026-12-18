@@ -22,14 +22,16 @@ if TYPE_CHECKING:
     AR_LOG_LEVEL: str = "INFO"
     AR_USE_MODELSCOPE: bool = "False"
     AR_MODEL_FREE_SHARD_PARALLELISM: int | None = None
-    AUTO_ROUND_CACHE: str | None = None
-    AUTO_ROUND_GGUF_AUTO_UPDATE: bool = False
+    AR_CACHE: str | None = None
+    AR_GGUF_AUTO_UPDATE: bool = False
     AR_DISABLE_GGUF_MTP_EXPORT: bool = False
     LLAMA_CPP_ROOT: str | None = None
     AR_AUTO_SCHEME_NSAMPLES: int | None = None
     AR_AUTO_SCHEME_BATCH_SIZE: int | None = None
     AR_AUTO_SCHEME_CACHE: str | None = None
     AR_AUTO_SCHEME_NO_SERIAL_FALLBACK: bool = False
+    AR_AUTO_SCHEME_LOSS: str = "ce"
+    AR_AUTO_SCHEME_TOPK: int = 128
     AR_ENABLE_AUTO_SCHEME_PARALLEL: bool = True
     AR_NVFP4_E5M3_CACHE_HP_WEIGHT: bool = False
     AR_DISK_STREAM_MODEL: bool = False
@@ -38,7 +40,9 @@ if TYPE_CHECKING:
     AR_FORCE_MOE_ROUTING_ALL_EXPERTS: bool = False
     AR_QUANTIZE_BAGEL_MOE_GEN: bool = False
     AR_NVFP4_FUSED_LAYER_GLOBAL_SCALE: bool = True
+    AR_NVFP_ACT_AMAX_ALPHA: float = 1.0
     AR_ALLOW_W8_ASYM: bool = False
+    AR_DISABLE_DEFAULT_SHARED_LAYERS: bool = False
     AR_CALIB_DATA_MULTIPLIER: int = 100
     AR_DISABLE_BATCHED_SEARCH: bool = False
     AR_PERF_COUNTERS: bool = False
@@ -73,6 +77,14 @@ def _get_non_negative_int_env(name: str, default: int) -> int:
         raise ValueError(f"{name} must be a non-negative integer, got {raw!r}") from exc
     if value < 0:
         raise ValueError(f"{name} must be a non-negative integer, got {raw!r}")
+    return value
+
+
+def _get_choice_env(name: str, default: str, choices: tuple[str, ...]) -> str:
+    """Read a case-insensitive env var restricted to ``choices``."""
+    value = os.getenv(name, default).strip().lower()
+    if value not in choices:
+        raise ValueError(f"{name} must be one of {choices}, got {value!r}")
     return value
 
 
@@ -136,9 +148,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # not exceed dynamo's default limit (8) and fall back to eager.
     "AR_DYNAMO_CACHE_SIZE_LIMIT": lambda: int(os.getenv("AR_DYNAMO_CACHE_SIZE_LIMIT", "16")),
     "AR_MODEL_FREE_SHARD_PARALLELISM": lambda: _get_optional_positive_int_env("AR_MODEL_FREE_SHARD_PARALLELISM"),
-    "AUTO_ROUND_CACHE": lambda: os.getenv("AUTO_ROUND_CACHE", None),
-    "AUTO_ROUND_GGUF_AUTO_UPDATE": lambda: os.getenv("AUTO_ROUND_GGUF_AUTO_UPDATE", "0").lower()
-    in ("1", "true", "yes", "on"),
+    "AR_CACHE": lambda: os.getenv("AR_CACHE", None),
+    "AR_GGUF_AUTO_UPDATE": lambda: os.getenv("AR_GGUF_AUTO_UPDATE", "0").lower() in ("1", "true", "yes", "on"),
     "AR_DISABLE_GGUF_MTP_EXPORT": lambda: os.getenv("AR_DISABLE_GGUF_MTP_EXPORT", "0").lower()
     in ("1", "true", "yes", "on"),
     "LLAMA_CPP_ROOT": lambda: os.getenv("LLAMA_CPP_ROOT", None),
@@ -157,6 +168,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Stores persistent AutoScheme scoring results independently from AR_WORK_SPACE,
     # whose contents are temporary working data and may be cleaned after a run.
     "AR_AUTO_SCHEME_CACHE": lambda: os.getenv("AR_AUTO_SCHEME_CACHE", None),
+    # Selects the objective used for AutoScheme scoring. KL modes distill from
+    # the same model's unquantized logits.
+    "AR_AUTO_SCHEME_LOSS": lambda: _get_choice_env("AR_AUTO_SCHEME_LOSS", "ce", ("ce", "reverse_kl", "topk_kl")),
+    "AR_AUTO_SCHEME_TOPK": lambda: _get_optional_positive_int_env("AR_AUTO_SCHEME_TOPK") or 128,
     "AR_AUTO_SCHEME_NO_SERIAL_FALLBACK": lambda: os.getenv("AR_AUTO_SCHEME_NO_SERIAL_FALLBACK", "0").lower()
     in ("1", "true", "yes"),
     # Enables AutoScheme to score schemes in parallel. Enabled by default;
@@ -255,7 +270,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # weight global scale. Disable only for runtimes without that requirement.
     "AR_NVFP4_FUSED_LAYER_GLOBAL_SCALE": lambda: os.getenv("AR_NVFP4_FUSED_LAYER_GLOBAL_SCALE", "1").lower()
     not in ("0", "false", "no", "off"),
+    # Multiplier applied to the collected NVFP activation amax.
+    "AR_NVFP_ACT_AMAX_ALPHA": lambda: _get_optional_positive_float_env("AR_NVFP_ACT_AMAX_ALPHA") or 1.0,
     "AR_ALLOW_W8_ASYM": lambda: os.getenv("AR_ALLOW_W8_ASYM", "0").lower() in ("1", "true", "yes"),
+    # AutoScheme shares one quantization scheme across vLLM-fused projections
+    # (q/k/v, MLA q_a/kv_a, gate/up) by default, because a fused serving kernel
+    # can only apply a single scheme. Set to opt out globally.
+    "AR_DISABLE_DEFAULT_SHARED_LAYERS": lambda: os.getenv("AR_DISABLE_DEFAULT_SHARED_LAYERS", "0").lower()
+    in ("1", "true", "yes"),
     # Debug helper: when set to a positive integer N, models are loaded with only
     # the first N decoder layers (config.num_hidden_layers is truncated to N before
     # the weights are instantiated). This makes it possible to isolate and debug

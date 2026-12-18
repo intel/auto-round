@@ -11,14 +11,16 @@ from transformers import AutoModelForCausalLM, AutoRoundConfig, AutoTokenizer
 
 from auto_round import AutoRound
 from auto_round.compressors.config_resolution import ResolvedScheme
-from auto_round.export.export_to_autogptq import export as autogptq_export
-from auto_round.export.export_to_autoround import export as autoround_export
-from auto_round.export.export_to_autoround import export_to_fp8 as autoround_fp8_export
-from auto_round.export.export_to_awq import export as awq_export
 from auto_round.export.formats import resolve_formats
+from auto_round.export.formats.autoround import fp8 as autoround_fp8_export
+from auto_round.export.formats.autoround import integer as autoround_export
+from auto_round.export.formats.awq import packing as awq_export
+from auto_round.export.formats.gptq import packing as autogptq_export
 
 
-@pytest.mark.parametrize("data_type", ["fp", "block_fp8", "fp8"])
+@pytest.mark.parametrize(
+    "data_type", ["fp", "fp8", "fp8_sym", "fp8_e4m3", "block_fp8", "block_fp8_sym", "block_fp8_e4m3"]
+)
 def test_int_backend_packs_fp8_block_override(data_type, monkeypatch):
     fp8_dtype = getattr(torch, "float8_e4m3fn", None)
     if fp8_dtype is None:
@@ -69,6 +71,7 @@ def test_fp8_override_pack_phase_accounting(monkeypatch, packing_fails):
     model = torch.nn.Sequential(torch.nn.Linear(128, 128, bias=False))
     model[0].data_type = "fp"
     model[0].bits = 8
+    model[0].group_size = (128, 128)
     phases = dict.fromkeys(autoround_export.PACK_PHASES, 0)
     monkeypatch.setattr(autoround_export, "PACK_PHASES", phases)
     ticks = iter([0.0, 1.0, 2.0, 3.0])
@@ -89,20 +92,27 @@ def test_fp8_override_pack_phase_accounting(monkeypatch, packing_fails):
     assert phases["pack"] == 1.0
 
 
-@pytest.mark.parametrize("mixed", [False, True])
-def test_autoround_fp8_override_packing_metadata(monkeypatch, mixed):
+@pytest.mark.parametrize(
+    "data_type", [None, "fp", "fp8", "fp8_sym", "fp8_e4m3", "block_fp8", "block_fp8_sym", "block_fp8_e4m3"]
+)
+@pytest.mark.parametrize("config_source", ["exact", "exact_and_regex", "regex"])
+def test_autoround_fp8_override_packing_metadata(monkeypatch, data_type, config_source):
     model = torch.nn.Sequential(*(torch.nn.Linear(128, 128, bias=False) for _ in range(3)))
     model.config = SimpleNamespace()
     default_scheme = {"bits": 4, "group_size": 128, "sym": True, "data_type": "int", "act_bits": 16}
     layer_config = {str(i): {**default_scheme, "in_blocks": True} for i in range(3)}
     layer_config["1"]["bits"] = 8  # An integer override must not acquire FP8 packing metadata.
-    if mixed:
-        layer_config["0"].update(bits=8, group_size=(128, 128), data_type="fp", act_bits=8)
+    if data_type is not None:
+        layer_config["0"].update(bits=8, group_size=(128, 128), data_type=data_type, act_bits=8)
     serialization = {**default_scheme, "regex_config": None}
+    if config_source != "exact" and data_type is not None:
+        serialization["regex_config"] = {"0": dict(layer_config["0"])}
+        if config_source == "regex":
+            layer_config["0"] = {**default_scheme, "in_blocks": True}
     # Isolate serialization from kernel dispatch; real FP8 packing is tested above.
-    monkeypatch.setattr(autoround_export, "pack_layer", lambda *args: None)
+    monkeypatch.setattr(autoround_export, "pack_layer", lambda *args, **kwargs: None)
 
-    saved = autoround_export.save_quantized_as_autoround(
+    saved = autoround_export.save_checkpoint(
         output_dir=None,
         model=model,
         layer_config=layer_config,
@@ -113,14 +123,74 @@ def test_autoround_fp8_override_packing_metadata(monkeypatch, mixed):
     config = json.loads(json.dumps(saved.config.quantization_config))
     assert config["packing_format"] == "auto_round:auto_gptq"
     overrides = config["extra_config"]
-    if mixed:
-        assert overrides["0"]["packing_format"] == "auto_round:fp8"
-        assert overrides["0"]["bits"] == 8
-        assert overrides["0"]["data_type"] == "fp"
+    if data_type is not None:
+        fp8_config = overrides[".*0.*" if config_source == "regex" else "0"]
+        assert fp8_config["packing_format"] == "auto_round:fp8"
+        assert fp8_config["bits"] == 8
+        assert fp8_config["data_type"] == "fp"
+        for cfg in overrides.values():
+            assert cfg.get("data_type", "int") in ("int", "fp")
+            if cfg.get("data_type") == "fp":
+                assert cfg["packing_format"] == "auto_round:fp8"
     else:
         assert "0" not in overrides
     assert "packing_format" not in overrides["1"]
     assert "2" not in overrides
+    if data_type is not None and config_source != "regex":
+        assert layer_config["0"]["data_type"] == data_type
+
+
+@pytest.mark.parametrize("config_source", ["pack", "save", "regex"])
+@pytest.mark.parametrize(
+    "data_type,group_size",
+    [
+        ("fp", -1),
+        ("fp", None),
+        ("fp8", 128),
+        ("fp", (128,)),
+        ("fp", (128, 128, 128)),
+        ("fp", (0, 128)),
+        ("fp", (128, -1)),
+        ("fp", (128.0, 128)),
+        ("fp", [128, 128]),
+        ("fp8_e5m2", (128, 128)),
+        ("block_fp8_e5m2", (128, 128)),
+        ("fp8_e4m3fnuz", (128, 128)),
+    ],
+)
+def test_int_backend_rejects_unsupported_fp8_overrides(monkeypatch, config_source, data_type, group_size):
+    model = torch.nn.Sequential(torch.nn.Linear(128, 128, bias=False))
+    default_scheme = {"bits": 4, "group_size": 128, "sym": True, "data_type": "int", "act_bits": 16}
+    cfg = {**default_scheme, "bits": 8, "data_type": data_type, "group_size": group_size, "in_blocks": True}
+    for key, value in cfg.items():
+        if key == "group_size" and value is None:
+            continue
+        setattr(model[0], key, value)
+
+    def reject_packer(*args, **kwargs):
+        pytest.fail("Unsupported FP8 overrides must fail before packing")
+
+    monkeypatch.setattr(autoround_fp8_export, "pack_layer", reject_packer)
+    if config_source != "pack":
+        # Metadata must also be checked when weights have already been offloaded.
+        model.to("meta")
+        monkeypatch.setattr(autoround_export, "pack_layer", reject_packer)
+        layer_config = {"0": cfg}
+        serialization = {**default_scheme, "regex_config": None}
+        if config_source == "regex":
+            layer_config = {"0": {**default_scheme, "in_blocks": True}}
+            serialization["regex_config"] = {"0": cfg}
+        with pytest.raises(ValueError, match="FP8 override.*0.*E4M3.*2-D"):
+            autoround_export.save_checkpoint(
+                output_dir=None,
+                model=model,
+                layer_config=layer_config,
+                serialization_dict=serialization,
+                backend="auto_round:auto_gptq",
+            )
+    else:
+        with pytest.raises(ValueError, match="FP8 override.*0.*E4M3.*2-D"):
+            autoround_export.pack_layer("0", model, "auto_round:auto_gptq", device="cpu")
 
 
 def _get_folder_size(path: str) -> float:
@@ -530,7 +600,7 @@ class TestAutoRound:
         quantized_model_path = self.save_dir
         compressed_model, _ = autoround.quantize_and_save(output_dir=quantized_model_path, format="auto_awq")
         lm_head = compressed_model.lm_head
-        from auto_round.export.export_to_awq.utils import WQLinear_GEMM
+        from auto_round.export.formats.awq.utils import WQLinear_GEMM
 
         assert isinstance(lm_head, WQLinear_GEMM), "Illegal AWQ quantization for lm_head layer"
 
@@ -897,7 +967,7 @@ def test_save_model_writes_diffusers_config(tmp_path):
     """A diffusers config is a FrozenDict with no save_pretrained; the export must still write it."""
     diffusers = pytest.importorskip("diffusers")
 
-    from auto_round.export.utils import save_model
+    from auto_round.export.common.serialization import save_model
 
     model = diffusers.SD3Transformer2DModel(
         sample_size=8,
@@ -925,7 +995,7 @@ def test_save_model_writes_diffusers_config(tmp_path):
 
 def test_awq_gemm_kernel_supported():
     """AWQ GEMM kernel divisibility contract (IC/OC % group_size, OC % 64)."""
-    from auto_round.export.export_to_awq.utils import awq_gemm_kernel_supported
+    from auto_round.export.formats.awq.utils import awq_gemm_kernel_supported
 
     # Canonical servable shapes
     assert awq_gemm_kernel_supported(2048, 2048, 4, 128)
@@ -952,7 +1022,7 @@ def test_awq_format_excludes_unservable_layers():
 
     import torch.nn as nn
 
-    from auto_round.export.formats.backends.auto_awq import AutoAWQFormat
+    from auto_round.export.formats.awq.format import AutoAWQFormat
     from auto_round.schemes import preset_name_to_scheme
 
     class ToyModel(nn.Module):
@@ -993,7 +1063,7 @@ def test_awq_format_honors_explicit_layer_config():
 
     import torch.nn as nn
 
-    from auto_round.export.formats.backends.auto_awq import AutoAWQFormat
+    from auto_round.export.formats.awq.format import AutoAWQFormat
     from auto_round.schemes import preset_name_to_scheme
 
     class ToyModel(nn.Module):
@@ -1025,7 +1095,7 @@ def test_awq_pack_layer_skips_unservable_layer():
     """pack_layer must not AWQ-pack a layer whose shape the GEMM kernel cannot serve."""
     import torch.nn as nn
 
-    from auto_round.export.export_to_awq.export import pack_layer
+    from auto_round.export.formats.awq.packing import pack_layer
     from auto_round.utils import get_module
 
     class ToyModel(nn.Module):
@@ -1055,9 +1125,14 @@ def test_awq_export_lists_unservable_layers(tmp_path):
     Covers the split quantize() -> save_quantized(format="auto_awq") flow where
     the layer was already quantized before the format check ran.
     """
+    from types import SimpleNamespace
+
     import torch.nn as nn
 
-    from auto_round.export.export_to_awq.export import save_quantized_as_autoawq
+    from auto_round.compressors.config_resolution import resolve_scheme_value
+    from auto_round.export.formats.awq.format import AutoAWQFormat
+
+    fmt = AutoAWQFormat("auto_awq", resolve_scheme_value("W4A16", {}).value, SimpleNamespace(mllm=False))
     from auto_round.utils import get_module
 
     class ToyModel(nn.Module):
@@ -1083,7 +1158,7 @@ def test_awq_export_lists_unservable_layers(tmp_path):
     }
     serialization_dict = {"bits": 4, "group_size": 128, "sym": True}
 
-    save_quantized_as_autoawq(
+    fmt.save_quantized(
         str(tmp_path),
         model=model,
         layer_config=layer_config,
@@ -1102,10 +1177,15 @@ def test_awq_export_packs_user_forced_layer(tmp_path):
     """A layer_config entry the user explicitly set for quantization is honored:
     the unservable layer is packed anyway and does not land in
     modules_to_not_convert."""
+    from types import SimpleNamespace
+
     import torch.nn as nn
 
-    from auto_round.export.export_to_awq.export import save_quantized_as_autoawq
-    from auto_round.export.export_to_awq.utils import WQLinear_GEMM
+    from auto_round.compressors.config_resolution import resolve_scheme_value
+    from auto_round.export.formats.awq.format import AutoAWQFormat
+
+    fmt = AutoAWQFormat("auto_awq", resolve_scheme_value("W4A16", {}).value, SimpleNamespace(mllm=False))
+    from auto_round.export.formats.awq.utils import WQLinear_GEMM
     from auto_round.utils import get_module
 
     class ToyModel(nn.Module):
@@ -1132,7 +1212,7 @@ def test_awq_export_packs_user_forced_layer(tmp_path):
     }
     serialization_dict = {"bits": 4, "group_size": 128, "sym": True}
 
-    save_quantized_as_autoawq(
+    fmt.save_quantized(
         str(tmp_path),
         model=model,
         layer_config=layer_config,
@@ -1154,8 +1234,8 @@ def test_awq_unservable_lm_head_via_quant_lm_head_is_packed():
 
     from auto_round.compressors.config_resolution import ResolvedScheme
     from auto_round.compressors.layer_config_resolver import resolve_layer_config
-    from auto_round.export.export_to_awq.export import pack_layer
-    from auto_round.export.export_to_awq.utils import WQLinear_GEMM
+    from auto_round.export.formats.awq.packing import pack_layer
+    from auto_round.export.formats.awq.utils import WQLinear_GEMM
     from auto_round.schemes import preset_name_to_scheme
     from auto_round.utils import get_module
 
@@ -1236,8 +1316,8 @@ def test_awq_pack_layer_packs_user_forced_layer():
     apply_plan_to_model)."""
     import torch.nn as nn
 
-    from auto_round.export.export_to_awq.export import pack_layer
-    from auto_round.export.export_to_awq.utils import WQLinear_GEMM
+    from auto_round.export.formats.awq.packing import pack_layer
+    from auto_round.export.formats.awq.utils import WQLinear_GEMM
     from auto_round.utils import get_module
 
     class ToyModel(nn.Module):

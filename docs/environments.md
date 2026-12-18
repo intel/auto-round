@@ -40,6 +40,27 @@ export AR_ENABLE_COMPILE_PACKING=1
 export AR_NVFP4_FUSED_LAYER_GLOBAL_SCALE=0
 ```
 
+### AR_NVFP_ACT_AMAX_ALPHA
+- **Description**: Multiplier applied to the NVFP static activation amax when it is collected during calibration; the activation global scale is then derived directly from that amax (`global_scale = scale_max * FLOAT4_E2M1_MAX / amax`). A larger alpha lowers the global scale so that outliers stay representable in the block scales. Weight amax and the KV-cache amax are not affected.
+- **Default**: `1`
+- **Valid Values**: A positive finite float (for example `1.5`、`2`、`2.5`). Values such as `0`, negative numbers, `nan`, `inf`, `auto`, an empty value, or non-numeric strings raise `ValueError`.
+- **Usage**: Applies only to input/activation global scales; weight global scales are unchanged. Increasing alpha lowers the global scale and narrows the effective range available to the FP8 block scales. For the NVFP4 E4M3FN scale, alpha=2 lowers the maximum scale from 448 to about 224. Scale encodings above this limit remain representable, but that range is reserved for outliers and may waste capacity that could otherwise represent other scales. In NVFP4 quantization tests on DeepSeek-V3.2 MoE, alpha=2 significantly improved AIME25 accuracy, while at alpha=4 GPQA accuracy began to decline. For standard NVFP4, start with alpha=2 and validate against the target datasets; NVFP4_E5M3_GS uses the wider dynamic range of UE5M3 block scales, so larger values can be explored after validation.
+
+```bash
+export AR_NVFP_ACT_AMAX_ALPHA=1     # default
+export AR_NVFP_ACT_AMAX_ALPHA=2     # increase activation amax headroom
+```
+
+### AR_DISABLE_DEFAULT_SHARED_LAYERS
+- **Description**: Disables AutoScheme's default sharing of one quantization scheme across the projections vLLM/SGLang fuse at serving time (`q_proj`/`k_proj`/`v_proj`, MLA `q_a_proj`/`kv_a_proj_with_mqa`, `gate_proj`/`up_proj`). A fused kernel can only apply one scheme, so sharing is enabled by default. Equivalent to `AutoScheme(default_shared_layers=False)` and the CLI flag `--disable_default_shared_layers`.
+- **Default**: `False` (equivalent to `"0"`)
+- **Valid Values**: `"1"`, `"true"`, `"yes"` (case-insensitive) to disable the defaults; any other value keeps them.
+- **Usage**: Only disable when targeting a runtime that does not fuse these projections, or when you deliberately want per-projection schemes.
+
+```bash
+export AR_DISABLE_DEFAULT_SHARED_LAYERS=1
+```
+
 ### AR_USE_MODELSCOPE
 - **Description**: Controls whether to use ModelScope for model downloads
 - **Default**: `False`
@@ -68,6 +89,25 @@ export AR_QUANTIZE_BAGEL_MOE_GEN=1
 
 ```bash
 export AR_WORK_SPACE=/path/to/custom/workspace
+```
+
+### AR_CACHE
+- **Description**: Overrides the persistent cache root for diffusion calibration datasets and downloaded GGUF converters.
+- **Default**: Unset (`None`); datasets use `~/.cache/auto_round`, while GGUF converters use `~/.cache/auto-round`.
+- **Usage**: Dataset caches are stored under `$AR_CACHE/datasets`, and GGUF converters under `$AR_CACHE/gguf_conversion`. This does not change `AR_WORK_SPACE`.
+
+```bash
+export AR_CACHE=/path/to/cache
+```
+
+### AR_GGUF_AUTO_UPDATE
+- **Description**: Allows downloading a newer llama.cpp converter when the bundled converter does not support a model.
+- **Default**: `False` (equivalent to `"0"`)
+- **Valid Values**: `"1"`, `"true"`, `"yes"`, or `"on"` (case-insensitive) enable it; other values disable it.
+- **Usage**: Enable to allow automatic converter downloads; downloaded files use the GGUF converter cache.
+
+```bash
+export AR_GGUF_AUTO_UPDATE=1
 ```
 
 ### AR_DISABLE_OFFLOAD
@@ -200,6 +240,27 @@ export AR_AUTO_SCHEME_NSAMPLES=1  # set 1 for quick execution
 
 ```bash
 export AR_AUTO_SCHEME_BATCH_SIZE=1
+```
+
+### AR_AUTO_SCHEME_LOSS
+- **Description**: Selects the calibration objective used to score AutoScheme candidates. KL objectives use the unquantized model output as the teacher distribution. When at least two candidate schemes need scoring, teacher outputs are cached under `AR_WORK_SPACE` and shared across schemes (including parallel workers) so each batch's teacher forward runs once; the estimated disk usage is logged, and the cache is removed right after scoring. Full logits for `reverse_kl` take about `nsamples × seqlen × vocab_size × dtype_bytes` (e.g. 16 × 256 × 152k × 2 B ≈ 1.25 GB in BF16); `topk_kl` stores only top-K values and indices.
+- **Default**: `ce`
+- **Valid Values**: `ce`, `reverse_kl`, `topk_kl`
+- **Usage**: Set this to compare candidate schemes with reverse KL or teacher top-K KL instead of label cross-entropy.
+
+```bash
+export AR_AUTO_SCHEME_LOSS=reverse_kl
+```
+
+### AR_AUTO_SCHEME_TOPK
+- **Description**: Number of teacher-logit entries retained per token for the `topk_kl` AutoScheme objective. Teacher and student distributions are renormalized over the teacher's top-K indices.
+- **Default**: `128`
+- **Valid Values**: Any positive integer; values larger than the vocabulary size use the full vocabulary.
+- **Usage**: Set this when `AR_AUTO_SCHEME_LOSS=topk_kl`.
+
+```bash
+export AR_AUTO_SCHEME_LOSS=topk_kl
+export AR_AUTO_SCHEME_TOPK=128
 ```
 
 ### AR_AUTO_SCHEME_SEQLEN

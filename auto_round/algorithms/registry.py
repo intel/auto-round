@@ -9,10 +9,15 @@ import importlib.util
 import pkgutil
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
 if TYPE_CHECKING:
     from auto_round.algorithms.base import BaseAlgorithm
+    from auto_round.algorithms.quantization.base import BaseQuantizer
+    from auto_round.algorithms.transforms.base import BasePreprocessor
+
+_QuantizerT = TypeVar("_QuantizerT", bound="BaseQuantizer")
+_PreprocessorT = TypeVar("_PreprocessorT", bound="BasePreprocessor")
 
 
 @dataclass
@@ -22,6 +27,7 @@ class AlgRegistryEntry:
     config_factory: Callable[[], object] | None = None
     summary: str = ""
     alias_factories: dict[str, Callable[[], object]] = field(default_factory=dict)
+    hidden: bool = False
 
 
 _ALG_REGISTRY: dict[str, AlgRegistryEntry] = {}
@@ -39,10 +45,12 @@ def _ensure_builtin_algorithms_registered() -> None:
     # imports ordered preserves the help output and default algorithm order.
     for module_name in (
         "auto_round.algorithms.quantization.rtn.config",
+        "auto_round.algorithms.quantization.rrq.config",
         "auto_round.algorithms.quantization.sign_round.config",
         "auto_round.algorithms.quantization.qad.config",
         "auto_round.algorithms.quantization.qat.config",
         "auto_round.algorithms.transforms.awq.config",
+        "auto_round.algorithms.transforms.teq.config",
         "auto_round.algorithms.transforms.svdquant.config",
         "auto_round.algorithms.transforms.hadamard.config",
         "auto_round.algorithms.transforms.spinquant.preprocessor",
@@ -67,12 +75,14 @@ def _ensure_pipeline_members_registered() -> None:
         return
     for module_name in (
         "auto_round.algorithms.quantization.rtn.quantizer",
+        "auto_round.algorithms.quantization.rrq.quantizer",
         "auto_round.algorithms.quantization.sign_round.quantizer",
         "auto_round.algorithms.quantization.sign_roundv2.quantizer",
         "auto_round.algorithms.quantization.qad.quantizer",
         "auto_round.algorithms.quantization.qat.quantizer",
         "auto_round.algorithms.quantization.adam_round.adam",
         "auto_round.algorithms.transforms.awq.base",
+        "auto_round.algorithms.transforms.teq.base",
         "auto_round.algorithms.transforms.svdquant.apply",
     ):
         importlib.import_module(module_name)
@@ -86,7 +96,30 @@ def register_algorithm(
     config_factory: Callable[[], object] | None = None,
     summary: str = "",
     alias_factories: dict[str, Callable[[], object]] | None = None,
+    hidden: bool = False,
 ) -> None:
+    """Register (or merge into) a named algorithm in the global registry.
+
+    Can be called multiple times for the same name to merge attributes
+    (e.g. register the core behaviour, then later attach aliases that carry
+    their own factories).  Call at module-import time in the algorithm's
+    package ``__init__.py``.
+
+    Args:
+        name: Canonical algorithm name (e.g. ``"rrq"``).
+        aliases: Extra names that should resolve to this algorithm
+            (e.g. ``("rrq2",)``).  Combined with any aliases the canonical
+            entry already has.
+        config_factory: Zero-arg callable that returns an ``AlgorithmConfig``
+            instance.  Used when the canonical ``name`` is resolved.
+        summary: One-line description shown by ``--list_algs``.
+        alias_factories: Mapping of alias -> zero-arg callable for aliases
+            whose behaviour differs from the canonical name (e.g.
+            ``"rrq2"`` producing a 7-bit / 4-plane variant with a different
+            ``num_residual_planes`` default).
+        hidden: If True the algorithm is hidden from the ``--list_algs``
+            table but still usable via ``--algs``.
+    """
     key = name.strip().lower()
     entry = _ALG_REGISTRY.get(key)
     if entry is None:
@@ -103,6 +136,8 @@ def register_algorithm(
     if alias_factories:
         entry.alias_factories.update({k.strip().lower(): v for k, v in alias_factories.items()})
     entry.aliases = merged_aliases
+    if hidden:
+        entry.hidden = True
 
     _ALIAS_TO_NAME[key] = key
     for alias in merged_aliases:
@@ -180,10 +215,62 @@ def list_registered_algorithms() -> list[str]:
     return sorted(_ALIAS_TO_NAME.keys())
 
 
-def register_pipeline_member(config_cls: type):
+def register_algorithm_impl(config_cls: type):
+    """Register a runtime algorithm implementation for a configuration class."""
+
     def _decorator(member_cls: type[BaseAlgorithm]) -> type[BaseAlgorithm]:
         _CONFIG_IMPL_REGISTRY[config_cls] = member_cls
         return member_cls
+
+    return _decorator
+
+
+# Keep existing extension imports working; new implementations use the clearer name.
+register_pipeline_member = register_algorithm_impl
+
+
+def register_preprocessor(config_cls: type) -> Callable[[type[_PreprocessorT]], type[_PreprocessorT]]:
+    """Register a BasePreprocessor using the shared, legacy-compatible implementation registry.
+
+    This names the runtime role without changing config resolution, ordering,
+    or the registration API used by existing pipeline extensions.
+    """
+
+    def _decorator(preprocessor_cls: type[_PreprocessorT]) -> type[_PreprocessorT]:
+        from auto_round.algorithms.transforms.base import BasePreprocessor
+
+        if not issubclass(preprocessor_cls, BasePreprocessor):
+            raise TypeError("register_preprocessor requires a BasePreprocessor subclass")
+        register_algorithm_impl(config_cls)(preprocessor_cls)
+        return preprocessor_cls
+
+    return _decorator
+
+
+def register_quantizer(config_cls: type) -> Callable[[type[_QuantizerT]], type[_QuantizerT]]:
+    """Register a quantizer implementation for a configuration class.
+
+    Unlike ``register_algorithm`` (names, aliases and config factories), this
+    decorator maps a config class to its runtime quantizer. Preprocessors use
+    ``register_preprocessor``; both delegate to ``register_algorithm_impl``.
+
+    Args:
+        config_cls: Configuration class handled by the quantizer.
+
+    Returns:
+        A decorator that registers and returns the original quantizer class.
+
+    Raises:
+        TypeError: The decorated class does not inherit from BaseQuantizer.
+    """
+
+    def _decorator(quantizer_cls: type[_QuantizerT]) -> type[_QuantizerT]:
+        from auto_round.algorithms.quantization.base import BaseQuantizer
+
+        if not issubclass(quantizer_cls, BaseQuantizer):
+            raise TypeError("register_quantizer requires a BaseQuantizer subclass")
+        register_algorithm_impl(config_cls)(quantizer_cls)
+        return quantizer_cls
 
     return _decorator
 
@@ -217,10 +304,7 @@ def coerce_config_class(config: object, target_cls: type) -> object:
     if type(config) is target_cls:
         return config
     new_config = copy.copy(config)
-    if hasattr(config, "scheme") and getattr(config, "scheme", None) is not None:
-        new_config.scheme = config.scheme.copy()
-    if hasattr(config, "_user_set_scheme_fields"):
-        new_config._user_set_scheme_fields = set(getattr(config, "_user_set_scheme_fields", set()))
+
     new_config.__class__ = target_cls
     return new_config
 

@@ -10,7 +10,7 @@
 <h3>训练后量化的效率，量化感知训练的精度</h3>
 
 [![python](https://img.shields.io/badge/python-3.11%2B-blue)](https://github.com/intel/auto-round)
-[![version](https://img.shields.io/badge/release-0.16.1-green)](https://github.com/intel/auto-round/releases)
+[![version](https://img.shields.io/badge/release-0.17.0-green)](https://github.com/intel/auto-round/releases)
 [![nightly](https://img.shields.io/badge/pypi-nightly-green)](https://pypi.org/project/auto-round-nightly)
 [![license](https://img.shields.io/badge/license-Apache%202-9C27B0)](https://github.com/intel/auto-round/blob/main/LICENSE)
 <a href="https://huggingface.co/Intel">
@@ -32,6 +32,7 @@
 
 [用户指南](./docs/step_by_step_CN.md) | [User Guide](./docs/step_by_step.md)&nbsp;&nbsp; 
 
+
 ---
 <div align="left">
 
@@ -49,7 +50,13 @@ AutoRound 旨在以合理的量化成本在低比特场景下实现出色的精�
 
 ## 🆕 最新进展
 
+* [WIP] [2026/12] 我们发现，**量化感知蒸馏（QAD）**可以恢复量化后损失的复杂推理和代码任务精度。在 Qwen3-8B W2A16G64 上，使用相同的 Pile-10k 校准数据，在 AutoRound V2 之后加入 QAD，MATH-500 平均精度由 **25.00% 提升至 52.13%**。使用**代码/数学校准数据**后，V2 + QAD 平均精度达到 **MATH-500 86.10%**、**HumanEval+ 75.31%**。详见[完整结果和命令](./docs/qad_acc_CN.md)。
+
 * [WIP] 对于 4 bit 及以上的量化，我们目前建议采用 75% UltraChat + 25% OpenCode 的混合数据集，以提升模型的推理能力和 Agentic 任务能力。使用默认配置 nsamples=128 时，请指定 --dataset "HuggingFaceH4/ultrachat_200k:num=96,nvidia/OpenCodeInstruct:num=32"。详情请参阅校准数据集[文档](./docs/calibration_acc.md)。待评测全部完成后，我们将更新默认校准数据集。
+
+* [2026/11] 权重量化精度为 4 bit 及以上时，如果未指定 `dataset`，LLM 及仅量化文本模块的 MLLM（`quant_nontext_module=False`）现默认使用 75% UltraChat + 25% OpenCode。UltraChat 使用模型的 chat template；没有可用模板时回退到 `NeelNanda/pile-10k`。W2/W3 和完整多模态量化保留原默认方案；代码模型保留专用校准方案。对于 4 bit 及以上的量化，我们建议采用该混合方案，以提升模型的推理能力和 Agentic 任务能力。如需显式指定，请使用 `--dataset "HuggingFaceH4/ultrachat_200k:apply_chat_template=true:ratio=0.75,nvidia/OpenCodeInstruct:ratio=0.25"`，样本数会随 `nsamples` 自动按比例缩放。详情请参阅校准数据集[文档](./docs/calibration_acc.md)。
+  
+* [2026/11] 我们实验性地支持**递归残差量化（RRQ）**。单个 checkpoint 即可在加载时选择 2/4/6/8-bit（以及逐层混合精度），无需重新量化：[*论文*](https://arxiv.org/abs/2608.04048)。注意：该功能仍处于实验阶段，尚不支持生产级部署场景。
 
 * [2026/10] 我们现在展示：**W2A16** 的精度会随着调优成本的增加而稳步提升。详细精度数据见 [W2A16 精度数据](./docs/alg_202508.md)。
 
@@ -68,8 +75,6 @@ AutoRound 旨在以合理的量化成本在低比特场景下实现出色的精�
 * [2026/06] AutoScheme对gguf格式优化，精度有所提升。具体结果请参考[文档](docs/auto_scheme_acc.md)。不过这些精度提升是以更高的调优时间和计算开销为代价的。
 
 * [2026/06] **vLLM-Omni** 现已完全集成 AutoRound: [*vLLM 博客*](https://vllm.ai/blog/2026-06-02-vllm-omni-autoround)
-
-* [2026/05] 我们提供**免费**的硬件资源进行模型量化。更多详情请访问 [Intel Low Bit Open LLM Leaderboard](https://huggingface.co/spaces/Intel/low_bit_open_llm_leaderboard)。
 
 * [2026/05] 现已支持**免模型架构量化**模式, `auto-round-rtn` 现在会默认启用免模型方式: [文档](https://github.com/intel/auto-round/blob/main/docs/step_by_step_CN.md#%E5%85%8D%E6%A8%A1%E5%9E%8B%E6%9E%B6%E6%9E%84%E9%87%8F%E5%8C%96%E6%A8%A1%E5%BC%8F).
 
@@ -118,6 +123,8 @@ AutoRound 旨在以合理的量化成本在低比特场景下实现出色的精�
 ✅ **支持十余种 VLM 模型**  已支持十余种视觉语言模型，让用户有“开盖即食”般的量化体验。详见：[示例模型](https://huggingface.co/collections/OPEA/vlms-autoround-675bc712fdd6a55ebaf11bfa)，[支持矩阵](https://github.com/intel/auto-round/tree/main/auto_round/compressors/mllm#vlm-support-matrix)
 
 ✅ **多种量化方案可选**  提供 `auto-round-best`​、`auto-round`​、`auto-round-light`​、`auto-round-opt-rtn`（优化版 RTN）以及 `auto-round-rtn`（原始 RTN，最快基线）等多种预设方案，能够满足多样化需求。详见：[量化方案](https://github.com/intel/auto-round/blob/main/docs/step_by_step.md#recipe-recommendation)
+
+Python 可通过 `AutoRound(..., recipe="auto-round-best")` 使用同一方案，CLI 可使用 `--recipe auto-round-best`。不传 recipe 默认选择 `auto-round`，已有命令保留为快捷入口。详见[内置 Recipe 与覆盖规则](./docs/recipes_CN.md)。
 
 ✅ **实用额外特性** 支持[多 GPU 量化](https://github.com/intel/auto-round/blob/main/docs/step_by_step.md#devicemulti-gpu-setting-in-quantization)和[多标定数据集](https://github.com/intel/auto-round/blob/main/docs/step_by_step.md#default-dataset)，并兼容[十余种推理后端](https://github.com/intel/auto-round/blob/main/docs/step_by_step.md#specify-inference-backend)。
 
@@ -281,10 +288,21 @@ ar.quantize_and_save(output_dir="./qmodel", format="auto_round")
 
 ##### 标定数据集
 
-- ​**​`dataset`​**​（str | list | tuple | DataLoader）：量化中用于校准的数据集（默认 `"NeelNanda/pile-10k"`​）。支持本地 JSON 文件和数据集组合使用，如 `"./tmp.json,NeelNanda/pile-10k:train,mbpp:train+validation+test"`。
-- I2V 标定默认使用与 COCO2014 caption 配对的真实图片。采样前会关联 COCO 官方元数据，仅保留知识共享署名 2.0（CC BY 2.0，license ID 4）图片；筛选后的清单会保留许可证和 Flickr 来源 URL。清单和选中的图片均缓存在 `~/.cache/auto_round/datasets/coco2014`；设置 `AUTO_ROUND_CACHE` 后则缓存在 `$AUTO_ROUND_CACHE/datasets/coco2014`。T2V 仍只在内存中解析 caption 清单，不使用该缓存。也可使用包含 `id`、`caption` 和 `image` 列的本地 TSV；`image` 支持绝对路径或相对于 TSV 的路径。
+- ​**​`dataset`​**​（str | list | tuple | DataLoader）：量化中用于校准的数据集。权重量化精度为 4 bit 及以上时，如果未指定此参数，LLM 及仅量化文本模块的 MLLM（`quant_nontext_module=False`）默认使用 75% UltraChat（应用模型的 chat template）+ 25% OpenCode；没有可用模板时回退到 `"NeelNanda/pile-10k"`。W2/W3 和完整多模态量化保留原默认方案；代码模型保留专用校准方案。显式指定的数据集不会被覆盖。支持本地 JSON 文件和数据集组合使用，如 `"./tmp.json,NeelNanda/pile-10k:train,mbpp:train+validation+test"`。
+- I2V 标定默认使用与 COCO2014 caption 配对的真实图片。采样前会关联 COCO 官方元数据，仅保留知识共享署名 2.0（CC BY 2.0，license ID 4）图片；筛选后的清单会保留许可证和 Flickr 来源 URL。清单和选中的图片均缓存在 `~/.cache/auto_round/datasets/coco2014`；设置 `AR_CACHE` 后则缓存在 `$AR_CACHE/datasets/coco2014`。T2V 仍只在内存中解析 caption 清单，不使用该缓存。也可使用包含 `id`、`caption` 和 `image` 列的本地 TSV；`image` 支持绝对路径或相对于 TSV 的路径。
 - ​**​`nsamples`​**​（int）：校准时使用的样本数（默认 `128`）。
 - ​**​`seqlen`​**​（int）：每条样本在校准时使用 token 的序列长度（默认 `2048`）。
+
+按比例采样支持两个或更多校准数据集，例如：
+
+```bash
+--dataset 'HuggingFaceH4/ultrachat_200k:apply_chat_template=true:ratio=0.75,nvidia/OpenCodeInstruct:ratio=0.25'
+```
+
+每个数据集都必须指定 `ratio`，取值在 0 到 1 之间，总和与 1 的绝对误差须小于 `1e-3`，不能与 `num` 混用。通过校验的比例会先归一化，再用于分配样本。
+样本数随 `nsamples` 缩放：128 个样本对应 96/32。数量不能整除时，采用最大余数法分配，保持总数不变。
+比例针对有效校准序列数，而非 token 数；过滤后样本不足会报错。
+Python 的 `dataset` 参数同样支持上述字符串，或使用设置了 `ratio` 的 `CalibDataset` 对象列表。
 
 ##### 设备 / 速度配置
 
@@ -325,7 +343,7 @@ layer_config = {"lm_head": "GGUF:Q6_K"}
 # 对于非 GGUF 方案，将 iters 改为 200
 ar = AutoRound(
     model=model_name,
-    schemes=("GGUF:Q2_K_S", "GGUF:Q4_K_S"),
+    scheme=("GGUF:Q2_K_S", "GGUF:Q4_K_S"),
     bits=3.0,
     ignore_scale_zp_bits=True,
     layer_config=layer_config,
@@ -342,7 +360,8 @@ ar.quantize_and_save()
 - ​**​`bits`​**​  **(float)** ：传入 `schemes` 时，为整个模型的目标平均 bits（平均 bits 的计算仅包含被量化的层）。未提供 `schemes` 时，`bits` 为普通权重量化位宽，必须为整数。
 - ​**​`schemes`​**​  **(str | list[str] | list[QuantizationScheme])** ​：候选量化配置集合。支持以下表示形式：单个用逗号分隔的字符串（例如 `"W4A16,W2A16"`​）、字符串列表（例如 `["W4A16", "W2A16"]`​）和 `QuantizationScheme` 。传入 `schemes` 即启用 AutoScheme。
 - ​**​`ignore_scale_zp_bits`​**​  **(bool)** ​：仅支持 API 调用场景。用于决定在计算平均 bit 时，是否忽略 scale 与 zero-point 的位数（默认 `False`）。
-- ​**​`shared_layers`​**​  **(Iterable[Iterable[str]], optional)** ：仅支持 API 调用场景，用于定义多个层的分组，这些层将共享相同的量化配置。
+- ​**​`shared_layers`​**​  **(Iterable[Iterable[str]], optional)** ：仅支持 API 调用场景。在内置的 vLLM 融合分组之外，额外指定需要共享量化配置的层分组。
+- ​**​`default_shared_layers`​**​  **(bool)** ：是否为 vLLM/SGLang 在推理时融合的投影层（`q_proj`/`k_proj`/`v_proj`、`q_a_proj`/`kv_a_proj_with_mqa`、`gate_proj`/`up_proj`）共享同一量化配置。默认 `True`；设为 `False`（或设置 `AR_DISABLE_DEFAULT_SHARED_LAYERS=1`）可让 AutoScheme 为各投影层独立选择。命令行参数：`--disable_default_shared_layers`。
 - ​**​`batch_size`​**​  **(int, optional)** ​：仅支持 API 调用场景。设为 `1` 可以降低显存占用，但同时会增加训练时间。
 
 </details>
@@ -354,7 +373,7 @@ ar.quantize_and_save()
 
 **该功能仍在实验阶段**
 
-默认情况下，AutoRound 只会量化 VLM 的文本模块，并默认采用 `NeelNanda/pile-10k`​ 作为标定数据集。若需量化整个模型，可设置 `quant_nontext_module = True` （但目前为止该功能的适用范围仍较为有限）。更多信息请参考 [readme](auto_round/compressors/mllm/README.md)
+默认情况下，AutoRound 只量化 VLM 的文本模块。权重量化精度为 4 bit 及以上、未指定 `dataset` 且 `quant_nontext_module=False` 时，默认使用 75% UltraChat（应用模型的 chat template）+ 25% OpenCode；若 tokenizer 没有可用的 chat template，则回退到 `NeelNanda/pile-10k`。W2/W3 和完整多模态量化保留原默认方案。若要量化整个模型，可设置 `quant_nontext_module=True`，但目前该功能的适用范围仍较有限。更多信息请参考 [readme](auto_round/compressors/mllm/README.md)。
 
 ```python
 from auto_round import AutoRound

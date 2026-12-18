@@ -23,6 +23,12 @@ from typing import TYPE_CHECKING
 import torch
 
 from auto_round.algorithms.transforms.smoothing.groups import SmoothGroup
+from auto_round.algorithms.transforms.teq.protocol import (
+    apply_teq_equivalent_input_transform,
+    apply_teq_equivalent_weight_transform,
+    get_teq_equivalent_transforms,
+    is_teq_equivalent_input_hook,
+)
 from auto_round.data_type.utils import (
     compute_optimized_init_scale,
     reshape_pad_tensor_by_group_size,
@@ -149,6 +155,31 @@ class MappingQDQ:
     quant_funcs: dict
     init_scales: dict
     w_mean: torch.Tensor | None
+    # a balance layer publishes an equivalent (TEQ) transform pair: candidates
+    # are quantized in the transformed basis
+    rotation_aware: bool
+
+
+def has_teq_equivalent_transforms(module: torch.nn.Module) -> bool:
+    """Return whether a layer publishes an equivalent transform pair."""
+    return bool(get_teq_equivalent_transforms(module))
+
+
+def local_imatrix(owner: AWQTransform, layer: torch.nn.Module) -> torch.Tensor | None:
+    """Select importance statistics for the layer's local input channels.
+
+    Args:
+        owner (AWQTransform): Transform whose parallel execution defines the layout.
+        layer (torch.nn.Module): Projection with optional input-importance statistics.
+
+    Returns:
+        torch.Tensor | None: Local channel statistics, or None when unavailable.
+    """
+    imatrix = getattr(layer, "imatrix", None)
+    if imatrix is not None:
+        imatrix = owner.parallel.replicated(imatrix)
+        imatrix = owner.parallel.tensor_ops.channel_scale(layer.weight, imatrix, 1)
+    return imatrix
 
 
 def resolve_mapping_qdq(owner: AWQTransform, mapping: ResolvedMapping) -> MappingQDQ:
@@ -158,8 +189,11 @@ def resolve_mapping_qdq(owner: AWQTransform, mapping: ResolvedMapping) -> Mappin
     compatible params, but per-layer resolution avoids hidden coupling to the
     first layer). Under ``v2_scale_search="reuse"`` the optimized init scale
     is computed once from the current weight and reused for every candidate;
-    the final V2 quantizer still runs its own scale search.
+    the final V2 quantizer still runs its own scale search. A rotation-aware
+    mapping reuses no init scale: one searched on the unrotated weight is
+    invalid once the candidate is quantized in the transformed basis.
     """
+    tensor_ops = owner.parallel.tensor_ops
     device = mapping.balance_layers[0].weight.device
     params = {bl: owner._qdq_tool.resolve_params(bl) for bl in mapping.balance_layers}
     group_size = owner._normalize_group_size(params[mapping.balance_layers[0]]["group_size"], -1)
@@ -167,19 +201,20 @@ def resolve_mapping_qdq(owner: AWQTransform, mapping: ResolvedMapping) -> Mappin
     if owner.duo_scaling is not False:
         w_mean = owner._compute_layer_means(mapping.balance_layers, group_size).to(device)
     quant_funcs = {bl: owner._qdq_tool.resolve_quant_funcs(params[bl]) for bl in mapping.balance_layers}
+    rotation_aware = any(has_teq_equivalent_transforms(bl) for bl in mapping.balance_layers)
     init_scales = {}
-    if owner._qdq_tool.v2_scale_search == "reuse":
+    if owner._qdq_tool.v2_scale_search == "reuse" and not rotation_aware:
         for bl in mapping.balance_layers:
             if quant_funcs[bl][1] is None:
                 continue
             init_scales[bl] = compute_optimized_init_scale(
-                bl.weight.data,
+                tensor_ops.local(bl.weight).detach(),
                 params[bl]["data_type"],
                 params[bl]["bits"],
                 params[bl]["group_size"],
-                imatrix=getattr(bl, "imatrix", None),
+                imatrix=local_imatrix(owner, bl),
             )
-    return MappingQDQ(params, quant_funcs, init_scales, w_mean)
+    return MappingQDQ(params, quant_funcs, init_scales, w_mean, rotation_aware)
 
 
 class AWQSmoothStrategy:
@@ -195,6 +230,7 @@ class AWQSmoothStrategy:
     def prepare(self, group: SmoothGroup, x_mean: torch.Tensor) -> None:
         mapping = self.mapping
         owner = self.owner
+        tensor_ops = owner.parallel.tensor_ops
         device = mapping.balance_layers[0].weight.device
         x_mean = x_mean.to(device)
 
@@ -216,12 +252,25 @@ class AWQSmoothStrategy:
             if not fp16_outputs or all(f.numel() == 0 for f in fp16_outputs):
                 use_parent_forward = False
 
-        orig_state = {bl: bl.weight.data.clone() for bl in mapping.balance_layers}
+        orig_state = {bl: tensor_ops.local(bl.weight).detach().clone() for bl in mapping.balance_layers}
         if not use_parent_forward:
             orig_weights = orig_state  # same reference is fine
+        rotation_aware = qdq.rotation_aware
 
         bl_quant_funcs = qdq.quant_funcs
         reused_init_scales = qdq.init_scales
+
+        def candidate_imatrix(layer: torch.nn.Module) -> torch.Tensor | None:
+            """Importance statistics valid in the basis the candidate is quantized in.
+
+            ``imatrix`` is a diagonal per-input-channel vector collected in the
+            original basis. A rotation-aware candidate is quantized after the
+            equivalent weight transform, and a non-diagonal transform does not
+            preserve a diagonal importance vector, so reusing it there would
+            weight the wrong channels. Fall back to unweighted quantization
+            instead of ranking candidates with mismatched statistics.
+            """
+            return None if rotation_aware else local_imatrix(owner, layer)
 
         def candidates():
             for ratio, use_duo in owner._get_grid_search_params():
@@ -229,42 +278,110 @@ class AWQSmoothStrategy:
 
         def score(candidate):
             _, scales = candidate
-            scales_view = scales.view(1, -1).to(device)
-            if use_parent_forward:
-                # Quantize each balance layer's smoothed weight and write the
-                # de-smoothed result back, so the parent forward below sees the
-                # weights the layer would actually compute with.
-                with perf.bucket("qdq", device):
-                    for bl in mapping.balance_layers:
-                        quant_func, opt_quant_func = bl_quant_funcs[bl]
-                        w_qdq = owner._qdq_tool.qdq(
-                            orig_state[bl] * scales_view,
-                            bl_params[bl],
-                            quant_func=quant_func,
-                            opt_quant_func=opt_quant_func,
-                            imatrix=getattr(bl, "imatrix", None),
-                            init_scale=reused_init_scales.get(bl),
-                        )
-                        bl.weight.data = (w_qdq / scales_view).to(bl.weight.dtype)
 
-                with perf.bucket("replay", device):
-                    total_loss = owner._compute_parent_loss(mapping.parent, parent_kwargs_list, fp16_outputs)
-                for bl in mapping.balance_layers:
-                    bl.weight.data.copy_(orig_state[bl])
+            def scaled_input(layer: torch.nn.Module) -> torch.Tensor:
+                """Shape candidate scales for the layer's local weight columns.
+
+                Args:
+                    layer (torch.nn.Module): Projection whose shard layout selects the scales.
+
+                Returns:
+                    torch.Tensor: Local input-channel scales with shape ``(1, channels)``.
+                """
+                return tensor_ops.channel_scale(layer.weight, scales, 1).view(1, -1)
+
+            if use_parent_forward:
+                if not rotation_aware:
+                    # Quantize each balance layer's smoothed weight and write the
+                    # de-smoothed result back, so the parent forward below sees the
+                    # weights the layer would actually compute with.
+                    with perf.bucket("qdq", device):
+                        for bl in mapping.balance_layers:
+                            scales_view = scaled_input(bl)
+                            quant_func, opt_quant_func = bl_quant_funcs[bl]
+                            w_qdq = owner._qdq_tool.qdq(
+                                orig_state[bl] * scales_view,
+                                bl_params[bl],
+                                quant_func=quant_func,
+                                opt_quant_func=opt_quant_func,
+                                imatrix=candidate_imatrix(bl),
+                                init_scale=reused_init_scales.get(bl),
+                            )
+                            tensor_ops.copy_weight(bl, (w_qdq / scales_view).to(bl.weight.dtype))
+                    try:
+                        with perf.bucket("replay", device):
+                            total_loss = owner._compute_parent_loss(mapping.parent, parent_kwargs_list, fp16_outputs)
+                    finally:
+                        for bl in mapping.balance_layers:
+                            tensor_ops.copy_weight(bl, orig_state[bl])
+                else:
+                    # Score the deployed form QDQ(T_w(W * s)) with an
+                    # input-side T_i(x / s). This is required for rotations
+                    # whose matrices do not commute with diagonal scales.
+                    handles = []
+                    try:
+                        for bl in mapping.balance_layers:
+                            scales_view = scaled_input(bl)
+                            quant_func, opt_quant_func = bl_quant_funcs[bl]
+                            candidate_weight = apply_teq_equivalent_weight_transform(bl, orig_state[bl] * scales_view)
+                            w_qdq = owner._qdq_tool.qdq(
+                                candidate_weight,
+                                bl_params[bl],
+                                quant_func=quant_func,
+                                opt_quant_func=opt_quant_func,
+                                imatrix=candidate_imatrix(bl),
+                                init_scale=reused_init_scales.get(bl),
+                            )
+                            tensor_ops.copy_weight(bl, w_qdq.to(bl.weight.dtype))
+                            layer_scales = scales_view.detach().view(-1)
+                            has_teq_input_hook = any(
+                                is_teq_equivalent_input_hook(hook) for hook in bl._forward_pre_hooks.values()
+                            )
+
+                            def _candidate_input_hook(
+                                layer, args, scales=layer_scales, owns_transform=not has_teq_input_hook
+                            ):
+                                if not args:
+                                    return None
+                                value = args[0]
+                                scale = scales.to(device=value.device, dtype=value.dtype)
+                                value = value / scale.view((1,) * (value.ndim - 1) + (-1,))
+                                if owns_transform:
+                                    value = apply_teq_equivalent_input_transform(layer, value)
+                                return (value, *args[1:])
+
+                            # A committed layer's TEQ hook runs after this
+                            # prepended scale hook, applying T_i(x / s) exactly
+                            # once without rewriting private hook storage.
+                            handles.append(bl.register_forward_pre_hook(_candidate_input_hook, prepend=True))
+                        total_loss = owner._compute_parent_loss(mapping.parent, parent_kwargs_list, fp16_outputs)
+                    finally:
+                        for handle in handles:
+                            handle.remove()
+                        for bl in mapping.balance_layers:
+                            tensor_ops.copy_weight(bl, orig_state[bl])
             else:
                 total_loss = 0.0
                 for bl in mapping.balance_layers:
+                    scales_view = scaled_input(bl)
                     quant_func, opt_quant_func = bl_quant_funcs[bl]
                     w_orig = orig_weights[bl].to(device)
+                    candidate_weight = apply_teq_equivalent_weight_transform(bl, w_orig * scales_view)
                     w_qdq = owner._qdq_tool.qdq(
-                        w_orig * scales_view,
+                        candidate_weight,
                         bl_params[bl],
                         quant_func=quant_func,
                         opt_quant_func=opt_quant_func,
-                        imatrix=getattr(bl, "imatrix", None),
+                        imatrix=candidate_imatrix(bl),
                         init_scale=reused_init_scales.get(bl),
                     )
-                    total_loss += (w_orig - w_qdq / scales_view).pow(2).sum().item()
+                    if rotation_aware:
+                        # Without replay activations, compare in the deployed
+                        # quantizer basis rather than the incorrect raw basis.
+                        error = (candidate_weight - w_qdq).pow(2).sum()
+                    else:
+                        error = (w_orig - w_qdq / scales_view).pow(2).sum()
+                    total_loss += tensor_ops.weight_sum(bl.weight, error).item()
 
             return total_loss
 
@@ -328,7 +445,8 @@ def sharded_grid_search(owner: AWQTransform, mapping: ResolvedMapping, x_mean: t
     all calls (up to fp32 summation order) and the selection is the serial
     one. Returns the best scales, ``None`` when no candidate is finite (as the
     serial search), or :data:`SHARD_DECLINED` when the search cannot shard
-    (no cached parent calls, a parent outside the block, an empty replay).
+    (no cached parent calls, a parent outside the block, a rotation-aware
+    mapping, tensor-parallel weights, an empty replay).
     """
     from auto_round.algorithms.transforms.smoothing.errors import NoFiniteCandidateError
     from auto_round.algorithms.transforms.smoothing.search import search_candidates
@@ -336,6 +454,11 @@ def sharded_grid_search(owner: AWQTransform, mapping: ResolvedMapping, x_mean: t
 
     parent_kwargs_list = owner._parent_args_cache.get(mapping.parent, [])
     if not parent_kwargs_list or not _parent_shardable(mapping, block_prefix):
+        return SHARD_DECLINED
+    # the replica replay mirrors the serial plain-weight scoring: rotation-aware
+    # candidates (TEQ input hooks on the balance layers) and DTensor weights
+    # keep the serial search
+    if owner.parallel.is_tp or any(has_teq_equivalent_transforms(bl) for bl in mapping.balance_layers):
         return SHARD_DECLINED
     calls = [call for stored in parent_kwargs_list for call in owner._iter_parent_calls(*stored)]
     if len(calls) < 2:
@@ -351,6 +474,8 @@ def sharded_grid_search(owner: AWQTransform, mapping: ResolvedMapping, x_mean: t
     bounded = owner._smooth_batch_size is not None
     perf_on = PerfSplit().enabled
     rank_perf: list[PerfSplit] = []
+
+    tensor_ops = owner.parallel.tensor_ops
 
     def per_replica(parent, remap, calls_slice):
         pairs = [(bl, remap(bl)) for bl in mapping.balance_layers]
@@ -377,23 +502,23 @@ def sharded_grid_search(owner: AWQTransform, mapping: ResolvedMapping, x_mean: t
                 refs.append(ref.to("cpu") if bounded else ref)
         out = torch.zeros(len(grid) + 1, dtype=torch.float32, device=dev)
         out[-1] = float(sum(r.numel() for r in refs))
-        orig = {r_bl: r_bl.weight.data.clone() for _bl, r_bl in pairs}
+        orig = {r_bl: tensor_ops.local(r_bl.weight).detach().clone() for _bl, r_bl in pairs}
         init = {r_bl: qdq.init_scales[bl].to(dev) for bl, r_bl in pairs if bl in qdq.init_scales}
         try:
             for gi, scales in enumerate(scales_list):
-                scales_view = scales.view(1, -1).to(dev)
                 with perf.bucket("qdq", dev):
                     for bl, r_bl in pairs:
+                        scales_view = tensor_ops.channel_scale(r_bl.weight, scales, 1).view(1, -1)
                         quant_func, opt_quant_func = qdq.quant_funcs[bl]
                         w_qdq = owner._qdq_tool.qdq(
                             orig[r_bl] * scales_view,
                             qdq.params[bl],
                             quant_func=quant_func,
                             opt_quant_func=opt_quant_func,
-                            imatrix=getattr(r_bl, "imatrix", None),
+                            imatrix=local_imatrix(owner, r_bl),
                             init_scale=init.get(r_bl),
                         )
-                        r_bl.weight.data = (w_qdq / scales_view).to(r_bl.weight.dtype)
+                        tensor_ops.copy_weight(r_bl, (w_qdq / scales_view).to(r_bl.weight.dtype))
                 with perf.bucket("replay", dev):
                     loss = torch.zeros((), dtype=torch.float32, device=dev)
                     for (args, kwargs), ref in zip(_calls(), refs):
@@ -404,7 +529,7 @@ def sharded_grid_search(owner: AWQTransform, mapping: ResolvedMapping, x_mean: t
         finally:
             # the home slot replays on the home parent itself
             for r_bl, w in orig.items():
-                r_bl.weight.data.copy_(w)
+                tensor_ops.copy_weight(r_bl, w)
         return out
 
     _t0 = time.perf_counter()
@@ -473,6 +598,12 @@ def get_grid_search_params(n_grid: int, duo_scaling: bool | str) -> list[tuple[f
 
 def compute_layer_means(layers: list[torch.nn.Module], group_size: int) -> torch.Tensor:
     """Per-channel mean of normalised weights across all balance layers."""
+    from auto_round.parallel.tp.runtime import is_dtensor
+
+    if any(is_dtensor(layer.weight) for layer in layers):
+        from auto_round.parallel.tp.tensor_ops import ParallelTensorOps
+
+        return ParallelTensorOps.input_channel_means(layers, group_size)
     weight = torch.cat([m.weight.detach().float() for m in layers], dim=0)
     org_shape = weight.shape
     gs = group_size if group_size is not None and group_size > 0 else org_shape[1]
@@ -495,6 +626,13 @@ def fold_scales_into_smooth_layer(smooth: torch.nn.Module, scales: torch.Tensor)
 
     Any bias is always divided by ``s``.
     """
+    from auto_round.parallel.tp.runtime import is_dtensor
+
+    if is_dtensor(smooth.weight):
+        from auto_round.parallel.tp.tensor_ops import ParallelTensorOps
+
+        ParallelTensorOps.divide_outputs(smooth, scales, unit_offset=_rmsnorm_has_unit_offset(smooth))
+        return
     s = scales.to(smooth.weight.device)
     weight = smooth.weight.data
     if weight.ndim == 1:

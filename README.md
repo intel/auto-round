@@ -7,10 +7,10 @@
 </p>
 
 
-<h3>PTQ-Level Efficiency, QAT-Level Accuracy.</h3>
+<h3>PTQ-Level Efficiency, QAT-Level Accuracy</h3>
 
 [![python](https://img.shields.io/badge/python-3.11%2B-blue)](https://github.com/intel/auto-round)
-[![version](https://img.shields.io/badge/release-0.16.1-green)](https://github.com/intel/auto-round/releases)
+[![version](https://img.shields.io/badge/release-0.17.0-green)](https://github.com/intel/auto-round/releases)
 [![nightly](https://img.shields.io/badge/pypi-nightly-green)](https://pypi.org/project/auto-round-nightly)
 [![license](https://img.shields.io/badge/license-Apache%202-9C27B0)](https://github.com/intel/auto-round/blob/main/LICENSE)
 <a href="https://huggingface.co/Intel">
@@ -32,6 +32,7 @@
 
 [用户指南](./docs/step_by_step_CN.md) | [User Guide](./docs/step_by_step.md)&nbsp;&nbsp; 
 
+
 ---
 <div align="left">
 
@@ -50,7 +51,13 @@ It integrates with popular ecosystems including Transformers, vLLM, and SGLang, 
 
 ## 🆕 What's New
 
+* [WIP] [2026/12] We show that **quantization-aware distillation (QAD)** recovers accuracy lost on complex reasoning and coding tasks. On Qwen3-8B W2A16G64, adding QAD to AutoRound V2 with the same Pile-10k calibration data raises mean MATH-500 accuracy from **25.00% to 52.13%**. With **code/math calibration** dataset, V2 + QAD reaches **86.10% on MATH-500** and **75.31% on HumanEval+**. See the [full results and commands](./docs/qad_acc.md).
+
 * [WIP] For quantization at 4 bits and above, we currently recommend mixing 75% UltraChat with 25% OpenCode to improve reasoning capabilities and agent compatibility. With the default `nsamples=128`, use `--dataset "HuggingFaceH4/ultrachat_200k:num=96,nvidia/OpenCodeInstruct:num=32"`. See the [doc](./docs/calibration_acc.md) for details. We will update the default calibration dataset after the evaluation is complete.
+
+* [2026/11] For weight quantization at 4 bits and above, LLMs and MLLMs quantizing only text modules (`quant_nontext_module=False`) now default to 75% UltraChat with 25% OpenCode when `dataset` is omitted. UltraChat uses the model's chat template, with a fallback to `NeelNanda/pile-10k` when no usable template is available. W2/W3 and full multimodal quantization retain their previous defaults; code models retain their dedicated calibration recipe. We recommend this mix for quantization at 4 bits and above to improve reasoning capabilities and agent compatibility. To select it explicitly, use `--dataset "HuggingFaceH4/ultrachat_200k:apply_chat_template=true:ratio=0.75,nvidia/OpenCodeInstruct:ratio=0.25"`; sample counts scale automatically with `nsamples`. See the [doc](./docs/calibration_acc.md) for details.
+  
+* [2026/11] We experimentally support **Recurrent Residual Quantization (RRQ)**. A single checkpoint serves 2/4/6/8-bit — and per-layer mixed precision — selectable at load time without re-quantizing: [*Paper*](https://arxiv.org/abs/2608.04048). Note: this is an experimental feature and production-level deployments are not yet supported.
 
 * [2026/10] We now show that **W2A16** accuracy improves steadily as more tuning cost is invested. See the [W2A16 accuracy results](./docs/alg_202508.md).
 
@@ -65,8 +72,6 @@ It integrates with popular ecosystems including Transformers, vLLM, and SGLang, 
 * [2026/06] AutoScheme has been refined to improve accuracy for gguf format. See [AutoScheme Accuracy](./docs/auto_scheme_acc.md) for details. This enhancement incurs additional tuning cost.
 
 * [2026/06] **Community adoption update.** AutoRound is now fully integrated into vLLM-Omni  [*vLLM blog*](https://vllm.ai/blog/2026-06-02-vllm-omni-autoround), following its adoption by Transformers, vLLM, and SGLang. See the [*vLLM blog*](https://vllm.ai/blog/2026-06-02-vllm-omni-autoround).
-
-* [2026/05] We provide **free** devices for quantization; please visit [Intel Low Bit Open LLM Leaderboard](https://huggingface.co/spaces/Intel/low_bit_open_llm_leaderboard) for more details.
 
 * [2025/12] The **SignRoundV2** paper is available. Turn on the algorithm extension (`--algorithm auto_round_v2`, formerly `enable_alg_ext`) and use the **AutoScheme** API for mixed-precision quantization to reproduce the results: [*Paper*](http://arxiv.org/abs/2512.04746), [*Notes for evaluating LLaMA models*](./docs/alg_202508.md).
 
@@ -107,6 +112,8 @@ Out-of-the-box quantization for 10+ vision-language models [example models](http
 
 ✅ **Multiple Recipes**
 Choose from `auto-round-best`, `auto-round`, `auto-round-light`, `auto-round-opt-rtn` (optimized RTN) and `auto-round-rtn` (pure RTN, fastest baseline) to suit your needs. Details are shown in [quantization recipes](https://github.com/intel/auto-round/blob/main/docs/step_by_step.md#recipe-recommendation)
+
+Use the same plans in Python with `AutoRound(..., recipe="auto-round-best")` or in the CLI with `--recipe auto-round-best`. Omitting the recipe selects `auto-round`; legacy commands remain shortcuts. See [built-in recipes and overrides](./docs/recipes.md).
 
 ✅ Advanced Utilities
 Includes [multiple gpus quantization](https://github.com/intel/auto-round/blob/main/docs/step_by_step.md#devicemulti-gpu-setting-in-quantization), [multiple calibration datasets](https://github.com/intel/auto-round/blob/main/docs/step_by_step.md#default-dataset) and support for [10+ runtime backends](https://github.com/intel/auto-round/blob/main/docs/step_by_step.md#specify-inference-backend).
@@ -266,10 +273,21 @@ ar.quantize_and_save(output_dir="./qmodel", format="auto_round")
 - **`enable_deterministic_algorithms` (bool)**: Whether to enable deterministic algorithms for reproducibility (default is `False`).
 
 ##### Calibration Dataset
-- **`dataset` (str|list|tuple|torch.utils.data.DataLoader)**: The dataset for tuning (default is `"NeelNanda/pile-10k"`). Supports local JSON files and dataset combinations, e.g. `"./tmp.json,NeelNanda/pile-10k:train,mbpp:train+validation+test"`.
-- I2V calibration uses real images paired with the default COCO2014 captions. Before sampling, it joins the official COCO metadata and retains only Creative Commons Attribution 2.0 images (license ID 4); the filtered manifest preserves the license and Flickr source URL. Its manifests and selected images are cached under `~/.cache/auto_round/datasets/coco2014`, or under `$AUTO_ROUND_CACHE/datasets/coco2014` when `AUTO_ROUND_CACHE` is set. T2V keeps parsing the caption manifest in memory and does not use this cache. A local TSV may instead provide `id`, `caption`, and `image` columns; `image` accepts absolute paths or paths relative to the TSV.
+- **`dataset` (str|list|tuple|torch.utils.data.DataLoader)**: The dataset for tuning. When omitted for weight quantization at 4 bits and above, LLMs and MLLMs quantizing only text modules (`quant_nontext_module=False`) default to 75% UltraChat with the model's chat template and 25% OpenCode, falling back to `"NeelNanda/pile-10k"` without a usable template. W2/W3 and full multimodal quantization retain their previous defaults; code models retain their dedicated calibration recipe. Explicitly supplied datasets are unchanged. Supports local JSON files and dataset combinations, e.g. `"./tmp.json,NeelNanda/pile-10k:train,mbpp:train+validation+test"`.
+- I2V calibration uses real images paired with the default COCO2014 captions. Before sampling, it joins the official COCO metadata and retains only Creative Commons Attribution 2.0 images (license ID 4); the filtered manifest preserves the license and Flickr source URL. Its manifests and selected images are cached under `~/.cache/auto_round/datasets/coco2014`, or under `$AR_CACHE/datasets/coco2014` when `AR_CACHE` is set. T2V keeps parsing the caption manifest in memory and does not use this cache. A local TSV may instead provide `id`, `caption`, and `image` columns; `image` accepts absolute paths or paths relative to the TSV.
 - **`nsamples` (int)**: Number of samples for tuning (default is `128`).
 - **`seqlen` (int)**: Data length of the sequence for tuning (default is `2048`).
+
+Proportional sampling supports two or more calibration datasets. For example:
+
+```bash
+--dataset 'HuggingFaceH4/ultrachat_200k:apply_chat_template=true:ratio=0.75,nvidia/OpenCodeInstruct:ratio=0.25'
+```
+
+Specify `ratio` for every dataset, with values between 0 and 1 and a total differing from 1 by less than `1e-3`; do not mix `ratio` and `num`. Accepted ratios are normalized before allocating samples.
+Counts scale with `nsamples`: 128 samples use 96/32. Fractional counts use largest-remainder rounding to preserve the total.
+Ratios apply to usable calibration sequences, not token counts; insufficient samples after filtering raise an error.
+The Python `dataset` parameter accepts the same string, or a list of `CalibDataset` objects with `ratio` set.
 
 ##### Device/Speed Configuration
 - **`enable_torch_compile` (bool)**: Enabling `torch.compile` may speed up quantization, but compilation overhead can change peak memory and may increase it for some models or quantization schemes. It is enabled by default except on Windows, where it is disabled because TorchInductor requires the MSVC `cl.exe` compiler. On Windows, pass `enable_torch_compile=True` in Python or `--enable_torch_compile` on the CLI to force enable it. On other platforms, use `enable_torch_compile=False` or `--disable_torch_compile` to opt out.
@@ -307,7 +325,7 @@ layer_config = {"lm_head": "GGUF:Q6_K"}
 # Change iters to 200 for non-GGUF schemes
 ar = AutoRound(
     model=model_name,
-    schemes=("GGUF:Q2_K_S", "GGUF:Q4_K_S"),
+    scheme=("GGUF:Q2_K_S", "GGUF:Q4_K_S"),
     bits=3.0,
     ignore_scale_zp_bits=True,
     layer_config=layer_config,
@@ -325,7 +343,8 @@ ar.quantize_and_save()
 - **`bits` (float)**: Target average bit-width for the entire model when `schemes` is provided. Only quantized layers are included in the average bit calculation. Without `schemes`, `bits` is the plain weight bit width and must be an integer.
 - **`schemes` (str | list[str] | list[QuantizationScheme])**: Candidate quantization schemes to choose from. It can be a single comma-separated string (e.g., `"W4A16,W2A16"`), a list of strings (e.g., `["W4A16", "W2A16"]`), or a list of `QuantizationScheme` objects. Providing schemes enables AutoScheme.
 - **`ignore_scale_zp_bits` (bool)**: Only supported in API usage. Determines whether to exclude the bits of scale and zero-point from the average bit-width calculation (default: `False`).  
-- **`shared_layers` (Iterable[Iterable[str]], optional)**: Only supported in API usage. Defines groups of layers that share quantization settings.  
+- **`shared_layers` (Iterable[Iterable[str]], optional)**: Only supported in API usage. Adds extra groups of layers that share quantization settings, on top of the built-in vLLM fusion groups.
+- **`default_shared_layers` (bool)**: Whether to share one quantization scheme across the projections vLLM/SGLang fuse at serving time (`q_proj`/`k_proj`/`v_proj`, `q_a_proj`/`kv_a_proj_with_mqa`, `gate_proj`/`up_proj`). Default is `True`; set to `False` (or export `AR_DISABLE_DEFAULT_SHARED_LAYERS=1`) to let AutoScheme select per projection. CLI: `--disable_default_shared_layers`.  
 - **`batch_size` (int, optional)**: Only supported in API usage. Can be set to `1` to reduce VRAM usage at the expense of longer tuning time.  
 
 </details>
@@ -337,9 +356,7 @@ ar.quantize_and_save()
 
 **This feature is experimental and may be subject to changes**.
 
-By default, AutoRound only quantize the text module of VLMs and uses `NeelNanda/pile-10k` for calibration. To
-quantize the entire model, you can enable `quant_nontext_module` by setting it to True, though support for this feature
-is limited. For more information, please refer to the AutoRound [readme](auto_round/compressors/mllm/README.md).
+By default, AutoRound quantizes only the text modules of VLMs. For weight quantization at 4 bits and above, when `dataset` is omitted and `quant_nontext_module=False`, it uses 75% UltraChat with the model's chat template and 25% OpenCode. If the tokenizer has no usable chat template, it falls back to `NeelNanda/pile-10k`. W2/W3 and full multimodal quantization retain their previous defaults. To quantize the entire model, enable `quant_nontext_module=True`; support for this feature is limited. For more information, please refer to the AutoRound [readme](auto_round/compressors/mllm/README.md).
 
 ```python
 from auto_round import AutoRound

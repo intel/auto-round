@@ -106,7 +106,7 @@ class TestDiskStreamWorkerModelPrep:
         seen = {}
         sentinel_model, sentinel_tokenizer, sentinel_index = object(), object(), object()
 
-        def _fake_build_meta_model(model_name):
+        def _fake_build_meta_model(model_name, trust_remote_code=False):
             return sentinel_model, sentinel_tokenizer, sentinel_index
 
         def _fake_handle_moe(model):
@@ -120,3 +120,71 @@ class TestDiskStreamWorkerModelPrep:
 
         assert model is sentinel_model
         assert seen["model"] is sentinel_model
+
+
+class TestCalImatrixDiskStream:
+    def test_cal_imatrix_routes_disk_index_to_streaming_even_when_low_gpu_false(self, monkeypatch):
+        """When disk_index is set, cal_imatrix must route through cal_imatrix_low_gpu
+        even if low_gpu_mem_usage=False so meta blocks are materialized on demand."""
+        import auto_round.auto_scheme.delta_loss as dl
+
+        called = {}
+
+        def _fake_low_gpu(model, dataloader, major_device, disk_index=None):
+            called["model"] = model
+            called["major_device"] = major_device
+            called["disk_index"] = disk_index
+
+        monkeypatch.setattr(dl, "cal_imatrix_low_gpu", _fake_low_gpu)
+        sentinel_model, sentinel_index = object(), object()
+        dl.cal_imatrix(sentinel_model, [], "cpu", low_gpu_mem_usage=False, disk_index=sentinel_index)
+
+        assert called["model"] is sentinel_model
+        assert called["disk_index"] is sentinel_index
+
+    def test_cal_imatrix_low_gpu_moves_runtime_buffers_to_major_device(self, monkeypatch):
+        """When disk_index is used in cal_imatrix_low_gpu, runtime buffers preserved on CPU
+        must be moved to major_device before block forward and parked back on CPU afterward."""
+        import torch.nn as nn
+
+        import auto_round.auto_scheme.delta_loss as dl
+
+        class _Block(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj = nn.Linear(4, 4, bias=False)
+                self.proj.weight = nn.Parameter(torch.empty(4, 4, device="meta"))
+                self.register_buffer("runtime_scale", torch.ones(4))
+                self.seen_buffer_device = None
+
+            def forward(self, x):
+                self.seen_buffer_device = self.runtime_scale.device
+                return self.proj(x) * self.runtime_scale
+
+        class _ToyModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = nn.ModuleList([_Block()])
+                self.device = torch.device("cpu")
+
+            def forward(self, x):
+                return self.layers[0](x)
+
+        class _FakeIndex:
+            def has_tensor(self, name):
+                return name == "layers.0.proj.weight"
+
+            def read_tensors(self, names, device="cpu"):
+                assert names == ["layers.0.proj.weight"]
+                return {"layers.0.proj.weight": torch.ones(4, 4, device=device)}
+
+        model = _ToyModel()
+        monkeypatch.setattr(dl, "get_block_names", lambda m, quant_vision=True: [["layers.0"]])
+        target_dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+
+        dl.cal_imatrix_low_gpu(model, [{"x": torch.ones(2, 4)}], major_device=target_dev, disk_index=_FakeIndex())
+
+        assert model.layers[0].seen_buffer_device == torch.device(target_dev)
+        assert model.layers[0].proj.weight.device.type == "meta"
+        assert model.layers[0].runtime_scale.device.type == "cpu"
+        assert hasattr(model.layers[0].proj, "imatrix")

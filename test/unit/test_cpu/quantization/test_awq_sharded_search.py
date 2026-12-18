@@ -22,6 +22,7 @@ attaches the seam around ``pre_quantize_block`` only.
 
 import copy
 import threading
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -30,13 +31,15 @@ import torch.nn as nn
 
 from auto_round import RTNConfig
 from auto_round.algorithms.composer import AlgorithmComposer, BlockContext
-from auto_round.algorithms.parallel.search_shard import SearchShardSeam, _replicate
-from auto_round.algorithms.parallel.tune_parallel import TuneParallelContext
 from auto_round.algorithms.transforms.awq import smooth as awq_smooth
 from auto_round.algorithms.transforms.awq.base import AWQTransform
 from auto_round.algorithms.transforms.awq.config import AWQConfig
 from auto_round.algorithms.transforms.awq.mappings import ResolvedMapping
+from auto_round.algorithms.transforms.awq.qdq import QDQTool
 from auto_round.algorithms.transforms.base import BasePreprocessor
+from auto_round.parallel.dp.search_shard import SearchShardSeam, _replicate
+from auto_round.parallel.dp.tune_parallel import TuneParallelContext
+from auto_round.schemes import QuantizationScheme
 
 CPU2 = [torch.device("cpu"), torch.device("cpu", 1)]
 BLOCK = "model.layers.0"
@@ -161,7 +164,7 @@ class TestSeam:
     def test_workers_tolerate_concurrent_traces(self):
         import torch._dynamo.config as dynamo_config
 
-        from auto_round.algorithms.parallel.data_parallel import fx_tracing_flag_is_process_wide
+        from auto_round.parallel.dp.engine import fx_tracing_flag_is_process_wide
 
         # the guard only acts where torch.fx's tracing flag is process-wide (torch<2.14)
         expected = False if fx_tracing_flag_is_process_wide() else dynamo_config.error_on_nested_fx_trace
@@ -206,12 +209,22 @@ class _Block(nn.Module):
         return self.mlp(self.post_attention_layernorm(x), scale=torch.tensor(1.5))
 
 
+def _bind_awq(transform):
+    """Bind an isolated AWQ transform to the run-owned W4G8 INT scheme."""
+    scheme = QuantizationScheme(bits=4, group_size=8, sym=True, data_type="int")
+    transform.bind(SimpleNamespace(model_context=None, compress_context=None, scheme_context=scheme))
+    transform._qdq_tool = QDQTool(
+        bits=scheme.bits, group_size=scheme.group_size, sym=scheme.sym, data_type=scheme.data_type
+    )
+    return transform
+
+
 def _setup(n_calls=5, parent_name=f"{BLOCK}.mlp", **cfg):
     torch.manual_seed(0)
     block = _Block()
-    kw = dict(bits=4, group_size=8, sym=True, data_type="int", n_grid=8)
+    kw = dict(n_grid=8)
     kw.update(cfg)
-    transform = AWQTransform(AWQConfig(**kw))
+    transform = _bind_awq(AWQTransform(AWQConfig(**kw)))
     mapping = ResolvedMapping(
         smooth_name=f"{BLOCK}.post_attention_layernorm",
         smooth_layer=block.post_attention_layernorm,
@@ -415,8 +428,8 @@ def _composer_with(pre, seam):
     fwd.last_output_dict = None
     fwd.enable_torch_compile = False
     composer.block_forward = fwd
-    composer.block_quantizer.quantize_block = MagicMock()
-    composer.block_quantizer.enable_quanted_input = False
+    composer.active_quantizer.quantize_block = MagicMock()
+    composer.active_quantizer.enable_quanted_input = False
     composer._get_fp_act_hooks = MagicMock(return_value=([], {"act_max": "max"}))
     composer._get_q_act_hooks = MagicMock(return_value=([], {"act_max": "max"}))
     composer.preprocessors = [pre]
@@ -577,7 +590,9 @@ class TestStep1Routing:
         composer = self._composer(list(CPU2))
         pre = _CaptureScope()
         composer._preprocessor_calibration_forward(nn.Linear(1, 1), [torch.zeros(1)] * 4, {}, [pre])
-        assert composer._coll_ctx.calls == [{"hook_pass": True, "merge_stats": {}, "fresh_replicas": True}]
+        assert composer._coll_ctx.calls == [
+            {"hook_pass": True, "eager": True, "merge_stats": {}, "fresh_replicas": True}
+        ]
         assert pre.events == [("enter", list(CPU2)), "exit"]
         composer.block_forward.assert_not_called()
 
@@ -592,10 +607,12 @@ class TestStep1Routing:
         composer._preprocessor_calibration_forward(nn.Linear(1, 1), [torch.zeros(1)] * n, {}, [pre])
         assert pre.events == []
         assert composer._coll_ctx.calls == []
+        # the hook-carrying pass runs eagerly on the serial path too
         composer.block_forward.assert_called_once()
+        assert composer.block_forward.call_args.kwargs == {"eager": True}
 
     def test_fresh_replicas_leave_the_pool_alone(self, monkeypatch):
-        from auto_round.algorithms.parallel import tune_parallel
+        from auto_round.parallel.dp import tune_parallel
 
         seen = {}
         monkeypatch.setattr(tune_parallel, "sharded_nograd_forward", lambda *a, **kw: seen.update(pool=kw.get("pool")))

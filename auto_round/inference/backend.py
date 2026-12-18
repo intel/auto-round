@@ -241,6 +241,7 @@ LLM_COMPRESSOR_FORMAT = ["auto_round:llm_compressor"]
 FAKE_FORMAT = ["auto_round:fake", "auto_round:auto_gptq", "auto_round", "auto_round:auto_awq"]
 NVFP4_E5M3_LLM_COMPRESSOR_FORMAT = ["auto_round:llm_compressor_nvfp4_e5m3"]
 NVFP4_E5M3_GS_LLM_COMPRESSOR_FORMAT = ["auto_round:llm_compressor_nvfp4_e5m3_gs"]
+RRQ_FORMAT = ["auto_round:rrq"]
 WOQ_DEFAULT_ACT_BITS = [None, 16, 32]
 
 # CPU backends that target Intel/x86 (ark / auto_round_kernel) cannot
@@ -1224,12 +1225,10 @@ def find_backend(backend: str, orig_backend: str | None = None):
 
     orig_info = BackendInfos[orig_backend]
 
+    # `packing_format` is a list on BackendInfo; two backends are compatible when they share one.
     for key in matched_keys:
         target_info = BackendInfos[key]
-        if (
-            target_info.packing_format == orig_info.packing_format
-            or orig_info.packing_format in target_info.convertible_format
-        ):
+        if set(target_info.packing_format) & set(orig_info.packing_format):
             return key
 
     raise ValueError(f"{backend} is not compatible with {orig_backend}. " f"Please set `backend` to `auto` and retry.")

@@ -4,6 +4,9 @@ project(ark LANGUAGES CXX)
 option(ARK_XPU "Build XPU kernels" OFF)
 option(ARK_UT "Build XPU kernels UT" OFF)
 option(ARK_RESCALE "Experimental" OFF)
+option(ARK_SPARSE_BF16_ONLY "Temporary: build only the BF16 sparse SDPA benchmark binding" OFF)
+set(ARK_SPARSE_SCHEDULE_BARRIER_PERIOD 1 CACHE STRING
+    "Benchmark knob: synchronize the scheduled sparse mainloop every N rounds (0 disables)")
 if(ARK_XPU)
   option(ARK_DNNL "Build oneDNN-backed kernels" OFF)
   option(ARK_JOINT_MATRIX "Build BestLA joint_matrix S8 backend" OFF)
@@ -24,6 +27,14 @@ endif()
 
 if(ARK_XPU AND NOT ARK_DNNL AND NOT ARK_SYCL_TLA)
   message(FATAL_ERROR "XPU build requires ARK_SYCL_TLA=ON or ARK_DNNL=ON")
+endif()
+
+if(ARK_SPARSE_BF16_ONLY AND (NOT ARK_XPU OR NOT ARK_SYCL_TLA))
+  message(FATAL_ERROR "ARK_SPARSE_BF16_ONLY requires ARK_XPU=ON and ARK_SYCL_TLA=ON")
+endif()
+
+if(ARK_SPARSE_BF16_ONLY)
+  message(WARNING "ARK_SPARSE_BF16_ONLY is a temporary benchmark-only build: production bindings and non-BF16 sparse kernels are disabled")
 endif()
 
 if(ARK_XPU AND NOT ARK_SYCL_TLA AND NOT ARK_JOINT_MATRIX)
@@ -92,12 +103,23 @@ else()
 endif()
 list(APPEND libs bestla)
 
-file(GLOB SRCS ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
-if(NOT ARK_XPU)
-    list(APPEND SRCS
-        ${CMAKE_CURRENT_SOURCE_DIR}/ark/cpu/mha_dense.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/ark/cpu/sdpa.cpp
+if(ARK_SPARSE_BF16_ONLY)
+    # Temporary fast-iteration target: do not compile the production bindings,
+    # dense SDPA, INT8 SAGE, MoE, or the generated dense GEMM families.
+    set(SRCS
+        ${CMAKE_CURRENT_SOURCE_DIR}/sparse_bf16_bench.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/sdpa_sparse_sdpa.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/sparse_execution_schedule.cpp
     )
+else()
+    file(GLOB SRCS ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
+    list(FILTER SRCS EXCLUDE REGEX "/sparse_bf16_bench\\.cpp$")
+    if(NOT ARK_XPU)
+        list(APPEND SRCS
+            ${CMAKE_CURRENT_SOURCE_DIR}/ark/cpu/mha_dense.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/ark/cpu/sdpa.cpp
+        )
+    endif()
 endif()
 set(SDPA_GENERATED_SRCS)
 set(SDPA_KERNEL_DECLARATIONS)
@@ -110,8 +132,8 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 # Build flash_attn_wrapper as a separate static library with sycl-tla flags
 if(ARK_XPU AND ARK_SYCL_TLA)
   # Fetch sycl-tla headers (header-only, don't build)
-  set(SYCL_TLA_GIT_REPOSITORY "https://github.com/luoyu-intel/sycl-tla.git" CACHE STRING "sycl-tla git repository")
-  set(SYCL_TLA_GIT_TAG "260630" CACHE STRING "sycl-tla git tag/commit")
+  set(SYCL_TLA_GIT_REPOSITORY "https://github.com/intel/sycl-tla.git" CACHE STRING "sycl-tla git repository")
+  set(SYCL_TLA_GIT_TAG "8da17e5b6604e9a1d6e671dd2d2ac7bf1dd4950b" CACHE STRING "sycl-tla git tag/commit")
 
   FetchContent_Declare(
     sycl_tla
@@ -157,13 +179,16 @@ if(ARK_XPU AND ARK_SYCL_TLA)
   set(_sycl_tla_include_dirs
     ${CUTLASS_DIR}/include
     ${CUTLASS_DIR}/applications
+    ${CUTLASS_DIR}/applications/flash_attention_v2
     ${CUTLASS_DIR}/tools/util/include
     ${CUTLASS_DIR}/examples/common
     ${CUTLASS_DIR}/examples/06_bmg_flash_attention
-    ${CUTLASS_DIR}/examples/12_xe20_moe_gemm_cute_interface
+    ${CUTLASS_DIR}/examples/12_bmg_moe_gemm_cute_interface
   )
   include(${CMAKE_CURRENT_LIST_DIR}/sdpa_generation.cmake)
-  include(${CMAKE_CURRENT_LIST_DIR}/sycl_tla_generation.cmake)
+  if(NOT ARK_SPARSE_BF16_ONLY)
+    include(${CMAKE_CURRENT_LIST_DIR}/sycl_tla_generation.cmake)
+  endif()
 endif()
 
 pybind11_add_module(${PY_NAME} ${SRCS} ${HEADERS} ${SDPA_GENERATED_SRCS} ${SYCL_TLA_GENERATED_SRCS})
@@ -180,6 +205,13 @@ endif()
 if(ARK_RESCALE)
     target_compile_definitions(${PY_NAME} PRIVATE ARK_RESCALE=1)
 endif()
+
+if(ARK_SPARSE_BF16_ONLY)
+  target_compile_definitions(${PY_NAME} PRIVATE ARK_SPARSE_BF16_ONLY=1)
+endif()
+
+target_compile_definitions(${PY_NAME} PRIVATE
+  ARK_SPARSE_SCHEDULE_BARRIER_PERIOD=${ARK_SPARSE_SCHEDULE_BARRIER_PERIOD})
 
 if(ARK_XPU AND ARK_SYCL_TLA)
   target_compile_definitions(${PY_NAME} PRIVATE ARK_SYCL_TLA=1 CUTLASS_ENABLE_SYCL=1 SYCL_INTEL_TARGET=1)
