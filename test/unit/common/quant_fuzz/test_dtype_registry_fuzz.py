@@ -171,11 +171,6 @@ _FP16_CODE_OVERFLOW_REASON = (
 # Tunable INT kernels that compute ``round_ste(tensor / scale + v)`` in the weight dtype.
 FP16_CODE_OVERFLOW = ("int_sym", "int_asym", "int_sym_gptq", "int_asym_float_zp")
 
-# Float-zp kernels round ``x / s`` *before* adding the fractional zero point, so interior values sit
-# on ``s * k`` while the clamped ends sit on ``m + s * q``: up to ``2**bits + 1`` levels per group.
-# The resulting q4_1/q5_1 export mismatch is pinned in gguf_fuzz/test_gguf_roundtrip_fuzz.py.
-LEVELS_UNCHECKED = {"int_asym_float_zp", "opt_rtn_int_asym_float_zp"}
-
 
 def _float_zp_reciprocal_overflows(x, config, scale_dtype, mode):
     """Some group's fp16 scale lies in the overflow window (see ``_FLOAT_ZP_RECIPROCAL_REASON``)."""
@@ -271,7 +266,7 @@ def _check_contract(key, x, config, scale_dtype, make_kwargs, mode):
     xd, qd = to_f64(x), to_f64(qdq)
 
     bits = config["bits"]
-    if key not in LEVELS_UNCHECKED and 2**bits < _groups(qd, config["group_size"]).shape[-1]:
+    if 2**bits < _groups(qd, config["group_size"]).shape[-1]:
         levels = _distinct_per_group(qd, config["group_size"])
         assert_where(levels <= 2**bits, f"more than 2**{bits} distinct values in a group", levels=levels)
 
