@@ -242,6 +242,16 @@ def render_chat_sample(tokenizer, text, system_prompt=None, tools=None):
             return tokenizer.apply_chat_template(message_modified, **template_kwargs)
 
 
+def tokenize_rendered_chat(tokenizer, texts, seqlen):
+    """Tokenize text that was already rendered with the chat template.
+
+    Chat templates such as Llama 3's or Gemma's emit the BOS token themselves, so the
+    tokenizer must not add special tokens again (``apply_chat_template(tokenize=True)``
+    does the same). Otherwise every calibration sample starts with two BOS tokens.
+    """
+    return tokenizer(texts, truncation=True, max_length=seqlen, add_special_tokens=False)
+
+
 def apply_chat_template_to_samples(samples, tokenizer, seqlen, system_prompt=None, tools=None):
     """Render samples with the tokenizer chat template.
 
@@ -265,7 +275,7 @@ def apply_chat_template_to_samples(samples, tokenizer, seqlen, system_prompt=Non
     for idx, text in enumerate(samples):
         sample_tools = tools[idx] if (tools is not None and idx < len(tools)) else None
         rendered_messages.append(render_chat_sample(tokenizer, text, system_prompt, sample_tools))
-    example = tokenizer(rendered_messages, truncation=True, max_length=seqlen)
+    example = tokenize_rendered_chat(tokenizer, rendered_messages, seqlen)
     return example
 
 
@@ -290,6 +300,9 @@ def _make_map_fingerprint(dataset, tokenizer, seqlen, apply_chat_template, syste
         str(system_prompt),
         text_key,
     ]
+    if apply_chat_template:
+        # Invalidates caches built when rendered chat text was tokenized with special tokens (double BOS).
+        parts.append("chat-template-no-special-tokens")
     return hashlib.sha256("|".join(parts).encode()).hexdigest()
 
 
@@ -377,7 +390,7 @@ def get_pile_dataset(
     Args:
     tokenizer: The tokenizer to be used for tokenization.
     seqlen: The maximum sequence length.
-    data_name: The name of the dataset.
+    dataset_name: The name of the dataset.
     split: The data split to be used (e.g., "train", "test").
     seed: The random seed for shuffling the dataset.
     apply_chat_template: Whether to apply chat template in tokenization.
@@ -498,7 +511,7 @@ def get_cci3_hq_dataset(
     Args:
     tokenizer: The tokenizer to be used for tokenization.
     seqlen: The maximum sequence length.
-    data_name: The name of the dataset.
+    dataset_name: The name of the dataset.
     split: The data split to be used (e.g., "train", "test").
     seed: The random seed for shuffling the dataset.
     apply_chat_template: Whether to apply chat template in tokenization.
@@ -535,7 +548,7 @@ def get_github_code_clean_dataset(
     Args:
     tokenizer: The tokenizer to be used for tokenization.
     seqlen: The maximum sequence length.
-    data_name: The name of the dataset.
+    dataset_name: The name of the dataset.
     split: The data split to be used (e.g., "train", "test").
     seed: The random seed for shuffling the dataset.
     apply_chat_template: Whether to apply chat template in tokenization.
@@ -736,7 +749,13 @@ def get_competition_math_dataset(
     # The chat template (when requested) is already rendered per-sample in the
     # loop below, so tokenize the resulting "text" plainly here to avoid applying
     # the template a second time (which would duplicate role markers/prompts).
-    tokenizer_function = get_tokenizer_function(tokenizer, seqlen)
+    if apply_chat_template:
+
+        def tokenizer_function(examples):
+            return tokenize_rendered_chat(tokenizer, examples["text"], seqlen)
+
+    else:
+        tokenizer_function = get_tokenizer_function(tokenizer, seqlen)
 
     # competition_math is small; load it fully instead of streaming.
     # Always use the canonical Hub repo id (the short "competition_math" alias
@@ -1066,7 +1085,7 @@ def get_ultradata_agent_dataset(
 
     calib_dataset = datasets.Dataset.from_list([{"text": t} for t in texts])
     calib_dataset = calib_dataset.map(
-        lambda examples: tokenizer(examples["text"], truncation=True, max_length=seqlen),
+        lambda examples: tokenize_rendered_chat(tokenizer, examples["text"], seqlen),
         batched=True,
         remove_columns=["text"],
     )
@@ -1159,7 +1178,7 @@ def get_new_chinese_title_dataset(
         apply_chat_template: Whether to apply chat template in tokenization.
 
         Returns: A default tokenizer function that applies the provided tokenizer with truncation and a maximum length
-        of seqlen to the "text" field of examples.
+        of seqlen to the "content" field of examples.
         """
 
         def default_tokenizer_function(examples):
@@ -1207,7 +1226,7 @@ def get_mbpp_dataset(
     Args:
     tokenizer: The tokenizer to be used for tokenization.
     seqlen: The maximum sequence length.
-    data_name: The name of the dataset.
+    dataset_name: The name of the dataset.
     split: The data split to be used (e.g., "train", "test").
     seed: The random seed for shuffling the dataset.
     apply_chat_template: Whether to apply chat template in tokenization.
@@ -1324,7 +1343,7 @@ def get_local_dataset(
     Args:
     tokenizer: The tokenizer to be used for tokenization.
     seqlen: The maximum sequence length.
-    data_name: The name or path of the dataset, which is a json or jsonl file.
+    dataset_name: The name or path of the dataset, which is a json or jsonl file.
     split: The data split to be used (e.g., "train", "test").
     seed: The random seed for shuffling the dataset.
     apply_chat_template: Whether to apply chat template in tokenization.

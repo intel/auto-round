@@ -236,6 +236,19 @@ def _check_tensor_ops(mesh):
         error = ParallelTensorOps.local(layer.weight).square().sum()
         torch.testing.assert_close(ParallelTensorOps.weight_sum(layer.weight, error), reference.weight.square().sum())
 
+    layer = torch.nn.Linear(8, 8, bias=True)
+    reference = copy.deepcopy(layer)
+    style = ColwiseParallel()
+    style.shard_param(layer, "weight", mesh)
+    style.shard_param(layer, "bias", mesh)
+    scale = torch.linspace(0.5, 1.5, 4)
+    ParallelTensorOps.divide_outputs(layer, scale)
+    with torch.no_grad():
+        reference.weight[-4:].div_(scale.view(-1, 1))
+        reference.bias[-4:].div_(scale)
+    torch.testing.assert_close(layer.weight.full_tensor(), reference.weight)
+    torch.testing.assert_close(layer.bias.full_tensor(), reference.bias)
+
 
 def _block_worker(rank, rendezvous, checkpoint, device_type="cpu"):
     from torch.distributed.tensor import DTensor

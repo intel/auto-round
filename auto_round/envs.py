@@ -30,6 +30,8 @@ if TYPE_CHECKING:
     AR_AUTO_SCHEME_BATCH_SIZE: int | None = None
     AR_AUTO_SCHEME_CACHE: str | None = None
     AR_AUTO_SCHEME_NO_SERIAL_FALLBACK: bool = False
+    AR_AUTO_SCHEME_LOSS: str = "ce"
+    AR_AUTO_SCHEME_TOPK: int = 128
     AR_ENABLE_AUTO_SCHEME_PARALLEL: bool = True
     AR_NVFP4_E5M3_CACHE_HP_WEIGHT: bool = False
     AR_DISK_STREAM_MODEL: bool = False
@@ -75,6 +77,14 @@ def _get_non_negative_int_env(name: str, default: int) -> int:
         raise ValueError(f"{name} must be a non-negative integer, got {raw!r}") from exc
     if value < 0:
         raise ValueError(f"{name} must be a non-negative integer, got {raw!r}")
+    return value
+
+
+def _get_choice_env(name: str, default: str, choices: tuple[str, ...]) -> str:
+    """Read a case-insensitive env var restricted to ``choices``."""
+    value = os.getenv(name, default).strip().lower()
+    if value not in choices:
+        raise ValueError(f"{name} must be one of {choices}, got {value!r}")
     return value
 
 
@@ -158,6 +168,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Stores persistent AutoScheme scoring results independently from AR_WORK_SPACE,
     # whose contents are temporary working data and may be cleaned after a run.
     "AR_AUTO_SCHEME_CACHE": lambda: os.getenv("AR_AUTO_SCHEME_CACHE", None),
+    # Selects the objective used for AutoScheme scoring. KL modes distill from
+    # the same model's unquantized logits.
+    "AR_AUTO_SCHEME_LOSS": lambda: _get_choice_env("AR_AUTO_SCHEME_LOSS", "ce", ("ce", "reverse_kl", "topk_kl")),
+    "AR_AUTO_SCHEME_TOPK": lambda: _get_optional_positive_int_env("AR_AUTO_SCHEME_TOPK") or 128,
     "AR_AUTO_SCHEME_NO_SERIAL_FALLBACK": lambda: os.getenv("AR_AUTO_SCHEME_NO_SERIAL_FALLBACK", "0").lower()
     in ("1", "true", "yes"),
     # Enables AutoScheme to score schemes in parallel. Enabled by default;
