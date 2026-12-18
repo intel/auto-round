@@ -85,10 +85,6 @@ def test_group_size_returns_int_or_int_tuple_or_value_error(text):
         assert type(parsed) is int
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="fuzz-found: a comma-free --group_size such as ' 64' or '+64' parses to the 1-tuple (64,) instead of 64",
-)
 @given(value=st.integers(1, 4096), wrap=st.sampled_from([" {}", "{} ", "+{}", "\t{}"]))
 def test_group_size_without_commas_is_an_int(value, wrap):
     parsed = _parse_group_size(wrap.format(value))
@@ -184,11 +180,6 @@ def test_layer_config_parser_only_raises_value_error(text):
         pass
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="fuzz-found: parse_layer_config_arg returns non-dict JSON values (e.g. '5', '[1]', 'null') although it is "
-    "annotated '-> dict' and the CLI fallback path raises '--layer_config must parse to a dictionary'",
-)
 @given(value=st.one_of(st.integers(), st.booleans(), st.none(), st.lists(st.integers(), max_size=3)))
 def test_layer_config_rejects_json_that_is_not_an_object(value):
     with pytest.raises(ValueError):
