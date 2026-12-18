@@ -46,12 +46,6 @@ E0M4_GRID = (0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75)
 _MANTISSA_BITS = {torch.float32: 23, torch.bfloat16: 7, torch.float16: 10}
 CODE_DTYPES = (torch.uint8, torch.int16, torch.int32, torch.int64)
 
-_E2M1_NARROW_DECODE_REASON = (
-    "fuzz-found: decode_e2m1 casts the scale to the decode dtype before multiplying, so an FP16 decode "
-    "flushes scales below 2**-24 to zero and turns scales above 2**15 into inf (code 0 -> NaN) even "
-    "where code * scale is representable in FP16"
-)
-
 
 def _fp4_packers():
     return {"export": pack_fp4_export, "experimental": pack_fp4_experimental}
@@ -258,7 +252,6 @@ def test_e2m1_decode_is_correctly_rounded_for_representable_scales(dtype, data):
     assert torch.equal(decode_e2m1(codes, scales, dtype=dtype), expected)
 
 
-@pytest.mark.xfail(reason=_E2M1_NARROW_DECODE_REASON, strict=True)
 @given(
     code=st.sampled_from((6, 7, 14, 15)),
     exponent=st.sampled_from((-26, -25)),
