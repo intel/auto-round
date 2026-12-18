@@ -161,6 +161,28 @@ def error_hint(text: str, width: int = 200) -> str:
     return (lines[-1] if lines else (text.strip().splitlines() or [""])[-1])[:width]
 
 
+# Frames that only run while the quantized artifact is being loaded (lm-eval HFLM init, probe loaders).
+_LOAD_FRAMES = frozenset(
+    {
+        "from_pretrained",
+        "create_from_arg_string",
+        "convert_hf_model",
+        "post_init",
+        "load_state_dict",
+        "_load_pipeline",
+        "_load_quantized_denoiser",
+    }
+)
+_FRAME_RE = re.compile(r'^\s*File "[^"]+", line \d+, in (\S+)', re.MULTILINE)
+
+
+def failure_stage(text: str) -> str:
+    """``FAIL-load`` if the last traceback died while loading the artifact, else ``FAIL-infer``."""
+    tracebacks = text.split("Traceback (most recent call last):")
+    frames = set(_FRAME_RE.findall(tracebacks[-1])) if len(tracebacks) > 1 else set()
+    return "FAIL-load" if frames & _LOAD_FRAMES else "FAIL-infer"
+
+
 def find_artifact(out_dir: Path) -> Path | None:
     """GGUF file, diffusion pipeline dir, or the HF checkpoint dir produced under ``out_dir``."""
     if not out_dir.is_dir():

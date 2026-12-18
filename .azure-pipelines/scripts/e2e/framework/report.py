@@ -107,7 +107,7 @@ def find_regressions(cur: dict, prev: dict, tol: float) -> dict[tuple[str, str],
 def compare(current: Path, previous: Path, tol: float) -> int:
     cur, prev = load_results(current), load_results(previous)
     if not prev:
-        print(f"no previous results under {previous}; nothing to compare")
+        print(f"NO_BASELINE: no previous results under {previous}; regressions were not checked")
         return 0
     regressions = find_regressions(cur, prev, tol)
     for (device, case), text in regressions.items():
@@ -190,16 +190,17 @@ def render_html(cur: dict, prev: dict, tol: float, title: str, meta: str) -> str
         ("PASS", "\u2714 PASS", counts["PASS"], f'{100 * counts["PASS"] / max(total, 1):.1f}%'),
         ("FAIL", "\u2716 FAIL", counts["FAIL"], ""),
         ("SKIP", "\u26a0 SKIP", counts["SKIP"], ""),
-        ("REG", "\u2193 Regressions", len(regressions), f"tol {tol}"),
+        ("REG", "\u2193 Regressions", len(regressions) if prev else "N/A", f"tol {tol}" if prev else "no baseline"),
         ("muted", "Machine time", f'{sum(g["secs"] for g in groups.values()) / 3600:.1f} h', ""),
     ]
-    compared = "compared with previous run" if prev else "no previous run to compare"
+    compared = "compared with previous run" if prev else "no previous run: regressions not checked"
+    reg_text = f"{len(regressions)} regressions" if prev else "regressions not checked"
     parts = [
         f"<h1>{esc(title)}</h1>",
         f'<p class="muted">{esc(meta)} &middot; generated {time.strftime("%Y-%m-%d %H:%M:%S")} &middot; {compared}</p>',
         '<nav><a href="#groups">Groups</a> | <a href="#issues">Failures &amp; regressions</a> | '
         + '<a href="#accuracy">Accuracy</a> | <a href="#all">All cases</a></nav>',
-        f'<h2 class="{verdict.split()[1][:4]}">{verdict}: {counts["FAIL"]} failed, {len(regressions)} regressions</h2>',
+        f'<h2 class="{verdict.split()[1][:4]}">{verdict}: {counts["FAIL"]} failed, {reg_text}</h2>',
         '<div class="kpis">'
         + "".join(f'<div class="kpi"><span class="{c}">{t}</span><b>{v}</b>{sub}</div>' for c, t, v, sub in kpis)
         + "</div>",

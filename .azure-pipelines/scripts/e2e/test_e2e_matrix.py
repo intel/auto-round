@@ -63,7 +63,7 @@ def _probe(case: Case, e2e, art: Path, log: Path, timeout: int, cmds: list[str],
         raise CaseFailure("FAIL-timeout", f"{case.check} probe exceeded {timeout}s", log)
     result = runner.parse_probe(res.text) if res.rc == 0 else None
     if result is None:
-        raise CaseFailure("FAIL-infer", runner.error_hint(res.text), log)
+        raise CaseFailure(runner.failure_stage(res.text), runner.error_hint(res.text), log)
     return result
 
 
@@ -141,7 +141,7 @@ def _run_case(case: Case, e2e, cmds: list[str]) -> tuple[float | None, float | N
         if res.timed_out:
             raise CaseFailure("FAIL-timeout", f"lm-eval exceeded {remaining}s", check_log)
         if acc is None:
-            raise CaseFailure("FAIL-infer", runner.error_hint(res.text), check_log)
+            raise CaseFailure(runner.failure_stage(res.text), runner.error_hint(res.text), check_log)
         if case.check == "load":
             return (*_check_ppl(case, e2e, res.text, limit, check_log), got)
         e2e.acc[case.id] = acc

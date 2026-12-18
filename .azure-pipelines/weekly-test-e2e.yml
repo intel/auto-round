@@ -129,6 +129,8 @@ stages:
               python .azure-pipelines/scripts/e2e/framework/report.py compare --current $(DOWNLOAD_PATH)/current \
                 --previous $(DOWNLOAD_PATH)/previous | tee $(DOWNLOAD_PATH)/summary/regressions.txt
               [ $? -ne 0 ] && echo "##vso[task.logissue type=warning]e2e regressions vs previous weekly run"
+              grep -q '^NO_BASELINE' $(DOWNLOAD_PATH)/summary/regressions.txt \
+                && echo "##vso[task.logissue type=warning]no previous e2e_summary from main; regressions were not checked"
               python .azure-pipelines/scripts/e2e/framework/report.py html --current $(DOWNLOAD_PATH)/current \
                 --previous $(DOWNLOAD_PATH)/previous --output $(DOWNLOAD_PATH)/summary/report.html \
                 --meta "$(Build.SourceBranchName) @ $(Build.SourceVersion) · build $(Build.BuildNumber) · $(Build.Reason)" \

@@ -38,7 +38,7 @@ CI：`.azure-pipelines/weekly-test-e2e.yml`（每周）。
 | `engine_vllm` | XPU | 用 vLLM 加载 `auto_round` / `auto_gptq` / `auto_awq` / `llm_compressor` 产物 |
 
 汇总中的用例状态：`PASS`、`SKIP-deps`（缺少检查器依赖）、`FAIL-timeout`、`FAIL-quant`、`FAIL-nan`、
-`FAIL-compile`（仅 XPU）、`FAIL-export`、`FAIL-infer`、`FAIL-acc`、`FAIL-keyword`、`FAIL-layout`、
+`FAIL-compile`（仅 XPU）、`FAIL-export`、`FAIL-load`（eval/探针加载产物失败）、`FAIL-infer`（加载成功后运行失败）、`FAIL-acc`、`FAIL-keyword`、`FAIL-layout`、
 `FAIL-baseline`、`FAIL-order`。
 
 ### 运行
@@ -92,7 +92,7 @@ HTML 报告在 *All cases* 表的 *Command* 列中展示。除非设置 `E2E_KEE
 
 `weekly-test-e2e.yml` 每周六 02:00（北京时间）运行。每个分组是一个独立 job（CPU 在 `INTEL-CPU`，
 XPU 在 `B60`），有各自的 job 超时。`Summary` stage 合并所有 `results_*.jsonl`，发布 `e2e_summary`
-artifact（含 `summary.txt`、`regressions.txt` 和自包含的 `report.html`），并与上一次每周运行对比报告回退。不由 PR 触发；也可手动运行，并可通过 `cpuGroups`/`xpuGroups`/`caseFilter` 参数缩小范围。
+artifact（含 `summary.txt`、`regressions.txt` 和自包含的 `report.html`），并与 `main` 上一次每周运行对比报告回退；没有该基线时，报告中的回退数显示为 `N/A`，并在该 stage 给出警告。不由 PR 触发；也可手动运行，并可通过 `cpuGroups`/`xpuGroups`/`caseFilter` 参数缩小范围。
 所有模型都直接从 Hugging Face Hub 下载（不使用本地镜像）。pipeline 需要配置 secret 变量 `HF_TOKEN`，
 且该 token 需已获得 gated 模型 `meta-llama/Llama-3.2-1B`、`black-forest-labs/FLUX.1-schnell`
 和 `black-forest-labs/FLUX.1-dev`（tiny FLUX 冒烟用例仅使用其配置文件构建，不下载权重）的访问权限。

@@ -40,7 +40,7 @@ CI: `.azure-pipelines/weekly-test-e2e.yml` (weekly).
 
 Case status values in the summary: `PASS`, `SKIP-deps` (checker module missing),
 `FAIL-timeout`, `FAIL-quant`, `FAIL-nan`, `FAIL-compile` (XPU only), `FAIL-export`,
-`FAIL-infer`, `FAIL-acc`, `FAIL-keyword`, `FAIL-layout`, `FAIL-baseline`, `FAIL-order`.
+`FAIL-load` (artifact failed to load for eval/probe), `FAIL-infer` (loaded, then failed while running), `FAIL-acc`, `FAIL-keyword`, `FAIL-layout`, `FAIL-baseline`, `FAIL-order`.
 
 ### Running
 
@@ -97,7 +97,7 @@ Environment variables:
 `weekly-test-e2e.yml` runs every Saturday 02:00 (Asia/Shanghai). Each group is a separate job
 (CPU on `INTEL-CPU`, XPU on `B60`) with its own job timeout. A `Summary` stage merges all
 `results_*.jsonl`, publishes the `e2e_summary` artifact (`summary.txt`, `regressions.txt` and a self-contained
-`report.html`) and reports regressions against the previous weekly run. It is not triggered by PRs; it can also be run manually, narrowed via the `cpuGroups`/`xpuGroups`/`caseFilter` parameters.
+`report.html`) and reports regressions against the previous weekly run on `main`; without that baseline the report shows regressions as `N/A` and the stage raises a warning. It is not triggered by PRs; it can also be run manually, narrowed via the `cpuGroups`/`xpuGroups`/`caseFilter` parameters.
 All models are downloaded from the Hugging Face Hub (no local mirrors). The pipeline needs the `HF_TOKEN` secret
 variable, and the token must have access to the gated `meta-llama/Llama-3.2-1B`, `black-forest-labs/FLUX.1-schnell`
 and `black-forest-labs/FLUX.1-dev` (tiny FLUX smoke case builds from its configs only, no weights).
