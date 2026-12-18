@@ -418,6 +418,78 @@ def test_dense_s4_dpas_default_launches():
     assert launches == expected
 
 
+def _check_dense_s4_split4_graph_replay(device):
+    torch.xpu.set_device(device)
+    n, k, blocksize = 2048, 12288, 128
+    rows = (1, 8, 65)
+    activation, packw, bias, reference = _ark_case(128, n=n, k=k, blocksize=blocksize)
+    graph_input = activation[: rows[-1]].clone()
+    capture_stream = torch.xpu.Stream()
+    graph = torch.xpu.XPUGraph()
+
+    def woq(input_tensor):
+        return ark.woqgemm(input_tensor, packw, bias, n, k, blocksize, COMPUTE_TYPE, WEIGHT_TYPE, SCALE_TYPE, ASYM)
+
+    capture_stream.wait_stream(torch.xpu.current_stream())
+    with torch.xpu.stream(capture_stream):
+        woq(activation[:1])
+    with torch.xpu.graph(graph, stream=capture_stream):
+        outputs = [woq(graph_input[:m]) for m in rows]
+
+    capture_stream.synchronize()
+    graph.replay()
+    _sync_xpu()
+    for m, output in zip(rows, outputs):
+        torch.testing.assert_close(output.cpu(), reference[:m], rtol=0.01, atol=0.02)
+
+    with torch.xpu.stream(capture_stream):
+        eager_output = woq(activation)
+    capture_stream.synchronize()
+    torch.testing.assert_close(eager_output.cpu(), reference, rtol=0.01, atol=0.02)
+    torch.xpu.empty_cache()
+
+    graph_input.neg_()
+    graph.replay()
+    _sync_xpu()
+    negated_reference = 2 * bias.cpu() - reference
+    for m, output in zip(rows, outputs):
+        torch.testing.assert_close(output.cpu(), negated_reference[:m], rtol=0.01, atol=0.02)
+
+
+def test_dense_s4_dpas_split4_graph_capture():
+    if not hasattr(torch, "xpu") or not torch.xpu.is_available() or not hasattr(torch.xpu, "XPUGraph"):
+        pytest.skip("Requires XPU with XPUGraph support")
+
+    env = dict(os.environ, ARK_VERBOSE="1")
+    env.pop(M1_SPLIT4_SWITCH, None)
+    device = torch.xpu.current_device()
+    script = (
+        "from test_woq_s4 import _check_dense_s4_split4_graph_replay; " f"_check_dense_s4_split4_graph_replay({device})"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parent,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    prefix = "[ARK_WOQ_S4_DPAS] launch:dpas_w4a16_dense_policy_"
+    launches = [line for line in result.stdout.splitlines() if line.startswith(prefix)]
+    expected = [
+        (1, "m_4_n128_k64_split4"),
+        (1, "m_4_n128_k64_split4"),
+        (8, "m_8_n128_k64_split4"),
+        (65, "m_128_n256_k32_split4"),
+        (128, "m_128_n256_k32_split4"),
+    ]
+    assert launches == [
+        f"{prefix}{route} m={m} n=2048 k=12288 blocksize=128 scale_layout=group_n" for m, route in expected
+    ]
+
+
 def test_dense_s4_dpas_split4_scratch_growth(monkeypatch):
     if not hasattr(torch, "xpu") or not torch.xpu.is_available():
         raise unittest.SkipTest("No XPU Device")

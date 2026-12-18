@@ -48,7 +48,7 @@ ARK 算子已集成到以下项目：
 
 K64 split-K4（`M=1`）**默认开启**。调用满足以下条件时走 split-K4：`N <= 65536` 且 `N % 128 == 0`，`K` 可均分为 4 段且每段与分组边界对齐（`K % (4*max(64, blocksize)) == 0`），打包权重大于 8 MiB（INT4 元素数 `K*N > 16 * 1024 * 1024`）。设置 `ARK_WOQ_S4_DPAS_SPLIT_K4_M1=0` 可显式回退到 GEMV。
 
-split-K4 路由支持 `32` 到 `4096` 范围内为 2 的幂的 group size，与 `M>1` dense S4 DPAS 路由一致。该路由还要求对称 INT4 权重、FP16 内核输入输出、group-major FP16 scale，以及未处于图录制状态的有序队列。`M=1` 从同一队列与多行路由共享的缓冲区申请 1 MiB FP32 临时空间（`4 * 65536` 个 float），缓冲区按需增长。四份 FP32 partial 求和后加一次可选 bias，再转为 FP16。Split-K 改变累加顺序，输出不保证与不切分 DPAS 逐位相等。
+split-K4 路由支持 `32` 到 `4096` 范围内为 2 的幂的 group size，与 `M>1` dense S4 DPAS 路由一致。该路由还要求对称 INT4 权重、FP16 内核输入输出、group-major FP16 scale，以及有序队列。Eager 执行时，`M=1` 从同一队列与多行路由共享的缓冲区申请 1 MiB FP32 临时空间（`4 * 65536` 个 float），缓冲区按需增长。PyTorch XPU Graph 录制时，单行和多行都改为从图内存池分配 `4 * M * N` 个 FP32 元素，不依赖 eager 缓冲区，也不需要预热临时空间。四份 FP32 partial 求和后加一次可选 bias，再转为 FP16。Split-K 改变累加顺序，输出不保证与不切分 DPAS 逐位相等。
 
 不满足这些条件的单行调用回退到 GEMV。dtype 转换不变。split-K4 调度检查的是内核 dtype，因此已转为 FP16 的 BF16 输入也可能命中。8 MiB 打包权重门槛让小规模调用继续走 GEMV，避免内核启动与临时空间开销抵消 split-K4 的收益。
 

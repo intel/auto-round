@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -560,6 +561,8 @@ class XpuWrapper {
     }
   }
 
+  using WoqGraphPartials = std::function<float*(size_t)>;
+
 #if defined(ARK_XPU) && defined(ARK_SYCL_TLA)
   static constexpr size_t kWoqS4DpasMaxM = 128;
   static constexpr int kWoqS4SplitK4MaxN = 65536;
@@ -570,7 +573,12 @@ class XpuWrapper {
   static constexpr size_t kWoqS4SplitK4MinKN = 16 * 1024 * 1024;
   static constexpr size_t kWoqS4SplitK4ScratchLoc = 15;
 
-  static float* woq_get_s4_split4_scratch(sycl::queue* queue, size_t bytes) {
+  static float* woq_get_s4_split4_scratch(sycl::queue* queue, size_t bytes,
+                                         const WoqGraphPartials& allocate_graph_partials, size_t eager_min_bytes = 0) {
+    if (queue->ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) {
+      return allocate_graph_partials ? allocate_graph_partials(bytes / sizeof(float)) : nullptr;
+    }
+    bytes = std::max(bytes, eager_min_bytes);
     auto* pool = DeviceMemoryPool::Instance();
     const size_t current_bytes = pool->get_scratch_size(kWoqS4SplitK4ScratchLoc, queue);
     if (current_bytes != 0 && current_bytes < bytes) queue->wait_and_throw();
@@ -600,7 +608,8 @@ class XpuWrapper {
   }
 
   static bool woq_try_s4_dpas_split4(sycl::queue* queue, QuantParam* params, const void* matA, const void* blobB,
-                                    void* matC, const void* bias, BTLA_DTYPE outt, size_t blob_count) {
+                                      void* matC, const void* bias, BTLA_DTYPE outt, size_t blob_count,
+                                      const WoqGraphPartials& allocate_graph_partials) {
     using namespace dense_woq_s4_dpas;
     // Enabled by default; the env var is an escape hatch to force GEMV.
     const char* setting = std::getenv("ARK_WOQ_S4_DPAS_SPLIT_K4_M1");
@@ -612,11 +621,10 @@ class XpuWrapper {
         static_cast<size_t>(params->k) * params->n <= kWoqS4SplitK4MinKN) {
       return false;
     }
-    if (!queue->is_in_order() || queue->ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) {
-      return false;
-    }
-    constexpr size_t scratch_bytes = kSplitK4Parts * kWoqS4SplitK4MaxN * sizeof(float);
-    auto* partials = woq_get_s4_split4_scratch(queue, scratch_bytes);
+    if (!queue->is_in_order()) return false;
+    constexpr size_t eager_min_bytes = kSplitK4Parts * kWoqS4SplitK4MaxN * sizeof(float);
+    const size_t scratch_bytes = kSplitK4Parts * static_cast<size_t>(params->n) * sizeof(float);
+    auto* partials = woq_get_s4_split4_scratch(queue, scratch_bytes, allocate_graph_partials, eager_min_bytes);
     if (!partials) return false;
     const auto* scales = reinterpret_cast<const int8_t*>(blobB) + get_dpas_scale_offset(params);
     if (env_params::Instance()->verbose <= 1) {
@@ -631,7 +639,7 @@ class XpuWrapper {
 
   static bool woq_try_s4_dpas_split4_mgt1(sycl::queue* queue, size_t m, QuantParam* params, const void* matA,
                                         const void* blobB, void* matC, const void* bias, BTLA_DTYPE outt,
-                                        size_t blob_count) {
+                                          size_t blob_count, const WoqGraphPartials& allocate_graph_partials) {
     using namespace dense_woq_s4_dpas;
     if (m < 2 || params->n < 256 || params->n > 3072 || params->n % woq_s4_dpas_tile_n(m, params) != 0 ||
         outt != BTLA_DTYPE::F16 || !has_dpas_scale_layout(params, blob_count) ||
@@ -639,11 +647,9 @@ class XpuWrapper {
         static_cast<size_t>(params->k) * params->n <= kWoqS4SplitK4MinKN) {
       return false;
     }
-    if (!queue->is_in_order() || queue->ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) {
-      return false;
-    }
+    if (!queue->is_in_order()) return false;
     const size_t scratch_bytes = kSplitK4Parts * m * static_cast<size_t>(params->n) * sizeof(float);
-    auto* partials = woq_get_s4_split4_scratch(queue, scratch_bytes);
+    auto* partials = woq_get_s4_split4_scratch(queue, scratch_bytes, allocate_graph_partials);
     if (!partials) return false;
     const auto* scales = reinterpret_cast<const int8_t*>(blobB) + get_dpas_scale_offset(params);
     const auto launch = [&](auto run, int tile_m, int tile_n, int tile_k) {
@@ -668,7 +674,8 @@ class XpuWrapper {
   }
 
   static bool woq_try_s4_dpas(sycl::queue* q, size_t m, QuantParam* p, const void* matA, const void* blobB,
-                              void* matC, const void* bias, BTLA_DTYPE outt, size_t blob_count) {
+                              void* matC, const void* bias, BTLA_DTYPE outt, size_t blob_count,
+                              const WoqGraphPartials& allocate_graph_partials) {
     if (p->weight_type != BTLA_DTYPE::S4 || p->scale_type != BTLA_DTYPE::F16 || outt != BTLA_DTYPE::F16 || p->asym) {
       return false;
     }
@@ -698,7 +705,7 @@ class XpuWrapper {
       }                                                                            \
     } while (false);
 
-    if (woq_try_s4_dpas_split4_mgt1(q, m, p, matA, blobB, matC, bias, outt, blob_count)) {
+    if (woq_try_s4_dpas_split4_mgt1(q, m, p, matA, blobB, matC, bias, outt, blob_count, allocate_graph_partials)) {
       return true;
     }
     if (m <= 4) {
@@ -726,10 +733,11 @@ class XpuWrapper {
 #endif
 
   static int woq_gemv(sycl::queue* q, size_t m, QuantParam* p, const void* matA, const void* blobB, void* matC,
-                      const void* bias, BTLA_DTYPE outt, size_t blob_count = 0) {
+                      const void* bias, BTLA_DTYPE outt, size_t blob_count = 0,
+                      const WoqGraphPartials& allocate_graph_partials = {}) {
     if (m > 1) {
 #if defined(ARK_XPU) && defined(ARK_SYCL_TLA)
-      return woq_try_s4_dpas(q, m, p, matA, blobB, matC, bias, outt, blob_count) ? 0 : -1;
+      return woq_try_s4_dpas(q, m, p, matA, blobB, matC, bias, outt, blob_count, allocate_graph_partials) ? 0 : -1;
 #else
       return -1;
 #endif
@@ -764,7 +772,8 @@ class XpuWrapper {
     }
     if (p->weight_type == BTLA_DTYPE::S4) {
 #if defined(ARK_XPU) && defined(ARK_SYCL_TLA)
-      if (m == 1 && woq_try_s4_dpas_split4(q, p, matA, blobB, matC, bias, outt, blob_count)) return 0;
+      if (m == 1 && woq_try_s4_dpas_split4(q, p, matA, blobB, matC, bias, outt, blob_count, allocate_graph_partials))
+        return 0;
 #endif
       if (p->scale_type == BTLA_DTYPE::F32) {
         using ST = float;
@@ -909,7 +918,7 @@ class XpuWrapper {
   }
 
   static void woq_gemm(int m, const void* a, const void* b, void* c, const void* bias, BTLA_DTYPE acdt, QuantParam* p,
-                       sycl::queue* q, size_t blob_count = 0) {
+                       sycl::queue* q, size_t blob_count = 0, const WoqGraphPartials& allocate_graph_partials = {}) {
     if (blob_count > 0) {
       auto expected = get_packw_base_size(p);
       if (blob_count < expected) {
@@ -917,7 +926,7 @@ class XpuWrapper {
                                  ") less than expected (" + std::to_string(expected) + ")");
       }
     }
-    auto ret = woq_gemv(q, m, p, a, b, c, bias, acdt, blob_count);
+    auto ret = woq_gemv(q, m, p, a, b, c, bias, acdt, blob_count, allocate_graph_partials);
     if (ret) {
 
       check_compute_type(p);
