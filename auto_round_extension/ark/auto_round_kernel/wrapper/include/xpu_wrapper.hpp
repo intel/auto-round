@@ -629,15 +629,7 @@ class XpuWrapper {
                                         const void* blobB, void* matC, const void* bias, BTLA_DTYPE outt,
                                         size_t blob_count) {
     using namespace dense_woq_s4_dpas;
-    if (m < 2) return false;
-    const char* setting = std::getenv("ARK_WOQ_S4_DPAS_MGT1");
-    const bool split4 = setting && std::strcmp(setting, "split4") == 0;
-    const bool k32_split4 = m > 32 && setting && std::strcmp(setting, "k32_split4") == 0;
-    const bool device_split4 = params->n >= 256 && params->n <= 3072 &&
-                   (!setting || !*setting || std::strcmp(setting, "auto") == 0);
-    if ((!split4 && !k32_split4 && !device_split4) || (!device_split4 && m > 32 && params->n > 2048) ||
-        params->n > kWoqS4SplitK4MaxN ||
-        params->n % woq_s4_dpas_tile_n(m, params) != 0 ||
+    if (m < 2 || params->n < 256 || params->n > 3072 || params->n % woq_s4_dpas_tile_n(m, params) != 0 ||
         outt != BTLA_DTYPE::F16 || !has_dpas_scale_layout(params, blob_count) ||
         params->k % (kSplitK4Parts * std::max(64, params->blocksize)) != 0 ||
         static_cast<size_t>(params->k) * params->n <= kWoqS4SplitK4MinKN) {
@@ -645,30 +637,6 @@ class XpuWrapper {
     }
     if (!queue->is_in_order() || queue->ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) {
       return false;
-    }
-    bool use_k32_split4 = k32_split4;
-    if (device_split4) {
-      const auto device = queue->get_device();
-      uint32_t device_id = 0;
-      try {
-        if (device.has(sycl::aspect::ext_intel_device_id)) {
-          device_id = device.get_info<sycl::ext::intel::info::device::device_id>();
-        }
-      } catch (const sycl::exception&) {
-        device_id = 0;
-      }
-      constexpr uint32_t b60_device_id = 0xe211;
-      constexpr uint32_t b70_device_id = 0xe223;
-      constexpr uint32_t cri_device_id = 0x674f;
-      if (device_id == b60_device_id || device_id == b70_device_id) {
-        use_k32_split4 = m > 32;
-      } else if (device_id == cri_device_id) {
-        if (params->n != 2048 || params->k < 12288) return false;
-        use_k32_split4 = false;
-      } else {
-        if (m < 64 || params->n < 512 || params->n > 2048) return false;
-        use_k32_split4 = true;
-      }
     }
     const size_t scratch_bytes = kSplitK4Parts * m * static_cast<size_t>(params->n) * sizeof(float);
     auto* partials = woq_get_s4_split4_scratch(queue, scratch_bytes);
@@ -684,7 +652,7 @@ class XpuWrapper {
           params->blocksize);
       return true;
     };
-    if (use_k32_split4) {
+    if (m > 32) {
       const int tile_m = m <= 64 ? 64 : 128;
       const auto run = tile_m == 64 ? detail::run_m64_n256_k32_split4_group_n : detail::run_m128_n256_k32_split4_group_n;
       return launch(run, tile_m, 256, 32);

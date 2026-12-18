@@ -30,7 +30,6 @@ SCALE_TYPE = "fp16"
 ASYM = False
 WARMUP_LIMIT = 1000
 M1_SPLIT4_SWITCH = "ARK_WOQ_S4_DPAS_SPLIT_K4_M1"
-MGT1_SPLIT4_SWITCH = "ARK_WOQ_S4_DPAS_MGT1"
 
 
 def _print_config_types():
@@ -367,25 +366,21 @@ def test_dense_s4_dpas_non_tile_aligned_m_accuracy_and_output_bounds():
 
 
 @pytest.mark.parametrize(
-    "m,n,k,policy",
+    "m,n,k",
     [
-        (4, 2048, 12288, "split4"),
-        (8, 2048, 12288, "split4"),
-        (64, 2048, 12288, None),
-        (65, 2048, 12288, None),
-        (32, 3072, 5632, None),
-        (33, 3072, 5632, None),
-        (64, 256, 67584, None),
+        (4, 2048, 12288),
+        (8, 2048, 12288),
+        (64, 2048, 12288),
+        (65, 2048, 12288),
+        (32, 3072, 5632),
+        (33, 3072, 5632),
+        (64, 256, 67584),
     ],
 )
-def test_dense_s4_dpas_split4_mgt1_accuracy_and_output_bounds(monkeypatch, m, n, k, policy):
+def test_dense_s4_dpas_split4_mgt1_accuracy_and_output_bounds(m, n, k):
     if not hasattr(torch, "xpu") or not torch.xpu.is_available():
         raise unittest.SkipTest("No XPU Device")
 
-    if policy is None:
-        monkeypatch.delenv(MGT1_SPLIT4_SWITCH, raising=False)
-    else:
-        monkeypatch.setenv(MGT1_SPLIT4_SWITCH, policy)
     _assert_ark_woqgemm_matches_reference_with_output_bounds(m, n=n, k=k, blocksize=128)
 
 
@@ -394,25 +389,21 @@ def test_dense_s4_dpas_mgt1_default_launches():
         raise unittest.SkipTest("No XPU Device")
 
     device = torch.xpu.current_device()
-    device_id = getattr(torch.xpu.get_device_properties(device), "device_id", None)
-    if device_id is None:
-        pytest.skip("Torch XPU does not report the device ID")
-
-    is_bmg = device_id in (0xE211, 0xE223)
-    is_cri = device_id == 0x674F
     cases = [
-        (2, 2048, 12288, "m_4_n128_k64_split4", "m_4_n128_k64_split4", "m_4_n128"),
-        (4, 2048, 12288, "m_4_n128_k64_split4", "m_4_n128_k64_split4", "m_4_n128"),
-        (8, 2048, 12288, "m_8_n128_k64_split4", "m_8_n128_k64_split4", "m_8_n128"),
-        (8, 2048, 10240, "m_8_n128_k64_split4", "m_8_n128", "m_8_n128"),
-        (32, 3072, 5632, "m_32_n128_k64_split4", "m_32", "m_32"),
-        (33, 3072, 5632, "m_64_n256_k32_split4", "m_64_n256", "m_64_n256"),
-        (33, 2048, 12288, "m_64_n256_k32_split4", "m_64_n256_k64_split4", "m_64_n256"),
-        (63, 2048, 12288, "m_64_n256_k32_split4", "m_64_n256_k64_split4", "m_64_n256"),
-        (64, 2048, 12288, "m_64_n256_k32_split4", "m_64_n256_k64_split4", "m_64_n256_k32_split4"),
-        (64, 3328, 5632, "m_64_n256", "m_64_n256", "m_64_n256"),
+        (2, 2048, 12288, "m_4_n128_k64_split4"),
+        (4, 2048, 12288, "m_4_n128_k64_split4"),
+        (8, 2048, 12288, "m_8_n128_k64_split4"),
+        (8, 2048, 10240, "m_8_n128_k64_split4"),
+        (32, 2048, 12288, "m_32_n128_k64_split4"),
+        (32, 3072, 5632, "m_32_n128_k64_split4"),
+        (33, 3072, 5632, "m_64_n256_k32_split4"),
+        (33, 2048, 12288, "m_64_n256_k32_split4"),
+        (63, 2048, 12288, "m_64_n256_k32_split4"),
+        (64, 2048, 12288, "m_64_n256_k32_split4"),
+        (128, 2048, 12288, "m_128_n256_k32_split4"),
+        (64, 3328, 5632, "m_64_n256"),
     ]
-    shapes = [(m, n, k) for m, n, k, *_ in cases]
+    shapes = [(m, n, k) for m, n, k, _ in cases]
     script = (
         "import torch\n"
         "from test_woq_s4 import _assert_ark_woqgemm_matches_reference_with_output_bounds\n"
@@ -421,7 +412,6 @@ def test_dense_s4_dpas_mgt1_default_launches():
         "    _assert_ark_woqgemm_matches_reference_with_output_bounds(m, n=n, k=k, blocksize=128)\n"
     )
     env = dict(os.environ, ARK_VERBOSE="1")
-    env.pop(MGT1_SPLIT4_SWITCH, None)
     result = subprocess.run(
         [sys.executable, "-c", script],
         cwd=Path(__file__).resolve().parent,
@@ -434,10 +424,7 @@ def test_dense_s4_dpas_mgt1_default_launches():
 
     prefix = "[ARK_WOQ_S4_DPAS] launch:dpas_w4a16_dense_policy_"
     launches = [line for line in result.stdout.splitlines() if line.startswith(prefix)]
-    expected = [
-        f"{prefix}{bmg if is_bmg else cri if is_cri else other} m={m} n={n} k={k} blocksize=128 scale_layout=group_n"
-        for m, n, k, bmg, cri, other in cases
-    ]
+    expected = [f"{prefix}{route} m={m} n={n} k={k} blocksize=128 scale_layout=group_n" for m, n, k, route in cases]
     assert launches == expected
 
 
@@ -445,14 +432,13 @@ def test_dense_s4_dpas_split4_scratch_growth(monkeypatch):
     if not hasattr(torch, "xpu") or not torch.xpu.is_available():
         raise unittest.SkipTest("No XPU Device")
 
-    monkeypatch.setenv(MGT1_SPLIT4_SWITCH, "split4")
     monkeypatch.delenv(M1_SPLIT4_SWITCH, raising=False)
     out_features, in_features, group_size = 2048, 12288, 128
     stream = torch.xpu.Stream()
     with torch.xpu.stream(stream):
         activation, packw, bias, reference = _ark_case(65, n=out_features, k=in_features, blocksize=group_size)
         options = (out_features, in_features, group_size, COMPUTE_TYPE, WEIGHT_TYPE, SCALE_TYPE, ASYM)
-        row_counts = (4, 1, 65)
+        row_counts = (1, 64, 65)
         outputs = [ark.woqgemm(activation[:rows], packw, bias, *options) for rows in row_counts]
 
     stream.synchronize()

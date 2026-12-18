@@ -56,15 +56,11 @@ For eligible weights with group sizes `256` through `4096`, ARK now appends a gr
 
 **Dense W4A16 on XPU (SYCL TLA), `M=2..128`**
 
-By default, eligible calls use the actual SYCL queue's device ID to select the K tile:
+The default policy does not depend on device architecture. For eligible calls with `256 <= N <= 3072`, use K64 split-K4 at `M=2..32` and K32 split-K4 at `M=33..128`.
 
-- BMG (B60 `0xe211`, B70 `0xe223`): for `256 <= N <= 3072`, use K64 split-K4 at `M=2..32` and K32 split-K4 at `M=33..128`.
-- CRI (`0x674f`): K64 split-K4 for `M=2..128`, `N=2048` and `K>=12288`.
-- Other devices, including when the ID cannot be read: K32 split-K4 for `M=64..128` and `512 <= N <= 2048`.
+Calls that do not qualify for split-K4 keep the existing unsplit route if dense DPAS is supported.
 
-Other shapes keep the existing unsplit route. The default applies when `ARK_WOQ_S4_DPAS_MGT1` is unset, empty, or `auto`. Set it to `k32` to disable multi-row splitting, `split4` to request the original K64 route for `M=2..128`, or `k32_split4` to request K32 split-K4 for `M=33..128`. These settings do not affect `M=1`.
-
-Split-K4 retains the requirements above except for `N` alignment: 128 for `M<=32`, 256 for `M>32`. For `M>32`, the explicit `split4` and `k32_split4` modes still require `N<=2048`. `M=32` with a single group falls back to unsplit DPAS. Scratch uses `4 * M * N` FP32 values (16 bytes per output element).
+Split-K4 retains the requirements above except for `N` alignment: 128 for `M<=32`, 256 for `M>32`. `M=32` with a single group falls back to unsplit DPAS. Scratch uses `4 * M * N` FP32 values (16 bytes per output element).
 
 ### Supported Data Types
 
