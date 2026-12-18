@@ -2190,7 +2190,15 @@ class ModelFreeCompressor(_ModelFreeCompressorCore):
         # conservative when the format is not yet known). parse_scheme owns the
         # policy and the message; the scheme is still unresolved here, so pass
         # the raw inputs instead of self.default_scheme.
-        parse_scheme(self.scheme_input, dict(self.user_scheme_overrides or {}), format=format)
+        _, is_auto_scheme, final_attrs = parse_scheme(
+            self.scheme_input, dict(self.user_scheme_overrides or {}), format=format
+        )
+        if not is_auto_scheme:
+            for fmt in str(format or "").lower().replace(" ", "").split(","):
+                if fmt in ("auto_gptq", "gptqmodel"):
+                    from auto_round.export.formats.gptq.format import AutoGPTQFormat
+
+                    AutoGPTQFormat.validate_supported_config(final_attrs, output_format=fmt)
         # Early fallback gate for model-free + AutoScheme: avoid running
         # costly delta-loss selection when format is known incompatible.
         if self._precheck_auto_scheme_fallback(format):

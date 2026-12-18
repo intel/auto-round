@@ -1462,6 +1462,7 @@ class BaseOrchestrator:
         self._resolve_formats()
         self._patch_model()
         self._build_layer_config()
+        self._assert_autogptq_supported()
 
         # Reclaim temporaries from Phases 1-4 (scheme resolution, format
         # parsing, model patching, layer-config walk) before Phase 5
@@ -2288,6 +2289,24 @@ class BaseOrchestrator:
                     "asym), or set AR_ALLOW_W8_ASYM=1 to skip this check."
                 )
 
+    def _assert_autogptq_supported(self) -> None:
+        """Fail before quantization on ``auto_gptq`` bit/asym combinations without loader support."""
+        from auto_round.export.formats.gptq.format import AutoGPTQFormat
+        from auto_round.utils import check_to_quantized
+
+        formats = getattr(self, "formats", None) or ()
+        gptq_formats = [
+            fmt for fmt in formats if isinstance(fmt, AutoGPTQFormat) and not fmt.output_format.startswith("auto_round")
+        ]
+        if not gptq_formats or not self.layer_config:
+            return
+        for fmt in gptq_formats:
+            for layer_name, cfg in self.layer_config.items():
+                if check_to_quantized(cfg):
+                    AutoGPTQFormat.validate_supported_config(
+                        cfg, output_format=fmt.output_format, layer_name=layer_name
+                    )
+
     def quantize_and_save(
         self,
         output_dir: str = "tmp_autoround",
@@ -2353,6 +2372,7 @@ class BaseOrchestrator:
             self.formats = self._resolve_format_string(self.formats)
             self.compress_context.formats = self.formats
         self._assert_w8_asym_exportable()
+        self._assert_autogptq_supported()
         # Derive descriptive export dir after post_init so scheme-resolved attrs are available.
         _fmt_str = format or (self.formats if isinstance(self.formats, str) else "")
         output_dir = self._get_export_dir(output_dir, _fmt_str)

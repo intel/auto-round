@@ -471,6 +471,13 @@ def _replace_by_quant_layers(
                 )
             raise ValueError(f"No compatible backend found for layer {layer_name} with config {config}")
 
+        if layer_backend == "auto_round:fake" and (config.get("act_bits") is None or config.get("act_bits") >= 16):
+            raise ValueError(
+                f"No compatible non-fake backend found for layer {layer_name} with config {config} "
+                f"(packing_format='{packing_format}', device='{target_device}'). "
+                "This quantized model configuration is not supported for loading."
+            )
+
         logger.debug(f"{layer_name}: {layer_backend} backend is used")
 
         # Create and replace layer

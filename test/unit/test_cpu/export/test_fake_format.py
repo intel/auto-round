@@ -16,10 +16,12 @@ import json
 import os
 from types import SimpleNamespace
 
+import pytest
 import torch
 from transformers import AutoModelForCausalLM, OPTConfig, OPTForCausalLM
 
 import auto_round.experimental.qmodules.fake as fake_qmodule
+from auto_round import AutoRound
 from auto_round.experimental.qmodules.fake import FakeActQuantLinear
 from auto_round.export.formats.fake import (
     _normalize_state_dict_keys,
@@ -609,3 +611,88 @@ def test_rewrite_saved_weights_without_orig_layer_for_safetensors(tmp_path):
     assert "model.layers.0.fc1.orig_layer.weight" not in rewritten
     assert "model.layers.0.fc1.weight" in rewritten
     assert "model.layers.0.fc1.bias" in rewritten
+
+
+def test_autogptq_w3_asym_rejected_before_quantization_and_suggests_autoround(tiny_qwen_model_path, tmp_path):
+    ar = AutoRound(tiny_qwen_model_path, bits=3, group_size=64, sym=False, iters=0, disable_opt_rtn=True)
+    with pytest.raises(ValueError, match="auto_round"):
+        ar.quantize_and_save(str(tmp_path / "w3_asym_gptq"), format="auto_gptq")
+
+
+def test_autogptq_w3_asym_rejected_in_regular_flow_before_quantize(tiny_qwen_model_path, tmp_path, monkeypatch):
+    from auto_round.compressors.base import BaseCompressor
+
+    def fail_if_quantize_called(self):
+        raise AssertionError("quantize() must not run when auto_gptq feasibility check fails")
+
+    monkeypatch.setattr(BaseCompressor, "quantize", fail_if_quantize_called)
+
+    ar = AutoRound(
+        tiny_qwen_model_path,
+        bits=3,
+        group_size=64,
+        sym=False,
+        iters=0,
+        disable_opt_rtn=True,
+        disable_model_free=True,
+        device_map="cpu",
+    )
+    with pytest.raises(ValueError, match="auto_round"):
+        ar.quantize_and_save(str(tmp_path / "w3_asym_gptq"), format="auto_gptq")
+
+    ar_mixed = AutoRound(
+        tiny_qwen_model_path,
+        scheme="W4A16",
+        iters=0,
+        disable_opt_rtn=True,
+        disable_model_free=True,
+        device_map="cpu",
+        layer_config={"model.layers.0.self_attn.q_proj": {"bits": 3, "group_size": 64, "sym": False}},
+    )
+    with pytest.raises(ValueError, match="auto_round"):
+        ar_mixed.quantize_and_save(str(tmp_path / "w3_asym_mixed_gptq"), format="auto_gptq")
+
+
+def test_autogptq_w3_asym_succeeds_with_autoround_format(tiny_qwen_model_path, tmp_path):
+    ar = AutoRound(
+        tiny_qwen_model_path,
+        bits=3,
+        group_size=64,
+        sym=False,
+        iters=0,
+        disable_opt_rtn=True,
+        device_map="cpu",
+    )
+    _, out_dir = ar.quantize_and_save(str(tmp_path / "w3_asym_ar"), format="auto_round")
+    loaded = AutoModelForCausalLM.from_pretrained(out_dir, device_map="cpu")
+    q_proj = loaded.model.layers[0].self_attn.q_proj
+    assert not isinstance(q_proj, FakeActQuantLinear)
+    assert q_proj.bits == 3
+
+
+@pytest.mark.parametrize("target_device", ["cpu", "cuda"])
+@pytest.mark.parametrize(
+    "quant_method,packing_format",
+    [
+        ("gptq", "auto_round:auto_gptq"),
+        ("auto-round", "auto_round:auto_gptq"),
+    ],
+)
+def test_woq_w3_asym_gptq_load_rejects_fake_fallback(target_device, quant_method, packing_format):
+    quantization_config = SimpleNamespace(
+        bits=3,
+        group_size=64,
+        sym=False,
+        data_type="int",
+        quant_method=quant_method,
+        packing_format=packing_format,
+        block_name_to_quantize="block",
+        backend="auto",
+        extra_config={},
+        modules_to_not_convert=[],
+    )
+    model = _TinyLoadModel(quantization_config)
+    model.block.linear = torch.nn.Linear(64, 64)
+
+    with pytest.raises(ValueError, match="not supported for loading"):
+        convert_hf_model(model, target_device=target_device)
