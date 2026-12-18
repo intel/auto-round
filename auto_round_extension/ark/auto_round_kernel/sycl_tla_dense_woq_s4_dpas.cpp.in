@@ -30,7 +30,8 @@ void @DENSE_WOQ_S4_FUNCTION_NAME@(sycl::queue* q, const void* activations, const
 #else
 template <int GroupSize>
 class @DENSE_WOQ_S4_KERNEL_NAME@;
-class DenseWoqS4ReduceK4M;
+template <typename Policy>
+class DenseWoqS4ReduceK4;
 
 void @DENSE_WOQ_S4_FUNCTION_NAME@(sycl::queue* queue, const void* activations, const void* weights, const void* scales,
                            const void* bias, void* outputs, float* partials, int gemm_m, int gemm_n, int gemm_k,
@@ -84,7 +85,7 @@ void @DENSE_WOQ_S4_FUNCTION_NAME@(sycl::queue* queue, const void* activations, c
     case 4096: submit_partials(Int<4096>{}); break;
     default: throw std::invalid_argument("dense_woq_s4_dpas: unsupported split-K4 group size");
   }
-  queue->parallel_for<DenseWoqS4ReduceK4M>(sycl::range<1>(output_size), [=](sycl::id<1> item) {
+  queue->parallel_for<DenseWoqS4ReduceK4<Policy>>(sycl::range<1>(output_size), [=](sycl::id<1> item) {
     const size_t index = item[0];
     float sum = partials[index];
     for (int split = 1; split < splits; ++split) {

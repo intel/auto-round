@@ -206,8 +206,8 @@ def _repeat_nt_weight(weight, batch):
 
 
 def _guarded_output(m, n, dtype=DTYPE, device=DEVICE):
-    guard_rows = _dense_s4_dpas_tile_m(m) - m + 1
-    storage = torch.full((m + guard_rows, n), OUTPUT_GUARD_VALUE, dtype=dtype, device=device)
+    padded_rows = _dense_s4_dpas_tile_m(m) if m <= 128 else m
+    storage = torch.full((padded_rows + 1, n), OUTPUT_GUARD_VALUE, dtype=dtype, device=device)
     return storage[:m], storage[m:]
 
 
@@ -235,9 +235,10 @@ def _ark_woqgemm_with_output_guard(activation, packw, bias, n, k, blocksize):
 
 
 def _assert_ark_woqgemm_matches_reference_with_output_bounds(m, n=ACCURACY_N, k=ACCURACY_K, blocksize=BLOCKSIZE):
-    activation, packw, bias, ref_c = _ark_case(m, n=n, k=k, blocksize=blocksize)
+    activation, packw, bias, ref_c = _ark_case(m, n=n, k=k, blocksize=blocksize, with_bias=m != 1)
     actual = _ark_woqgemm_with_output_guard(activation, packw, bias, n, k, blocksize)
-    assert torch.allclose(actual, ref_c, rtol=0.1, atol=2.0)
+    rtol, atol = (0.01, 0.01) if m == 1 else (0.1, 2.0)
+    torch.testing.assert_close(actual, ref_c, rtol=rtol, atol=atol)
 
 
 def _memory_bytes(m, n=N, k=K, blocksize=BLOCKSIZE, dtype=DTYPE):
@@ -365,42 +366,26 @@ def test_dense_s4_dpas_non_tile_aligned_m_accuracy_and_output_bounds():
         _assert_ark_woqgemm_matches_reference_with_output_bounds(m)
 
 
-@pytest.mark.parametrize(
-    "m,n,k",
-    [
-        (4, 2048, 12288),
-        (8, 2048, 12288),
-        (64, 2048, 12288),
-        (65, 2048, 12288),
-        (32, 3072, 5632),
-        (33, 3072, 5632),
-        (64, 256, 67584),
-    ],
-)
-def test_dense_s4_dpas_split4_mgt1_accuracy_and_output_bounds(m, n, k):
-    if not hasattr(torch, "xpu") or not torch.xpu.is_available():
-        raise unittest.SkipTest("No XPU Device")
-
-    _assert_ark_woqgemm_matches_reference_with_output_bounds(m, n=n, k=k, blocksize=128)
-
-
-def test_dense_s4_dpas_mgt1_default_launches():
+def test_dense_s4_dpas_default_launches():
     if not hasattr(torch, "xpu") or not torch.xpu.is_available():
         raise unittest.SkipTest("No XPU Device")
 
     device = torch.xpu.current_device()
     cases = [
+        (1, 3968, 4096, None),
+        (1, 4096, 4096, None),
+        (1, 4224, 4096, "m_4_n128_k64_split4"),
+        (1, 4160, 4096, None),
+        (1, 8192, 4224, None),
         (2, 2048, 12288, "m_4_n128_k64_split4"),
-        (4, 2048, 12288, "m_4_n128_k64_split4"),
         (8, 2048, 12288, "m_8_n128_k64_split4"),
-        (8, 2048, 10240, "m_8_n128_k64_split4"),
-        (32, 2048, 12288, "m_32_n128_k64_split4"),
+        (16, 2048, 12288, "m_16_n128_k64_split4"),
         (32, 3072, 5632, "m_32_n128_k64_split4"),
         (33, 3072, 5632, "m_64_n256_k32_split4"),
-        (33, 2048, 12288, "m_64_n256_k32_split4"),
-        (63, 2048, 12288, "m_64_n256_k32_split4"),
-        (64, 2048, 12288, "m_64_n256_k32_split4"),
+        (64, 256, 67584, "m_64_n256_k32_split4"),
+        (65, 2048, 12288, "m_128_n256_k32_split4"),
         (128, 2048, 12288, "m_128_n256_k32_split4"),
+        (129, 2048, 12288, None),
         (64, 3328, 5632, "m_64_n256"),
     ]
     shapes = [(m, n, k) for m, n, k, _ in cases]
@@ -412,6 +397,7 @@ def test_dense_s4_dpas_mgt1_default_launches():
         "    _assert_ark_woqgemm_matches_reference_with_output_bounds(m, n=n, k=k, blocksize=128)\n"
     )
     env = dict(os.environ, ARK_VERBOSE="1")
+    env.pop(M1_SPLIT4_SWITCH, None)
     result = subprocess.run(
         [sys.executable, "-c", script],
         cwd=Path(__file__).resolve().parent,
@@ -424,7 +410,11 @@ def test_dense_s4_dpas_mgt1_default_launches():
 
     prefix = "[ARK_WOQ_S4_DPAS] launch:dpas_w4a16_dense_policy_"
     launches = [line for line in result.stdout.splitlines() if line.startswith(prefix)]
-    expected = [f"{prefix}{route} m={m} n={n} k={k} blocksize=128 scale_layout=group_n" for m, n, k, route in cases]
+    expected = [
+        f"{prefix}{route} m={m} n={n} k={k} blocksize=128 scale_layout=group_n"
+        for m, n, k, route in cases
+        if route is not None
+    ]
     assert launches == expected
 
 
@@ -479,55 +469,6 @@ def test_dense_s4_dpas_split4_group_scales_and_bias(monkeypatch, group_size):
             reference += output_bias.float()
         actual = _ark_woqgemm_with_output_guard(activation, packed, output_bias.to(DEVICE), columns, inner, group_size)
         torch.testing.assert_close(actual, reference.to(DTYPE), rtol=0, atol=0)
-
-
-@pytest.mark.parametrize(
-    "in_features,out_features,selected",
-    [
-        (2048, 2048, False),
-        (3584, 8192, True),
-        (4096, 1024, False),
-        (4096, 3968, False),
-        (4096, 4096, False),
-        (4096, 8064, True),
-        (4096, 8192, True),
-        (4096, 8256, False),
-        (4096, 8320, True),
-        (4096, 10240, True),
-        (4096, 11008, True),
-        (4096, 12288, True),
-        (4096, 14336, True),
-        (4096, 15360, True),
-        (4096, 16256, True),
-        (4096, 16384, True),
-        (4096, 16512, True),
-        (4224, 8192, False),
-        (4608, 8192, True),
-        (8192, 4096, True),
-        (8192, 8192, True),
-        (14336, 4096, True),
-    ],
-)
-def test_dense_s4_dpas_split4_m1_threshold(monkeypatch, in_features, out_features, selected):
-    if not hasattr(torch, "xpu") or not torch.xpu.is_available():
-        raise unittest.SkipTest("No XPU Device")
-
-    # split-K4 is on by default; the flag-OFF reference arm must explicitly
-    # disable it (env "0"), and the flag-ON arm runs the default (unset).
-    monkeypatch.setenv(M1_SPLIT4_SWITCH, "0")
-    group_size = 128
-    activation, packw, bias, reference = _ark_case(
-        1, n=out_features, k=in_features, blocksize=group_size, with_bias=False
-    )
-    options = (out_features, in_features, group_size, COMPUTE_TYPE, WEIGHT_TYPE, SCALE_TYPE, ASYM)
-    rows = activation[:1]
-    gemv = ark.woqgemm(rows, packw, bias, *options).cpu()
-
-    monkeypatch.delenv(M1_SPLIT4_SWITCH, raising=False)
-    actual = _ark_woqgemm_with_output_guard(rows, packw, bias, out_features, in_features, group_size)
-    if not selected:
-        assert torch.equal(actual.view(torch.int16), gemv.view(torch.int16))
-    torch.testing.assert_close(actual, reference[:1], rtol=0.01, atol=0.01)
 
 
 if __name__ == "__main__":

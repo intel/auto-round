@@ -574,7 +574,11 @@ class XpuWrapper {
     auto* pool = DeviceMemoryPool::Instance();
     const size_t current_bytes = pool->get_scratch_size(kWoqS4SplitK4ScratchLoc, queue);
     if (current_bytes != 0 && current_bytes < bytes) queue->wait_and_throw();
-    return static_cast<float*>(pool->get_scratch_mem(bytes, kWoqS4SplitK4ScratchLoc, queue));
+    try {
+      return static_cast<float*>(pool->get_scratch_mem(bytes, kWoqS4SplitK4ScratchLoc, queue));
+    } catch (const XpuScratchOutOfMemory&) {
+      return nullptr;
+    }
   }
 
   static inline bool woq_s4_dpas_group_size_ok(int group_size) {
@@ -660,9 +664,7 @@ class XpuWrapper {
     if (m <= 4) return launch(detail::run_m4_n128_k64_group_n, 4, 128, 64);
     if (m <= 8) return launch(detail::run_m8_n128_k64_group_n, 8, 128, 64);
     if (m <= 16) return launch(detail::run_m16_n128_k64_group_n, 16, 128, 64);
-    if (m <= 32) return launch(detail::run_m32_n128_k64_group_n, 32, 128, 64);
-    if (m <= 64) return launch(detail::run_m64_n256_k64_group_n, 64, 256, 64);
-    return launch(detail::run_m128_n256_k64_group_n, 128, 256, 64);
+    return launch(detail::run_m32_n128_k64_group_n, 32, 128, 64);
   }
 
   static bool woq_try_s4_dpas(sycl::queue* q, size_t m, QuantParam* p, const void* matA, const void* blobB,
