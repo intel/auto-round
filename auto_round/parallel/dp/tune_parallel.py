@@ -214,6 +214,25 @@ class TuneParallelContext:
             **kwargs,
         )
 
+    def hook_pass_devices(self, inputs) -> list[torch.device] | None:
+        """Devices a hook-carrying :meth:`collect_forward` pass over ``inputs`` shards to.
+
+        The width ``sharded_nograd_forward`` applies to such a pass: the
+        collection devices capped by ``collect_forward_cap`` (a hook pass,
+        ``hook_pass=True``), then at most one device per sample of a list pool
+        (any other pool runs serially). ``None`` when the pass runs serially
+        on the home block -- callers that stage per-device state for a
+        sharded pass must then keep the serial path.
+        """
+        if not self.devices or not isinstance(inputs, list):
+            return None
+        devices = list(self.devices)
+        cap = int(self.collect_forward_cap or 0)
+        if 0 < cap < len(devices):
+            devices = devices[:cap]
+        devices = devices[: len(inputs)]
+        return devices if len(devices) >= 2 else None
+
     def search_seam(self):
         """Search seam over the collection devices for the preprocessors'
         no-grad searches (``pre_quantize_block``); ``None`` keeps them serial."""

@@ -570,20 +570,25 @@ class _CaptureScope(BasePreprocessor):
         return _scope()
 
 
-class _RecordingCtx:
-    def __init__(self, devices):
+class _RecordingCtx(TuneParallelContext):
+    def __init__(self, devices, cap=0):
+        super().__init__()
         self.devices = devices
+        self.collect_forward_cap = cap
         self.calls = []
 
     def collect_forward(self, block_forward, block, inputs, input_others, **kw):
         self.calls.append(kw)
 
 
+CPU3 = [*CPU2, torch.device("cpu", 2)]
+
+
 class TestStep1Routing:
-    def _composer(self, devices):
+    def _composer(self, devices, cap=0):
         composer = AlgorithmComposer([RTNConfig()])
         composer.block_forward = MagicMock()
-        composer._coll_ctx = _RecordingCtx(devices)
+        composer._coll_ctx = _RecordingCtx(devices, cap)
         return composer
 
     def test_shardable_pass_uses_one_pass_replicas(self):
@@ -597,12 +602,33 @@ class TestStep1Routing:
         composer.block_forward.assert_not_called()
 
     @pytest.mark.parametrize(
-        "devices,shardable,n",
-        [(None, True, 4), ([CPU2[0]], True, 4), (list(CPU2), False, 4), (list(CPU2), True, 1)],
-        ids=["serial-lane", "one-device", "not-shardable", "fewer-samples-than-devices"],
+        "devices,cap,n,expected",
+        [(CPU3, 2, 4, CPU3[:2]), (CPU3, 0, 2, CPU3[:2]), (CPU3, 5, 4, CPU3)],
+        ids=["capped", "fewer-samples-than-devices", "cap-above-world"],
     )
-    def test_serial_otherwise(self, devices, shardable, n):
-        composer = self._composer(devices)
+    def test_scope_gets_the_devices_the_engine_runs(self, devices, cap, n, expected):
+        composer = self._composer(list(devices), cap)
+        pre = _CaptureScope()
+        composer._preprocessor_calibration_forward(nn.Linear(1, 1), [torch.zeros(1)] * n, {}, [pre])
+        assert pre.events == [("enter", list(expected)), "exit"]
+        assert len(composer._coll_ctx.calls) == 1
+
+    @pytest.mark.parametrize(
+        "devices,shardable,n,cap",
+        [
+            (None, True, 4, 0),
+            ([CPU2[0]], True, 4, 0),
+            (list(CPU2), False, 4, 0),
+            (list(CPU2), True, 1, 0),
+            (list(CPU3), True, 4, 1),
+        ],
+        ids=["serial-lane", "one-device", "not-shardable", "one-sample", "capped-to-one"],
+    )
+    def test_serial_otherwise(self, devices, shardable, n, cap):
+        # capped-to-one: AR_TUNE_DDP_MAX_COLLECT_FORWARD_DEVICES=1 makes the engine
+        # run the hook pass serially on the home block, so the capture must
+        # stay serial too (host-parked), not keep the calls on the home device
+        composer = self._composer(devices, cap)
         pre = _CaptureScope(shardable)
         composer._preprocessor_calibration_forward(nn.Linear(1, 1), [torch.zeros(1)] * n, {}, [pre])
         assert pre.events == []
@@ -610,6 +636,40 @@ class TestStep1Routing:
         # the hook-carrying pass runs eagerly on the serial path too
         composer.block_forward.assert_called_once()
         assert composer.block_forward.call_args.kwargs == {"eager": True}
+
+    @pytest.mark.parametrize(
+        "world,cap,n", [(3, 0, 6), (3, 1, 6), (3, 2, 6), (3, 0, 2), (3, 0, 1), (2, 4, 4), (3, 2, 1)]
+    )
+    def test_hook_pass_devices_match_the_engine(self, world, cap, n):
+        from auto_round.parallel.dp.engine import sharded_nograd_forward
+
+        ctx = TuneParallelContext()
+        ctx.devices = CPU3[:world]
+        ctx.collect_forward_cap = cap
+        inputs = [torch.randn(1, 2) for _ in range(n)]
+        shards = []
+
+        def _runner(rep, inp, oth, idxs=None, cache_device=None):
+            shards.append(None if idxs is None else list(idxs))
+            rows = range(len(inp)) if idxs is None else idxs
+            return torch.cat([rep(inp[i]) for i in rows], dim=0)
+
+        with torch.no_grad():
+            sharded_nograd_forward(
+                _runner, nn.Linear(2, 2), inputs, {}, torch.device("cpu"), ctx.devices, max_devices=cap
+            )
+        expected = ctx.hook_pass_devices(inputs)
+        if expected is None:
+            assert shards == [None]  # one serial call on the home block
+        else:
+            assert len(shards) == len(expected)
+
+    def test_hook_pass_devices_need_a_list_pool(self):
+        ctx = TuneParallelContext()
+        assert ctx.hook_pass_devices([torch.zeros(1)] * 4) is None  # serial lane
+        ctx.devices = list(CPU2)
+        assert ctx.hook_pass_devices(tuple([torch.zeros(1)] * 4)) is None
+        assert ctx.hook_pass_devices([torch.zeros(1)] * 4) == list(CPU2)
 
     def test_fresh_replicas_leave_the_pool_alone(self, monkeypatch):
         from auto_round.parallel.dp import tune_parallel

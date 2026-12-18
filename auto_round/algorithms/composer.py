@@ -569,12 +569,14 @@ class AlgorithmComposer:
         block. The output is not used (the reference is collected after the
         preprocessors transform the block).
         """
-        devices = getattr(self._coll_ctx, "devices", None)
         scopes = None
-        # the same eligibility the engine applies (a list pool of at least
-        # one sample per device): a pass the engine would run serially must
-        # also capture serially (host-parked), not into on-device buffers
-        if devices and len(devices) >= 2 and preprocessors and isinstance(inputs, list) and len(inputs) >= len(devices):
+        # the devices the engine actually shards this hook pass to (the
+        # collect-forward cap and the pool size applied): a pass the engine
+        # runs serially must also capture serially (host-parked), not into
+        # on-device buffers
+        width_fn = getattr(self._coll_ctx, "hook_pass_devices", None)
+        devices = width_fn(inputs) if preprocessors and callable(width_fn) else None
+        if devices:
             scopes = [pre.sharded_calibration(list(devices)) for pre in preprocessors]
             if any(scope is None for scope in scopes):
                 scopes = None
