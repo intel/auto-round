@@ -399,17 +399,20 @@ def test_dense_s4_dpas_mgt1_default_launches():
         pytest.skip("Torch XPU does not report the device ID")
 
     is_bmg = device_id in (0xE211, 0xE223)
-    large_m_kernel = "m_64_n256_k64_split4" if device_id == 0x674F else "m_64_n256_k32_split4"
+    is_cri = device_id == 0x674F
     cases = [
-        (2, 2048, 12288, "m_4_n128_k64_split4", "m_4_n128"),
-        (4, 2048, 12288, "m_4_n128_k64_split4", "m_4_n128"),
-        (8, 2048, 12288, "m_8_n128_k64_split4", "m_8_n128"),
-        (32, 3072, 5632, "m_32_n128_k64_split4", "m_32"),
-        (33, 3072, 5632, "m_64_n256_k32_split4", "m_64_n256"),
-        (64, 2048, 12288, "m_64_n256_k32_split4", large_m_kernel),
-        (64, 3328, 5632, "m_64_n256", "m_64_n256"),
+        (2, 2048, 12288, "m_4_n128_k64_split4", "m_4_n128_k64_split4", "m_4_n128"),
+        (4, 2048, 12288, "m_4_n128_k64_split4", "m_4_n128_k64_split4", "m_4_n128"),
+        (8, 2048, 12288, "m_8_n128_k64_split4", "m_8_n128_k64_split4", "m_8_n128"),
+        (8, 2048, 10240, "m_8_n128_k64_split4", "m_8_n128", "m_8_n128"),
+        (32, 3072, 5632, "m_32_n128_k64_split4", "m_32", "m_32"),
+        (33, 3072, 5632, "m_64_n256_k32_split4", "m_64_n256", "m_64_n256"),
+        (33, 2048, 12288, "m_64_n256_k32_split4", "m_64_n256_k64_split4", "m_64_n256"),
+        (63, 2048, 12288, "m_64_n256_k32_split4", "m_64_n256_k64_split4", "m_64_n256"),
+        (64, 2048, 12288, "m_64_n256_k32_split4", "m_64_n256_k64_split4", "m_64_n256_k32_split4"),
+        (64, 3328, 5632, "m_64_n256", "m_64_n256", "m_64_n256"),
     ]
-    shapes = [(m, n, k) for m, n, k, _, _ in cases]
+    shapes = [(m, n, k) for m, n, k, *_ in cases]
     script = (
         "import torch\n"
         "from test_woq_s4 import _assert_ark_woqgemm_matches_reference_with_output_bounds\n"
@@ -432,8 +435,8 @@ def test_dense_s4_dpas_mgt1_default_launches():
     prefix = "[ARK_WOQ_S4_DPAS] launch:dpas_w4a16_dense_policy_"
     launches = [line for line in result.stdout.splitlines() if line.startswith(prefix)]
     expected = [
-        f"{prefix}{bmg if is_bmg else other} m={m} n={n} k={k} blocksize=128 scale_layout=group_n"
-        for m, n, k, bmg, other in cases
+        f"{prefix}{bmg if is_bmg else cri if is_cri else other} m={m} n={n} k={k} blocksize=128 scale_layout=group_n"
+        for m, n, k, bmg, cri, other in cases
     ]
     assert launches == expected
 

@@ -662,11 +662,12 @@ class XpuWrapper {
       constexpr uint32_t cri_device_id = 0x674f;
       if (device_id == b60_device_id || device_id == b70_device_id) {
         use_k32_split4 = m > 32;
+      } else if (device_id == cri_device_id) {
+        if (params->n != 2048 || params->k < 12288) return false;
+        use_k32_split4 = false;
       } else {
         if (m < 64 || params->n < 512 || params->n > 2048) return false;
-        const bool is_cri = device_id == cri_device_id;
-        if (is_cri && (params->n != 2048 || params->k < 12288)) return false;
-        use_k32_split4 = !is_cri;
+        use_k32_split4 = true;
       }
     }
     const size_t scratch_bytes = kSplitK4Parts * m * static_cast<size_t>(params->n) * sizeof(float);

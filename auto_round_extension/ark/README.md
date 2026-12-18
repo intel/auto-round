@@ -59,7 +59,7 @@ For eligible weights with group sizes `256` through `4096`, ARK now appends a gr
 By default, eligible calls use the actual SYCL queue's device ID to select the K tile:
 
 - BMG (B60 `0xe211`, B70 `0xe223`): for `256 <= N <= 3072`, use K64 split-K4 at `M=2..32` and K32 split-K4 at `M=33..128`.
-- CRI (`0x674f`): K64 split-K4 for `M=64..128`, `N=2048` and `K>=12288`.
+- CRI (`0x674f`): K64 split-K4 for `M=2..128`, `N=2048` and `K>=12288`.
 - Other devices, including when the ID cannot be read: K32 split-K4 for `M=64..128` and `512 <= N <= 2048`.
 
 Other shapes keep the existing unsplit route. The default applies when `ARK_WOQ_S4_DPAS_MGT1` is unset, empty, or `auto`. Set it to `k32` to disable multi-row splitting, `split4` to request the original K64 route for `M=2..128`, or `k32_split4` to request K32 split-K4 for `M=33..128`. These settings do not affect `M=1`.
