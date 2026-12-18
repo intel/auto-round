@@ -239,6 +239,36 @@ def test_validate_weight_map_is_a_drop_in_replacement(tmp_path):
     assert validate_weight_map(weight_map, model_dir) == weight_map
 
 
+def test_validate_weight_map_checks_each_shard_once(tmp_path, monkeypatch):
+    """Large checkpoints map ~100k tensors onto a few hundred shards; each shard
+    name only needs one filesystem check."""
+    import auto_round.utils.path_safety as path_safety
+
+    checked = []
+    real_resolve = path_safety.resolve_within_directory
+
+    def counting_resolve(base_dir, relative_path, **kwargs):
+        checked.append(relative_path)
+        return real_resolve(base_dir, relative_path, **kwargs)
+
+    monkeypatch.setattr(path_safety, "resolve_within_directory", counting_resolve)
+    shards = ["model-00001-of-00003.safetensors", "model-00002-of-00003.safetensors", "nested/c.safetensors"]
+    weight_map = {f"model.layers.{i}.weight": shards[i % 3] for i in range(300)}
+
+    assert validate_weight_map(weight_map, tmp_path) == weight_map
+    assert sorted(checked) == sorted(shards)
+
+
+@pytest.mark.parametrize("bad_shard", ["../secret.safetensors", "", None, ["a.safetensors"], {"a": 1}])
+def test_validate_weight_map_rejects_bad_shard_after_repeated_good_ones(tmp_path, bad_shard):
+    weight_map = {f"good.{i}.weight": "model-00001-of-00001.safetensors" for i in range(5)}
+    weight_map["bad.weight"] = bad_shard
+    weight_map["after.weight"] = "model-00001-of-00001.safetensors"
+
+    with pytest.raises(UnsafeCheckpointPathError, match=r"\[bad\.weight\]"):
+        validate_weight_map(weight_map, tmp_path)
+
+
 # ---------------------------------------------------------------------------
 # SafetensorsIndex -- the disk-streaming shard reader
 # ---------------------------------------------------------------------------
