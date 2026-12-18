@@ -48,9 +48,11 @@ def _smoke(m: str, devices: tuple[str, ...], iters: int) -> list[Case]:
         c("teq-ar", "on", "--alg", "teq,auto_round", *it),
         c("hadamard-ar", "on", "--alg", "hadamard,auto_round", *it),
         c("autoscheme", None, "--scheme", "W2A16,W4A16", "--bits", "3", *it, ppl=6.0),
-        c("gguf-q4km", "off", "--scheme", "gguf:q4_k_m", "--iters", "0", "--format", "gguf:q4_k_m", check="none"),
     ]
-    if m != "opt":  # QuaRot fuses RMSNorm; OPT uses LayerNorm
+    if m != "opt":  # The bundled llama.cpp converter has no OPT support; QuaRot fuses RMSNorm, OPT uses LayerNorm.
+        cases.append(
+            c("gguf-q4km", "off", "--scheme", "gguf:q4_k_m", "--iters", "0", "--format", "gguf:q4_k_m", check="none")
+        )
         cases.append(c("quarot-ar", "on", "--alg", "quarot,auto_round", *it))
     return cases
 
