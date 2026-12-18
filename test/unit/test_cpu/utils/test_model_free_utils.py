@@ -906,7 +906,34 @@ class TestBuildMxfpConfig:
             "model.layers.0.self_attn.k_proj",
         }
         mxfp4_group = next(g for g in cfg["config_groups"].values() if g["format"] == "mxfp4-pack-quantized")
-        assert mxfp4_group["targets"] == ["Linear"]
+        assert mxfp4_group["targets"] == [
+            "Linear",
+            "model.layers.0.mlp.fc1",
+            "model.layers.0.mlp.fc2",
+        ]
+
+    @require_compressed_tensors
+    def test_build_mxfp_mixed_default_mxfp8_keeps_linear_catch_all(self):
+        """The default scheme group, not the largest override group, owns ``Linear``."""
+        default = {"bits": 8, "group_size": 32, "sym": True, "data_type": "mx_fp"}
+        layer_config = {"ffn.experts": {"bits": 4, "group_size": 32, "data_type": "mx_fp"}}
+        moe_layers = [f"model.layers.0.ffn.experts.{i}.w{j}" for i in range(4) for j in (1, 2, 3)]
+        dense_layers = ["model.layers.0.attn.wq_a", "model.layers.0.attn.wo_a"]
+        quantized = dense_layers + moe_layers
+        cfg = _build_quantization_config(
+            default_scheme=default,
+            layer_config=layer_config,
+            quantized_layers=quantized,
+            ignored_layers=["lm_head"],
+            format="llm_compressor",
+        )
+        assert cfg["format"] == "mixed-precision"
+        groups = list(cfg["config_groups"].values())
+        assert groups[0]["format"] == "mxfp4-pack-quantized"
+        assert "Linear" not in groups[0]["targets"]
+        assert "RoutedExperts" in groups[0]["targets"]
+        mxfp8_group = next(g for g in groups if g["format"] == "mxfp8-quantized")
+        assert mxfp8_group["targets"] == ["Linear", *dense_layers]
 
 
 # ===========================================================================
