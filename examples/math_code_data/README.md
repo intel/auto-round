@@ -46,6 +46,12 @@ python -m pip install -r examples/math_code_data/requirements.txt
 python -m examples.math_code_data.build_dataset --nsamples 1024 --seqlen 2048 --output calibration.jsonl
 ```
 
+This workflow was validated with `transformers==4.51.3`; if a newer release causes compatibility issues, you can install the validated version before retrying:
+
+```shell
+python -m pip install "transformers==4.51.3"
+```
+
 `--seqlen` sets the minimum rendered dialogue length in tokens (default:
 2,048). The builder uses the Qwen3 tokenizer and chat template pinned in
 the recipe for this check; it does not load model weights. Use
