@@ -59,6 +59,7 @@ from auto_round.parallel.dp.engine import (
     halving_doubling_allreduce,
     parallel_state,
     resolve_tune_ddp_plan_,
+    serialize_triton_autotuning,
     tolerate_concurrent_traces,
 )
 from auto_round.parallel.dp.mirror_sync import (
@@ -429,11 +430,13 @@ def run_ranks(rank_fns: list[Callable[[], Any]], devices: list[torch.device], gr
     re-raised here. A rank may (re)compile a ``torch.compile``'d function at
     any point -- a shape, device or grad mode it meets first -- while its
     peers run compiled code: :func:`tolerate_concurrent_traces` keeps those
-    peer calls legal.
+    peer calls legal. Triton autotuned launches are serialized across the
+    ranks (:func:`serialize_triton_autotuning`).
     """
     from auto_round.parallel.dp.tune_parallel import _device_scope
     from auto_round.utils.device_manager import device_manager
 
+    serialize_triton_autotuning()
     world = len(rank_fns)
     results: list[Any] = [None] * world
     errors: list[BaseException | None] = [None] * world

@@ -48,6 +48,7 @@ from auto_round.parallel.dp.engine import (
     _block_device,
     _relocate_params,
     contiguous_shard_bounds,
+    serialize_triton_autotuning,
     tolerate_concurrent_traces,
 )
 
@@ -57,11 +58,14 @@ def _run_on_devices(fns: Sequence[Callable[[], Any]], devices: Sequence[torch.de
 
     Every callable sees its device as ``device_manager.device`` and as the
     current CUDA device and runs under ``torch.no_grad()``; compiled calls
-    stay legal while a peer compiles (``tolerate_concurrent_traces``). The first error
-    (by slot) is re-raised after all threads joined.
+    stay legal while a peer compiles (``tolerate_concurrent_traces``) and Triton
+    autotuned launches are serialized (``serialize_triton_autotuning``). The
+    first error (by slot) is re-raised after all threads joined.
     """
     from auto_round.parallel.dp.tune_parallel import _device_scope
     from auto_round.utils.device_manager import device_manager
+
+    serialize_triton_autotuning()
 
     n = len(fns)
     results: list[Any] = [None] * n

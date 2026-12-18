@@ -555,3 +555,72 @@ class TestConcurrentTraces:
             t.join()
         assert "err" not in out
         assert torch.equal(out["y"], torch.full((2,), 3.0))
+
+
+class TestTritonAutotuneSerialization:
+    """Engine threads launching the same Triton autotuned kernel at once.
+
+    ``triton.runtime.autotuner.Autotuner.run`` keeps a launch's arguments in
+    ``self.nargs`` and clears them when it returns; on a cold autotune cache it
+    benchmarks every config from that attribute in the meantime. A stand-in
+    autotuner with the same shared-attribute pattern (and a pause where the
+    benchmark would run) checks that every launch sees its own arguments.
+    """
+
+    @staticmethod
+    def _fake_triton(monkeypatch):
+        import sys
+        import time
+        import types
+
+        class Autotuner:
+            def run(self, *args, **kwargs):
+                self.nargs = args
+                time.sleep(0.005)  # a cold-key benchmark: peers get the GIL meanwhile
+                seen = self.nargs
+                self.nargs = None
+                return seen
+
+        triton = types.ModuleType("triton")
+        runtime = types.ModuleType("triton.runtime")
+        autotuner = types.ModuleType("triton.runtime.autotuner")
+        autotuner.Autotuner = Autotuner
+        triton.runtime = runtime
+        runtime.autotuner = autotuner
+        monkeypatch.setitem(sys.modules, "triton", triton)
+        monkeypatch.setitem(sys.modules, "triton.runtime", runtime)
+        monkeypatch.setitem(sys.modules, "triton.runtime.autotuner", autotuner)
+        return Autotuner
+
+    def test_concurrent_launches_keep_their_own_arguments(self, monkeypatch):
+        from auto_round.parallel.dp.engine import run_threaded_spawn
+
+        tuner = self._fake_triton(monkeypatch)()
+        seen = {}
+        run_threaded_spawn([lambda i=i: seen.__setitem__(i, tuner.run(i)) for i in range(4)])
+        assert seen == {i: (i,) for i in range(4)}
+
+    def test_installs_once(self, monkeypatch):
+        from auto_round.parallel.dp.engine import serialize_triton_autotuning
+
+        autotuner = self._fake_triton(monkeypatch)
+        original = autotuner.run
+        serialize_triton_autotuning()
+        wrapped = autotuner.run
+        serialize_triton_autotuning()
+        assert autotuner.run is wrapped and wrapped is not original
+        assert wrapped.__wrapped__ is original
+
+    @pytest.mark.parametrize("entry", ["threaded_spawn", "run_ranks", "search_seam"])
+    def test_every_engine_entry_point_installs_it(self, monkeypatch, entry):
+        from auto_round.parallel.dp.engine import run_threaded_spawn
+        from auto_round.parallel.dp.search_shard import SearchShardSeam
+
+        autotuner = self._fake_triton(monkeypatch)
+        if entry == "threaded_spawn":
+            run_threaded_spawn([lambda: None])
+        elif entry == "run_ranks":
+            _run([lambda: None, lambda: None])
+        else:
+            SearchShardSeam(CPU2).map(lambda dev, xs: xs, [0, 1])
+        assert getattr(autotuner.run, "_ar_serialized", False)
