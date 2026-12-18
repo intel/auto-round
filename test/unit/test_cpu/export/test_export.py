@@ -570,6 +570,29 @@ class TestAutoRound:
         assert quantization_config["static_attention_dtype"] == "fp8"
         assert quantization_config["static_attention_granularity"] == "head"
 
+    def test_fp8_block_reload_keeps_quantization_config(self):
+        from auto_round.experimental.qmodules import WeightFP8BlockActFP8DynamicQuantLinear
+
+        autoround = AutoRound(self.model_name, iters=0, nsamples=2, seqlen=2, scheme="FP8_BLOCK")
+        _, quantized_model_path = autoround.quantize_and_save(output_dir=self.save_dir, format="auto_round")
+        with open(os.path.join(quantized_model_path, "config.json")) as config_file:
+            assert json.load(config_file)["quantization_config"]["group_size"] == [128, 128]
+
+        # Reload without dropping quantization_config: Transformers' AutoRoundConfig must accept the
+        # 2D block size and AutoRound must select an FP8 block backend.
+        model = AutoModelForCausalLM.from_pretrained(quantized_model_path, device_map="cpu")
+        layer = model.model.decoder.layers[0].self_attn.k_proj
+        assert isinstance(layer, WeightFP8BlockActFP8DynamicQuantLinear)
+        assert layer.weight.dtype == torch.float8_e4m3fn
+
+        input_ids = torch.randint(0, 1000, (1, 16))
+        with torch.no_grad():
+            logits = model(input_ids).logits.float()
+            ref_logits = self.model(input_ids).logits.float()
+        assert torch.isfinite(logits).all()
+        cos = torch.nn.functional.cosine_similarity(logits.flatten(), ref_logits.flatten(), dim=0)
+        assert cos > 0.99
+
     def test_awq_lmhead_export(self, dataloader):
         bits, sym, group_size = 4, False, 128
         model_name = get_model_path("microsoft/phi-4")

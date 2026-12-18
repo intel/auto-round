@@ -28,3 +28,4 @@ from auto_round.experimental.qmodules.nvfp4_e5m3 import (
     NVFP4E5M3QuantLinear,
 )
 from auto_round.experimental.qmodules.fp8_static import WeightFP8ActFP8StaticQuantLinear
+from auto_round.experimental.qmodules.fp8_block import WeightFP8BlockActFP8DynamicQuantLinear

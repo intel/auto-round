@@ -417,6 +417,7 @@ def monkey_patch_transformers():
         # transformers 5.3.0 calls tensor.get_dtype() on plain torch.Tensor objects
         # while loading pre-quantized checkpoints.
         _patch_tensor_get_dtype_for_prequantized_loading()
+    _patch_auto_round_config_block_group_size()
     _patch_default_rope_init()
     _patch_rotary_embedding_init_for_legacy_remote_code()
     _patch_nvfp4_quantizers()
@@ -425,6 +426,37 @@ def monkey_patch_transformers():
         _patch_classmethod_kwargs(transformers.AutoModelForCausalLM, "from_pretrained", torch_dtype="dtype")
     else:
         _patch_classmethod_kwargs(transformers.AutoModelForCausalLM, "from_pretrained", dtype="torch_dtype")
+
+
+def _patch_auto_round_config_block_group_size():
+    """Accept 2D block group sizes (e.g. FP8_BLOCK ``[128, 128]``) in Transformers' AutoRoundConfig.
+
+    Transformers only validates integer ``group_size`` values, so reloading block-quantized
+    checkpoints fails with ``TypeError`` before AutoRound's backend is reached.
+    """
+    try:
+        from transformers.utils.quantization_config import AutoRoundConfig
+    except ImportError:
+        return
+
+    original_post_init = AutoRoundConfig.post_init
+    if getattr(original_post_init, "_auto_round_block_group_size_patch", False):
+        return
+
+    def patched_post_init(self):
+        group_size = self.group_size
+        if not isinstance(group_size, (list, tuple)):
+            return original_post_init(self)
+        if len(group_size) != 2 or not all(isinstance(v, int) and v > 0 for v in group_size):
+            raise ValueError(f"block group_size must contain two positive integers, but got {group_size}")
+        self.group_size = -1
+        try:
+            original_post_init(self)
+        finally:
+            self.group_size = tuple(group_size)
+
+    patched_post_init._auto_round_block_group_size_patch = True
+    AutoRoundConfig.post_init = patched_post_init
 
 
 def _patch_qwen4_exp_qsa_indexer():

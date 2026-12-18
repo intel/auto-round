@@ -580,6 +580,7 @@ def _create_quant_layer(layer, layer_backend, config, in_features, out_features,
         )
     elif (
         BackendDataType.FP8_STATIC.value in layer_backend
+        or BackendDataType.FP8_BLOCK.value in layer_backend
         or BackendDataType.MXFP8.value in layer_backend
         or BackendDataType.MXFP4.value in layer_backend
         or BackendDataType.NVFP4.value in layer_backend

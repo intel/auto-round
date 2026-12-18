@@ -221,6 +221,22 @@ def fp8_static_scheme_checker(
     return config == FP8_STATIC
 
 
+def fp8_block_scheme_checker(
+    in_feature: int,
+    out_feature: int,
+    config: QuantizationScheme,
+):
+    """FP8_BLOCK is told apart from other FP8 schemes sharing its packing format by its 2D block size."""
+    group_size = config["group_size"]
+    return (
+        isinstance(group_size, (tuple, list))
+        and len(group_size) == 2
+        and config["act_bits"] == 8
+        and config["act_dynamic"] is True
+        and config["act_data_type"] == "fp"
+    )
+
+
 def cute_nvfp4_e5m3_checker(in_feature: int, out_feature: int, config: QuantizationScheme) -> bool:
     """Require CuTe DSL before selecting the optional NVFP4 E5M3 CUDA path."""
     del out_feature
@@ -311,6 +327,21 @@ BackendInfos["auto_round:torch_fp8_static"] = BackendInfo(
     bits=[8],
     priority=0,
     checkers=[fp8_static_scheme_checker],
+    alias=["auto_round", "torch"],
+    requirements=["auto-round>0.6.0"],
+)
+
+# Weight: FP8, 2D block-wise (e.g. 128x128)
+# Activation: FP8, dynamic per-token group
+BackendInfos["auto_round:torch_fp8_block"] = BackendInfo(
+    device=["xpu", "cuda", "cpu"],
+    packing_format=["auto_round:fp8", "auto_round:fp8_static"],
+    sym=[True],
+    compute_dtype=["float32", "float16", "bfloat16"],
+    data_type=["fp"],
+    bits=[8],
+    priority=0,
+    checkers=[fp8_block_scheme_checker],
     alias=["auto_round", "torch"],
     requirements=["auto-round>0.6.0"],
 )
@@ -954,6 +985,8 @@ def dynamic_import_inference_linear(backend, config, packing_format=None):
 
     if "torch_fp8_static" in backend:
         return ar_qmodules.WeightFP8ActFP8StaticQuantLinear
+    if "torch_fp8_block" in backend:
+        return ar_qmodules.WeightFP8BlockActFP8DynamicQuantLinear
     if "torch_mxfp8" in backend:
         return ar_qmodules.MXFP8QuantLinear
     if "torch_mxint4" in backend:
