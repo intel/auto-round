@@ -23,10 +23,11 @@ pip install --no-build-isolation .
 
 ## Testing
 
-Tests are split into three tiers under `test/`: `unit/` (fast, runs in PR CI),
-`integration/` (third-party frameworks, runs nightly), and `e2e/` (full models /
-real inference engines, runs weekly). Each tier is further split by hardware
+Tests are split into two tiers under `test/`: `unit/` (fast, runs in PR CI) and
+`integration/` (third-party frameworks, runs nightly). Each tier is further split by hardware
 (`test_cpu/`, `test_cuda/`, `test_hpu/`, `test_xpu/`, `test_ark/`, `test_mlx/`).
+End-to-end tests (full models / real inference engines, CPU and XPU, runs weekly) live in
+`.azure-pipelines/scripts/e2e/`, outside `test/`.
 
 ```bash
 # CPU unit tests (most common during development)
@@ -42,7 +43,8 @@ pytest test/unit/test_xpu/
 
 # Slower suites (nightly / weekly)
 pytest test/integration/test_cpu/
-pytest test/e2e/test_cpu/
+cd .azure-pipelines/scripts/e2e && pytest test_e2e_matrix.py --e2e-device=cpu --e2e-group=smoke_dense  # weekly CPU/XPU e2e
+cd .azure-pipelines/scripts/e2e && pytest test_e2e_matrix.py --e2e-device=xpu --e2e-dry-run            # list commands only
 ```
 
 Test fixtures create tiny models (OPT-125M, Qwen-0.6B) at session scope — first run downloads them.
@@ -91,7 +93,8 @@ All syntax, formatting, licensing, spelling, and linting checks are enforced via
 
 - `auto_round/` — core library (AutoRound class, sign-SGD, exporters, eval, data types)
 - `auto_round_extension/` — hardware backends (CUDA, HPU, IPEX/XPU, Triton, ARK, vLLM)
-- `test/` — tests organized by tier then hardware: `unit/` (PR CI), `integration/` (nightly), `e2e/` (weekly), each with `test_cpu/`, `test_cuda/`, ...
+- `test/` — tests organized by tier then hardware: `unit/` (PR CI), `integration/` (nightly), each with `test_cpu/`, `test_cuda/`, ...
+- `.azure-pipelines/scripts/e2e/` — weekly CPU/XPU end-to-end case matrix (self-contained, not part of `test/`)
 - `examples/` — usage examples for different model types
 
 ## Gotchas
