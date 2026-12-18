@@ -383,6 +383,10 @@ class _CompressorBuilder:
 
         # Model-free routing is now supported directly by the new entry path.
         model_free_iters = 0 if isinstance(quant_config, RTNConfig) else getattr(quant_config, "iters", None)
+        if getattr(quant_config, "vsraq_lambda", None) is not None:
+            if route_kwargs.get("model_free"):
+                raise ValueError("VSRAQ cannot run model-free; it needs the original router activations")
+            route_kwargs["disable_model_free"] = True
         model_free_disable_opt_rtn = getattr(quant_config, "disable_opt_rtn", None)
         # RRQConfig inherits RTNConfig but must use the regular calibrated
         # path: the model-free RTN path only emits a single base plane and
