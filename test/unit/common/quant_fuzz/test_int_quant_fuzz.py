@@ -26,7 +26,6 @@ from test.fuzz_helpers import (
     to_f64,
 )
 
-import pytest
 import torch
 from hypothesis import given
 from hypothesis import strategies as st
@@ -102,10 +101,6 @@ def test_int_asym_invariants(x, bits, group_size, scale_dtype):
     assert scale.shape == (xg.shape[0], 1) and zp.shape == scale.shape
     s, z = to_f64(scale), to_f64(zp)
     assert_where(s >= Q_SCALE_THRESH * (1 - 2**-10), "scale fell below q_scale_thresh", scale=s)
-    # Groups hit by the known zp == maxq + 1 overflow (pinned by test_int_asym_zero_point_fits_bits_with_subnormal_scale)
-    # are excluded from the per-group checks below; every other group is still checked in full.
-    known = ((s < torch.finfo(scale_dtype).smallest_normal) & (z == maxq + 1)).reshape(-1)
-    xg, qg, s, z = xg[~known], qg[~known], s[~known], z[~known]
     assert_where((z == z.round()) & (z >= 0) & (z <= maxq), "zero point must be an integer in [0, maxq]", zp=z)
 
     codes = (qg / s + z).round().clamp(0, maxq)
@@ -129,13 +124,6 @@ def test_int_asym_invariants(x, bits, group_size, scale_dtype):
         assert torch.equal(again, qdq), "re-quantizing a QDQ output with its own scale/zp must be a fixed point"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="fuzz-found: quant_tensor_asym casts the scale to scale_dtype before zp = round(-wmin / scale) and never "
-    "clamps zp; an fp16 scale near q_scale_thresh is subnormal and can round down by ~0.3 %, so a non-positive 8-bit "
-    "group with range < ~0.0156 gets zp = 256: zero then dequantizes to -scale, and the plain auto_round zero-point "
-    "packing cannot hold the value",
-)
 def test_int_asym_zero_point_fits_bits_with_subnormal_scale():
     neg = -torch.linspace(0.00256, 0.004, 64, device=FUZZ_DEVICE)
     x = torch.stack([neg, torch.zeros_like(neg)], dim=-1)  # one [-a, 0] group per row
