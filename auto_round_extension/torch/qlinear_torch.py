@@ -108,12 +108,14 @@ class GenericBitPackingMixin:
 
         num_zero_words = scales_t.shape[1] * self.bits // 32
         if isinstance(zeros, torch.Tensor):
-            zeros = zeros.t().contiguous().to(device).to(torch.int32) + zp_offset
+            # Clamp the stored zero point into [0, maxq] for the same reason
+            # the levels are clamped: the (zp - 1) variant maps a valid zp=0
+            # to -1, which masks to maxq and dequantizes with maxq + 1.
+            zeros = (zeros.t().contiguous().to(device).to(torch.int32) + zp_offset).clamp_(0, self.maxq)
             self.qzeros = pack_bitstream(zeros, self.bits, dim=1).to("cpu")
         else:
-            self.qzeros = pack_scalar_zero(
-                int(zeros) + zp_offset, self.bits, num_zero_words, (scales_t.shape[0], num_zero_words)
-            ).to("cpu")
+            zp = min(max(int(zeros) + zp_offset, 0), self.maxq)
+            self.qzeros = pack_scalar_zero(zp, self.bits, num_zero_words, (scales_t.shape[0], num_zero_words)).to("cpu")
 
 
 class QuantLinear(GenericBitPackingMixin, nn.Module):

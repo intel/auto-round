@@ -296,3 +296,43 @@ def test_pack_clamps_levels_generic_bits(bits, minus_one):
         zrep = zp.repeat_interleave(GROUP, 1)
         ref_w = (expected.to(torch.float32) - zrep) * s16
         torch.testing.assert_close(q(torch.eye(IN_F)).t(), ref_w, rtol=0, atol=5e-3)
+
+
+@pytest.mark.parametrize("bits", [5, 6, 7])
+def test_minus_one_generic_zero_zp_clamped(bits):
+    """Generic 5/6/7-bit (zp - 1) packing must clamp zp=0 instead of wrapping
+    to -1: the packed zero must decode as the clamped 0 (+1 after the offset),
+    not as maxq + 1, and the layer must dequantize with that stored zero."""
+    torch.manual_seed(0)
+    w, scale, zp = _make_inputs(bits, with_overshoot=False)
+    zp.zero_()
+    q = QuantLinearMinusOne(bits, GROUP, IN_F, OUT_F, bias=False)
+    q.device = torch.device("cpu")
+    q.pack(SimpleNamespace(weight=w, bias=None), scale, zp, None, device="cpu")
+
+    stored = unpack_bitstream(q.qzeros, bits, dim=1)
+    assert stored.shape == (IN_F // GROUP, OUT_F)
+    assert (stored == 0).all(), "zp=0 must store 0, not mask -1 to maxq"
+
+    maxq = 2**bits - 1
+    expected = torch.clamp(
+        torch.round(w / scale.repeat_interleave(GROUP, 1) + zp.repeat_interleave(GROUP, 1)), 0, maxq
+    ).to(torch.float32)
+    s16 = scale.half().float().repeat_interleave(GROUP, 1)
+    ref_w = (expected - 1.0) * s16  # stored zero point 0 decodes as +1
+    torch.testing.assert_close(q._dequantize().t().float(), ref_w, rtol=0, atol=5e-3)
+
+
+@pytest.mark.parametrize("bits", [5, 6, 7])
+def test_minus_one_generic_scalar_zero_zp_clamped(bits):
+    """The scalar-zero branch of generic 5/6/7-bit packing must clamp zp=0 too."""
+    torch.manual_seed(0)
+    w, scale, _ = _make_inputs(bits, with_overshoot=False)
+    q = QuantLinearMinusOne(bits, GROUP, IN_F, OUT_F, bias=False)
+    q.device = torch.device("cpu")
+    q.pack(SimpleNamespace(weight=w, bias=None), scale, 0.0, None, device="cpu")
+
+    stored = unpack_bitstream(q.qzeros, bits, dim=1)
+    assert stored.shape == (IN_F // GROUP, OUT_F)
+    assert (stored == 0).all(), "scalar zp=0 must store 0, not mask -1 to maxq"
+    assert torch.isfinite(q(torch.eye(IN_F))).all()
