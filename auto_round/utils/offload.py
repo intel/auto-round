@@ -1202,8 +1202,10 @@ class OffloadManager:
         restorable = self._get_restorable_params(block_name) if block_name else None
         for name, submodule in module.named_modules():
             if restorable is not None:
-                # Build the set of param basenames that are restorable for this submodule
-                sub_prefix = (name + ".") if name else ""
+                # Wrapped layers expose their original Linear as ``<name>.orig_layer``,
+                # while checkpoint keys use ``<name>.weight`` without ``.orig_layer``.
+                clean_name = ".".join(part for part in name.split(".") if part != "orig_layer") if name else ""
+                sub_prefix = (clean_name + ".") if clean_name else ""
                 sub_restorable = {
                     k[len(sub_prefix) :]
                     for k in restorable

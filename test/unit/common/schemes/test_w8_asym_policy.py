@@ -24,6 +24,14 @@ class TestFormatAllowsW8Asym:
     def test_fake_is_allowed(self):
         assert format_allows_w8_asym("fake")
 
+    def test_spelling_matches_format_resolution(self):
+        # Format resolution lowercases and drops spaces, so these all export
+        # llm_compressor/fake; the policy must accept the same spellings.
+        assert format_allows_w8_asym("LLM_Compressor")
+        assert format_allows_w8_asym("Auto_Round:LLM_Compressor")
+        assert format_allows_w8_asym("llm_compressor, fake")
+        assert not format_allows_w8_asym("AUTO_ROUND")
+
     def test_native_and_others_are_refused(self):
         assert not format_allows_w8_asym("auto_round")
         assert not format_allows_w8_asym("auto_round:auto_gptq")
@@ -47,6 +55,10 @@ class TestParseSchemeW8AsymPolicy:
             _, _, attrs = parse_scheme("W8A16", dict(W8_ASYM_OVERRIDES), format=fmt)
             assert attrs["sym"] is False
             assert attrs["bits"] == 8
+
+    def test_llm_compressor_format_allows_any_spelling(self):
+        _, _, attrs = parse_scheme("W8A16", dict(W8_ASYM_OVERRIDES), format="LLM_Compressor")
+        assert attrs["sym"] is False
 
     def test_fake_format_allows(self):
         _, _, attrs = parse_scheme("W8A16", dict(W8_ASYM_OVERRIDES), format="fake")

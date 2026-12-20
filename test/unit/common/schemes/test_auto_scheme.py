@@ -1796,6 +1796,72 @@ class TestScoreAnchorWeightScoring:
         _clear_wrapper_score_caches(block)
         assert wrapper._score_qdq_cpu is None
 
+    def test_ggufk_wrappers_are_lazy_and_do_not_register_qdq_w_buffer(self, monkeypatch):
+        """GGUF-K wrappers must not eagerly allocate a full-model ``qdq_w`` buffer in
+        __init__ (which caused >150 GB host RAM growth and crashed on meta tensors)."""
+        import torch.nn as nn
+
+        from auto_round.auto_scheme.delta_loss import (
+            AutoSchemeWrapperLinearForGGUFK,
+            AutoSchemeWrapperLinearForGGUFKImatrix,
+        )
+
+        def _make_gguf_linear(with_imatrix=False):
+            layer = nn.Linear(32, 16, bias=False)
+            layer.bits = 4
+            layer.group_size = 32
+            layer.sym = True
+            layer.data_type = "int"
+            layer.act_bits = 16
+            layer.act_group_size = 128
+            layer.act_sym = True
+            layer.act_data_type = "fp"
+            layer.act_dynamic = True
+            layer.super_bits = 6
+            layer.super_group_size = 8
+            layer.scale_dtype = torch.float32
+            if with_imatrix:
+                layer.imatrix = torch.ones(32)
+            return layer
+
+        w_plain = AutoSchemeWrapperLinearForGGUFK(
+            _make_gguf_linear(False),
+            device="cpu",
+            enable_minmax_tuning=False,
+            enable_norm_bias_tuning=False,
+            enable_round_tuning=False,
+            need_weight_grad=True,
+            enable_torch_compile=False,
+        )
+        assert not hasattr(w_plain, "qdq_w")
+        assert w_plain._custom_score_forward is True
+        assert w_plain._score_qdq_cpu is None
+
+        layer_imat = _make_gguf_linear(True)
+        w_imat = AutoSchemeWrapperLinearForGGUFKImatrix(
+            layer_imat,
+            device="cpu",
+            enable_minmax_tuning=False,
+            enable_norm_bias_tuning=False,
+            enable_round_tuning=False,
+            need_weight_grad=True,
+            enable_torch_compile=False,
+        )
+        assert not hasattr(w_imat, "qdq_w")
+        assert w_imat._custom_score_forward is True
+        assert w_imat._score_qdq_cpu is None
+
+        # Verify lazy _compute_qdq_weight + _ScoreLinear accumulates weight_score and clears cache
+        monkeypatch.setattr(w_imat, "_init_scale", lambda dev: layer_imat.weight.detach().to(dev) * 0.5)
+        w_imat.grad_mode = True
+        x = torch.randn(2, 32, requires_grad=True)
+        out = w_imat(x)
+        out.sum().backward()
+        assert w_imat.weight_score > 0.0
+        assert w_imat._score_qdq_cpu is not None
+        _clear_wrapper_score_caches(nn.Sequential(w_imat))
+        assert w_imat._score_qdq_cpu is None
+
 
 class TestOomCensus:
     def test_vram_inventory_text_cpu_only_returns_graceful_string(self):
