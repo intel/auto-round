@@ -114,7 +114,7 @@ class CustomizedTritonAutoTuner(triton.KernelInterface):
         try:
             # In testings using only 40 reps seems to be close enough and it appears to be what PyTorch uses
             # PyTorch also sets fast_flush to True, but I didn't see any speedup so I'll leave the default
-            return triton.testing.do_bench(kernel_call, quantiles=(0.5, 0.2, 0.8), rep=40)
+            return tuple(triton.testing.do_bench(kernel_call, quantiles=(0.5, 0.2, 0.8), rep=40))
         except triton.OutOfResources:
             return (float("inf"), float("inf"), float("inf"))
 
@@ -135,10 +135,9 @@ class CustomizedTritonAutoTuner(triton.KernelInterface):
                 timings = {config: self._bench(*args, config=config, **kwargs) for config in pruned_configs}
                 bench_end = time.time()
                 self.bench_time = bench_end - bench_start
-                # `do_bench` returns a list of quantiles while the OutOfResources path
-                # returns a tuple, so comparing the values directly raises TypeError once
-                # two configs tie on the first element. Compare them as tuples instead.
-                self.cache[key] = builtins.min(timings, key=lambda config: tuple(timings[config]))
+                # `_bench` normalizes both the do_bench list and the OutOfResources
+                # tuple to tuples, so the comparison order is unchanged.
+                self.cache[key] = builtins.min(timings, key=timings.get)
                 self.hook(args)
                 self.configs_timings = timings
             config = self.cache[key]
