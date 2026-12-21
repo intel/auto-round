@@ -20,6 +20,8 @@ CI: `.azure-pipelines/weekly-test-e2e.yml` (weekly).
 | `framework/runner.py` | Command construction, subprocess runner, log parsing |
 | `framework/probes.py` | Stand-alone checkers: `generate`, `gguf`, `vllm`, `vlm`, `omni`, `diffusion` |
 | `framework/report.py` | `summary_*.tsv` / `results_*.jsonl` writer and `summarize` / `compare` / `html` CLI |
+| `framework/case_doc.py` | Generates [`CASES.md`](CASES.md): every case with its full commands |
+| `CASES.md` | Generated list of all cases and commands (do not edit by hand) |
 | `conftest.py` | `--e2e-*` options and the shared BF16 baseline cache |
 | `run_e2e.sh` | CI entry: installs extra deps and runs one device/group |
 
@@ -58,6 +60,9 @@ pytest test_e2e_matrix.py --e2e-device=cpu --e2e-group=smoke_dense
 pytest test_e2e_matrix.py --e2e-device=xpu --e2e-group=acc_dense --e2e-tier=accuracy
 pytest test_e2e_matrix.py --e2e-device=cpu --e2e-case='^opt-(rtn|ar)$'
 
+# All XPU cases (all groups, ~9 h); needs HF_TOKEN with access to the gated models listed under CI
+pytest test_e2e_matrix.py --e2e-device=xpu
+
 # Summaries and week-over-week comparison
 python framework/report.py summarize --root <out>
 python framework/report.py compare --current <out> --previous <old_out> --tol 0.02
@@ -91,6 +96,8 @@ Environment variables:
    marker must be removed once the bug is fixed.
 4. New models go into `framework/models.py`; new checkers into `framework/probes.py`.
 5. Check the result with `--e2e-dry-run` before pushing.
+6. Regenerate [`CASES.md`](CASES.md) with `python framework/case_doc.py` (whenever `cases/` or
+   `framework/models.py` changes) and commit it; `python framework/case_doc.py --check` fails if it is stale.
 
 ### CI
 

@@ -19,6 +19,8 @@ CI：`.azure-pipelines/weekly-test-e2e.yml`（每周）。
 | `framework/runner.py` | 命令构造、子进程执行、日志解析 |
 | `framework/probes.py` | 独立检查器：`generate`、`gguf`、`vllm`、`vlm`、`omni`、`diffusion` |
 | `framework/report.py` | 写 `summary_*.tsv` / `results_*.jsonl`，以及 `summarize` / `compare` / `html` 命令行 |
+| `framework/case_doc.py` | 生成 [`CASES.md`](CASES.md)：列出每个用例及其完整命令 |
+| `CASES.md` | 自动生成的全部用例与命令列表（英文，请勿手动修改） |
 | `conftest.py` | `--e2e-*` 选项与共享的 BF16 基线缓存 |
 | `run_e2e.sh` | CI 入口：安装额外依赖并运行一个设备/分组 |
 
@@ -57,6 +59,9 @@ pytest test_e2e_matrix.py --e2e-device=cpu --e2e-group=smoke_dense
 pytest test_e2e_matrix.py --e2e-device=xpu --e2e-group=acc_dense --e2e-tier=accuracy
 pytest test_e2e_matrix.py --e2e-device=cpu --e2e-case='^opt-(rtn|ar)$'
 
+# XPU 上的全部用例（所有分组，约 9 小时）；HF_TOKEN 需能访问 CI 一节列出的 gated 模型
+pytest test_e2e_matrix.py --e2e-device=xpu
+
 # 汇总及与上周结果对比
 python framework/report.py summarize --root <out>
 python framework/report.py compare --current <out> --previous <old_out> --tol 0.02
@@ -87,6 +92,8 @@ HTML 报告在 *All cases* 表的 *Command* 列中展示。除非设置 `E2E_KEE
 3. 已知问题用 `xfail="<原因及 issue 链接>"` 标记；它以 `strict=True` 运行，bug 修复后必须移除该标记。
 4. 新模型加到 `framework/models.py`，新检查器加到 `framework/probes.py`。
 5. 提交前用 `--e2e-dry-run` 检查生成结果。
+6. 用 `python framework/case_doc.py` 重新生成 [`CASES.md`](CASES.md)（`cases/` 或 `framework/models.py`
+   有改动时都需要）并一起提交；`python framework/case_doc.py --check` 会在文档过期时报错。
 
 ### CI
 
