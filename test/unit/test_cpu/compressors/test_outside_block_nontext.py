@@ -20,12 +20,8 @@ def test_outside_block_layers_skip_nontext_towers_when_not_quantized():
         "lm_head": {"bits": 4, "data_type": "int"},
     }
 
-    names = _get_quantized_layer_names_outside_blocks(
-        model, layer_config, (nn.Linear,), [], quant_nontext_module=False
-    )
+    names = _get_quantized_layer_names_outside_blocks(model, layer_config, (nn.Linear,), [], quant_nontext_module=False)
     assert names == ["lm_head"]
 
-    names = _get_quantized_layer_names_outside_blocks(
-        model, layer_config, (nn.Linear,), [], quant_nontext_module=True
-    )
+    names = _get_quantized_layer_names_outside_blocks(model, layer_config, (nn.Linear,), [], quant_nontext_module=True)
     assert sorted(names) == ["lm_head", "vision_tower.encoder"]
