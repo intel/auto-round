@@ -275,7 +275,7 @@ def _fuse_layer_norms(model, mapping: RotationMapping) -> None:
 # ---------------------------------------------------------------------------
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def _rotate_weights(
     model,
     mapping: RotationMapping,
