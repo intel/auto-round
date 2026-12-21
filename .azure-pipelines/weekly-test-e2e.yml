@@ -145,3 +145,29 @@ stages:
               artifact: "e2e_summary"
               publishLocation: "pipeline"
             displayName: "Publish e2e summary"
+
+          - bash: |
+              set -eu
+              if [[ ! -s "$E2E_REPORT_PATH" ]]; then
+                echo "##vso[task.logissue type=warning]No e2e HTML report to link on the Extensions tab"
+                exit 0
+              fi
+              if [[ -z "${SYSTEM_COLLECTIONURI:-}" || -z "${SYSTEM_TEAMPROJECTID:-}" ||
+                    -z "${BUILD_BUILDID:-}" || -z "${SYSTEM_TIMELINEID:-}" || -z "${SYSTEM_TASKINSTANCEID:-}" ]]; then
+                echo "##vso[task.logissue type=warning]Missing Azure run identifiers for the e2e report link; use the e2e_summary artifact"
+                exit 0
+              fi
+
+              type=e2e-report
+              name=report.html
+              summary_path="$AGENT_TEMPDIRECTORY/e2e-report-download.md"
+              url="${SYSTEM_COLLECTIONURI%/}/${SYSTEM_TEAMPROJECTID}/_apis/build/builds/${BUILD_BUILDID}"
+              url="$url/$SYSTEM_TIMELINEID/$SYSTEM_TASKINSTANCEID/attachments/$type/$name?api-version=7.1"
+              printf '# Weekly E2E report\n\n[Download E2E report (HTML)](%s)\n' "$url" > "$summary_path"
+              printf '##vso[task.addattachment type=%s;name=%s;]%s\n' "$type" "$name" "$E2E_REPORT_PATH"
+              printf '##vso[task.uploadsummary]%s\n' "$summary_path"
+            condition: succeededOrFailed()
+            continueOnError: true
+            displayName: "Add e2e report download link"
+            env:
+              E2E_REPORT_PATH: $(DOWNLOAD_PATH)/summary/report.html
