@@ -446,6 +446,27 @@ def install_debug_layer_config_patch() -> None:
     logger.debug("Installed AR_DEBUG_LAYER_NUM config patch on PretrainedConfig.from_dict")
 
 
+_LOCAL_TOKENIZER_FILES = (
+    "tokenizer.json",
+    "tokenizer.model",
+    "spiece.model",
+    "sentencepiece.bpe.model",
+    "vocab.json",
+    "vocab.txt",
+    "vocab.bpe",
+    "merges.txt",
+)
+
+
+def _has_local_tokenizer_files(model_dir: str) -> bool:
+    """Return True when ``model_dir`` contains any recognizable tokenizer file."""
+    try:
+        entries = os.listdir(model_dir)
+    except OSError:
+        return True
+    return any(name in _LOCAL_TOKENIZER_FILES or name.endswith(".tiktoken") for name in entries)
+
+
 def llm_load_model(
     pretrained_model_name_or_path: str,
     platform: str = "hf",
@@ -540,6 +561,16 @@ def llm_load_model(
             return model, tokenizer
 
     is_glm = bool(re.search("chatglm", pretrained_model_name_or_path.lower()))
+
+    if os.path.isdir(pretrained_model_name_or_path) and not _has_local_tokenizer_files(
+        pretrained_model_name_or_path
+    ):
+        raise FileNotFoundError(
+            f"No tokenizer files found in {pretrained_model_name_or_path}. "
+            "A local checkpoint must contain tokenizer.json, tokenizer.model, or vocabulary files "
+            "(e.g. vocab.json + merges.txt); the directory may be an incomplete copy or a nested "
+            "snapshot directory."
+        )
 
     tokenizer = AutoTokenizer.from_pretrained(pretrained_model_name_or_path, trust_remote_code=trust_remote_code)
 
