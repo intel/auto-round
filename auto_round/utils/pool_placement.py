@@ -359,7 +359,7 @@ def resolve_pool_placement(
     if rejected:
         # a forced csv with a typo (e.g. cuda1) must not vanish silently
         logger.warning(
-            "[calib-data-device] ignoring unusable device entr%s %s (not parseable as a cuda device with free memory)",
+            "[calib-data-device] ignoring unusable device entr%s %s (not a usable accelerator device with free memory)",
             "y" if len(rejected) == 1 else "ies",
             ", ".join(rejected),
         )
