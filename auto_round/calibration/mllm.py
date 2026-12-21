@@ -94,8 +94,7 @@ class MLLMCalibrator(LLMCalibrator):
             )
         else:
             logger.info(
-                "No multimodal processor is available; using text-only calibration "
-                "(quant_nontext_module=False)."
+                "No multimodal processor is available; using text-only calibration " "(quant_nontext_module=False)."
             )
 
         from auto_round.utils.dataset_utils import strip_dataset_spec_whitespace
@@ -194,9 +193,7 @@ class MLLMCalibrator(LLMCalibrator):
             if data is None:
                 continue
 
-            if template_obj is None and (
-                isinstance(data, str) or (isinstance(data, dict) and "text" in data)
-            ):
+            if template_obj is None and (isinstance(data, str) or (isinstance(data, dict) and "text" in data)):
                 raise ValueError(
                     "A multimodal processor is required to process text or multimodal calibration records."
                 )
