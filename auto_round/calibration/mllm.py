@@ -76,16 +76,27 @@ class MLLMCalibrator(LLMCalibrator):
         if template_name is None:
             template_name = "default"
 
-        template_obj = get_template(
-            template_name,
-            model=self.model,
-            tokenizer=tokenizer,
-            processor=self.processor,
-            image_processor=image_processor,
-            quiet=not self.quant_nontext_module,
-        )
-
-        logger.info(f"Using MLLM template: {template_name}")
+        template_obj = None
+        if self.processor is not None:
+            template_obj = get_template(
+                template_name,
+                model=self.model,
+                tokenizer=tokenizer,
+                processor=self.processor,
+                image_processor=image_processor,
+                quiet=not self.quant_nontext_module,
+            )
+            logger.info(f"Using MLLM template: {template_name}")
+        elif self.quant_nontext_module:
+            raise ValueError(
+                "quant_nontext_module=True requires a loaded multimodal processor, "
+                "but no processor is available for this model."
+            )
+        else:
+            logger.info(
+                "No multimodal processor is available; using text-only calibration "
+                "(quant_nontext_module=False)."
+            )
 
         from auto_round.utils.dataset_utils import strip_dataset_spec_whitespace
 
@@ -93,28 +104,43 @@ class MLLMCalibrator(LLMCalibrator):
         # (e.g. separator / template / system_prompt) are preserved.
         dataset = strip_dataset_spec_whitespace(self.dataset) if isinstance(self.dataset, str) else self.dataset
         if dataset is None:
-            dataset = template_obj.default_dataset
+            if template_obj is not None:
+                dataset = template_obj.default_dataset
+            else:
+                from auto_round.calib_dataset import get_default_calibration_dataset
+
+                dataset = get_default_calibration_dataset(tokenizer)
 
         if isinstance(dataset, str):
             dataset = strip_dataset_spec_whitespace(dataset)
             # Switch text-only dataset to MLLM dataset when quant_nontext_module=True,
             # as text datasets cannot calibrate vision modules.
             from auto_round.calib_dataset import CALIB_DATASETS
+            from auto_round.compressors.mllm.dataset import MLLM_DATASET
 
+            if template_obj is None and dataset in MLLM_DATASET:
+                raise ValueError(
+                    f"No multimodal processor is available; cannot calibrate a multimodal model with "
+                    f"multimodal dataset {dataset!r}. Use a text-only dataset with "
+                    "quant_nontext_module=False or fix AutoProcessor loading."
+                )
             if self.quant_nontext_module and dataset in CALIB_DATASETS:
                 logger.warning(
                     "Text only dataset cannot be used for calibrating non-text modules,"
                     " switching to liuhaotian/llava_conv_58k"
                 )
                 dataset = "liuhaotian/llava_conv_58k"
-            elif dataset in CALIB_DATASETS and template_obj.model_type in NOT_SUPPORT_ONLY_TEXT_MODELS:
+            elif (
+                dataset in CALIB_DATASETS
+                and template_obj is not None
+                and template_obj.model_type in NOT_SUPPORT_ONLY_TEXT_MODELS
+            ):
                 logger.warning(
                     f"{getattr(self.model.config, 'model_type', template_obj.model_type)}"
                     f" does not support for {dataset},"
                     " will use liuhaotian/llava_conv_58k with default config as an alternative."
                 )
                 dataset = "liuhaotian/llava_conv_58k"
-            from auto_round.compressors.mllm.dataset import MLLM_DATASET
 
             if not self.quant_nontext_module and dataset not in MLLM_DATASET:
                 # A local text dataset (file/dir/HF
@@ -167,6 +193,13 @@ class MLLMCalibrator(LLMCalibrator):
         for data in self.dataloader:
             if data is None:
                 continue
+
+            if template_obj is None and (
+                isinstance(data, str) or (isinstance(data, dict) and "text" in data)
+            ):
+                raise ValueError(
+                    "A multimodal processor is required to process text or multimodal calibration records."
+                )
 
             try:
                 if isinstance(data, str):
