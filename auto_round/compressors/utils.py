@@ -782,8 +782,15 @@ class IndexSampler:
         return batch
 
 
-def _get_quantized_layer_names_outside_blocks(model, layer_config, supported_types, quant_block_list) -> list:
+def _get_quantized_layer_names_outside_blocks(
+    model, layer_config, supported_types, quant_block_list, quant_nontext_module=False
+) -> list:
     """Gets the names of quantized layers outside blocks in the model.
+
+    When ``quant_nontext_module`` is False, layers inside vision/audio towers are
+    skipped: those towers are intentionally left out of the quantized blocks and
+    their modules have no calibration inputs, so the outside-block pass would
+    otherwise quantize them with RTN only.
 
     Returns:
         list: List of layer names outside blocks.
@@ -791,11 +798,17 @@ def _get_quantized_layer_names_outside_blocks(model, layer_config, supported_typ
     if layer_config is None or len(layer_config) == 0:
         return []
 
+    from auto_round.utils.common import AUDIO_MM_KEYS, VISION_MM_KEYS
+
+    nontext_keywords = () if quant_nontext_module else (*VISION_MM_KEYS, *AUDIO_MM_KEYS)
+
     layer_names = []
     all_layers_in_block = get_layer_names_in_block(model, supported_types, quant_block_list)
 
     for key in layer_config.keys():
         if key in all_layers_in_block:
+            continue
+        if nontext_keywords and any(k in key.lower() for k in nontext_keywords):
             continue
         layer = get_module(model, key)
         if layer is None:

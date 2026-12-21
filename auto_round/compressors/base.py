@@ -1746,6 +1746,7 @@ class BaseOrchestrator:
             layer_config=self.layer_config,
             supported_types=SUPPORTED_LAYER_TYPES,
             quant_block_list=self.quant_block_list,
+            quant_nontext_module=getattr(self, "quant_nontext_module", False),
         )
 
     def _tail_fed_lm_head_name(self, outside_names: list[str] | None = None) -> str | None:
