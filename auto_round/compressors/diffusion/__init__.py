@@ -13,6 +13,6 @@
 # limitations under the License.
 
 from auto_round.compressors.diffusion.dataset import DIFFUSION_DATASET, get_diffusion_dataloader
-from auto_round.compressors.diffusion.eval import diffusion_eval
+from auto_round.compressors.diffusion.eval import cfg_prediction_nmse, diffusion_eval
 
-__all__ = ["DIFFUSION_DATASET", "diffusion_eval", "get_diffusion_dataloader"]
+__all__ = ["DIFFUSION_DATASET", "cfg_prediction_nmse", "diffusion_eval", "get_diffusion_dataloader"]

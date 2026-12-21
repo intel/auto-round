@@ -20,11 +20,66 @@ import torch
 from tqdm import tqdm
 
 from auto_round.compressors.diffusion.dataset import get_diffusion_dataloader
-from auto_round.utils import LazyImport
+from auto_round.utils import LazyImport, logger
 
 metrics = LazyImport("torchmetrics.multimodal")
 reward = LazyImport("ImageReward")
 Image = LazyImport("PIL.Image")
+
+
+def _normalized_mse(prediction, reference):
+    squared_error = (prediction - reference).square().sum().item()
+    reference_energy = reference.square().sum().item()
+    if reference_energy == 0:
+        return 0.0 if squared_error == 0 else float("inf")
+    return squared_error / reference_energy
+
+
+@torch.no_grad()
+def cfg_prediction_nmse(
+    reference_positive,
+    reference_negative,
+    positive,
+    negative,
+    guidance_scale: float,
+    *,
+    timestep=None,
+    expert=None,
+    log: bool = False,
+):
+    """Measure branch and guided prediction errors for standard affine CFG.
+
+    All four predictions must come from the same latent, timestep and expert.
+    Pass the pipeline's effective guidance scale for that step. Guidance and
+    NMSE are calculated in FP32, with each error normalized by the squared
+    norm of its own reference prediction. Zero reference energy yields zero
+    for an identical prediction and infinity otherwise.
+    """
+    if (
+        not (reference_positive.shape == reference_negative.shape == positive.shape == negative.shape)
+        or not positive.numel()
+    ):
+        raise ValueError("CFG predictions must have the same non-empty shape.")
+
+    reference_positive = reference_positive.float()
+    reference_negative = reference_negative.float()
+    positive = positive.float()
+    negative = negative.float()
+
+    reference_guided = reference_negative + guidance_scale * (reference_positive - reference_negative)
+    guided = negative + guidance_scale * (positive - negative)
+    result = {
+        "positive_nmse": _normalized_mse(positive, reference_positive),
+        "negative_nmse": _normalized_mse(negative, reference_negative),
+        "cfg_nmse": _normalized_mse(guided, reference_guided),
+    }
+    if log:
+        logger.info(
+            f"CFG prediction NMSE (timestep={timestep}, expert={expert}): "
+            f"positive={result['positive_nmse']:.6g}, negative={result['negative_nmse']:.6g}, "
+            f"guided={result['cfg_nmse']:.6g}"
+        )
+    return result
 
 
 def compute_clip(prompts, images, device: str = "cuda"):
