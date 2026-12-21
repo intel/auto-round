@@ -562,9 +562,7 @@ def llm_load_model(
 
     is_glm = bool(re.search("chatglm", pretrained_model_name_or_path.lower()))
 
-    if os.path.isdir(pretrained_model_name_or_path) and not _has_local_tokenizer_files(
-        pretrained_model_name_or_path
-    ):
+    if os.path.isdir(pretrained_model_name_or_path) and not _has_local_tokenizer_files(pretrained_model_name_or_path):
         raise FileNotFoundError(
             f"No tokenizer files found in {pretrained_model_name_or_path}. "
             "A local checkpoint must contain tokenizer.json, tokenizer.model, or vocabulary files "
