@@ -94,15 +94,17 @@ def probe_usable_bytes(device_key: str) -> int | None:
     """
     try:
         dev = torch.device(str(device_key))
-        if dev.type == "cpu" or dev.index is None:
+        if dev.type == "cpu":
             return None
         from auto_round.utils.device_manager import get_ar_device
 
         ar_dev = get_ar_device(dev.type)
-        free, total = ar_dev.mem_get_info(dev.index)
+        # An unindexed device key (e.g. "xpu", "cuda") refers to the current device.
+        index = dev.index if dev.index is not None else ar_dev.current_device()
+        free, total = ar_dev.mem_get_info(index)
         if total <= 0:
             return None
-        free += ar_dev.memory_reserved(dev.index) - ar_dev.memory_allocated(dev.index)
+        free += ar_dev.memory_reserved(index) - ar_dev.memory_allocated(index)
         return max(free, 0)
     except (ValueError, RuntimeError, AttributeError) as e:
         logger.debug("[device] free-memory probe failed for %s (%s)", device_key, e)
