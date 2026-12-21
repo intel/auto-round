@@ -670,3 +670,41 @@ class TestGGUFPositiveGroup:
         packed = ggml_quant(tensor.clone(), qtype, device="cpu")
         dequantized = gguf_quants.dequantize(packed, GGMLQuantizationType[qtype.upper()])
         torch.testing.assert_close(torch.from_numpy(dequantized).reshape(tensor.shape), qdq, atol=1e-2, rtol=0)
+
+
+def test_save_gguf_cleans_staging_on_failure_without_resume():
+    export_module = import_module("auto_round.export.formats.gguf.writer")
+    gguf_model = SimpleNamespace(
+        model_arch=object(),
+        fname_out="broken.gguf",
+        write=MagicMock(side_effect=RuntimeError("writer failed")),
+    )
+    export_module.gguf_model_instance_global = [gguf_model]
+    staging = SimpleNamespace(cleanup=MagicMock(), _resume_bound=False)
+    model = SimpleNamespace(_gguf_staging_writer=staging)
+
+    try:
+        with pytest.raises(RuntimeError, match="writer failed"):
+            export_module.save_quantized("unused", model=model)
+        staging.cleanup.assert_called_once()
+    finally:
+        export_module._clear_gguf_model_instances()
+
+
+def test_save_gguf_keeps_staging_on_failure_when_resume_bound():
+    export_module = import_module("auto_round.export.formats.gguf.writer")
+    gguf_model = SimpleNamespace(
+        model_arch=object(),
+        fname_out="broken.gguf",
+        write=MagicMock(side_effect=RuntimeError("writer failed")),
+    )
+    export_module.gguf_model_instance_global = [gguf_model]
+    staging = SimpleNamespace(cleanup=MagicMock(), _resume_bound=True)
+    model = SimpleNamespace(_gguf_staging_writer=staging)
+
+    try:
+        with pytest.raises(RuntimeError, match="writer failed"):
+            export_module.save_quantized("unused", model=model)
+        staging.cleanup.assert_not_called()
+    finally:
+        export_module._clear_gguf_model_instances()
