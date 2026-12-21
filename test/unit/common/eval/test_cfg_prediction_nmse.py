@@ -68,3 +68,16 @@ def test_cfg_optional_logging():
         log.assert_called_once()
         assert "999" in log.call_args.args[0]
         assert "high" in log.call_args.args[0]
+
+
+def test_cfg_guidance_matches_bfloat16_scheduler_arithmetic():
+    reference_positive = torch.tensor([1.02, 2.01], dtype=torch.bfloat16)
+    reference_negative = torch.tensor([0.97, 1.23], dtype=torch.bfloat16)
+    positive = reference_positive + 0.125
+    negative = reference_negative - 0.0625
+    scale = 3.7
+    reference_guided = (reference_negative + scale * (reference_positive - reference_negative)).float()
+    guided = (negative + scale * (positive - negative)).float()
+    expected = ((guided - reference_guided).square().sum() / reference_guided.square().sum()).item()
+    result = cfg_prediction_nmse(reference_positive, reference_negative, positive, negative, guidance_scale=scale)
+    assert result["cfg_nmse"] == pytest.approx(expected)

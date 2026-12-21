@@ -14,5 +14,6 @@
 
 from auto_round.compressors.diffusion.dataset import DIFFUSION_DATASET, get_diffusion_dataloader
 from auto_round.compressors.diffusion.eval import cfg_prediction_nmse, diffusion_eval
+from auto_round.compressors.diffusion.wan import evaluate_wan_cfg
 
-__all__ = ["DIFFUSION_DATASET", "cfg_prediction_nmse", "diffusion_eval", "get_diffusion_dataloader"]
+__all__ = ["DIFFUSION_DATASET", "cfg_prediction_nmse", "diffusion_eval", "evaluate_wan_cfg", "get_diffusion_dataloader"]

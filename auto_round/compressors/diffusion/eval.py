@@ -50,9 +50,10 @@ def cfg_prediction_nmse(
     """Measure branch and guided prediction errors for standard affine CFG.
 
     All four predictions must come from the same latent, timestep and expert.
-    Pass the pipeline's effective guidance scale for that step. Guidance and
-    NMSE are calculated in FP32, with each error normalized by the squared
-    norm of its own reference prediction. Zero reference energy yields zero
+    Pass the pipeline's effective guidance scale for that step. Guidance is
+    calculated in the original prediction dtype, matching the scheduler input.
+    NMSE is calculated in FP32 and normalized by the squared norm of its own
+    reference prediction. Zero reference energy yields zero
     for an identical prediction and infinity otherwise.
     """
     if (
@@ -61,17 +62,12 @@ def cfg_prediction_nmse(
     ):
         raise ValueError("CFG predictions must have the same non-empty shape.")
 
-    reference_positive = reference_positive.float()
-    reference_negative = reference_negative.float()
-    positive = positive.float()
-    negative = negative.float()
-
     reference_guided = reference_negative + guidance_scale * (reference_positive - reference_negative)
     guided = negative + guidance_scale * (positive - negative)
     result = {
-        "positive_nmse": _normalized_mse(positive, reference_positive),
-        "negative_nmse": _normalized_mse(negative, reference_negative),
-        "cfg_nmse": _normalized_mse(guided, reference_guided),
+        "positive_nmse": _normalized_mse(positive.float(), reference_positive.float()),
+        "negative_nmse": _normalized_mse(negative.float(), reference_negative.float()),
+        "cfg_nmse": _normalized_mse(guided.float(), reference_guided.float()),
     }
     if log:
         logger.info(
