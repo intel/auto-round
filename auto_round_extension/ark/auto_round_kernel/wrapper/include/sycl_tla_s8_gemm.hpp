@@ -281,8 +281,6 @@ template <bool HasBias, class ElementOut, int TileM, int TileN, class SGLayout>
 void launch_igemm_kblock_tile(sycl::queue* q, int m, int n, int k, const int8_t* a, const int8_t* b, ElementOut* c,
                               const ElementOut* scale_a, const ElementOut* scale_b, const ElementOut* bias,
                               int blocksize, int blks) {
-  compat::set_default_queue(*q);
-
   using Op = XE_DPAS_TT<8, int32_t, int8_t, int8_t>;
   using WGTile = Shape<Int<TileM>, Int<TileN>, _64>;
   using MMA = typename TiledMMAHelper<MMA_Atom<Op>, Layout<WGTile>, SGLayout>::TiledMMA;
@@ -315,8 +313,6 @@ template <bool AccumBlock, class ElementOut, int TileM, int TileN, class SGLayou
 void launch_igemm_tile(sycl::queue* q, int m, int n, int gemm_k, int lda, int ldb, const int8_t* a, const int8_t* b,
                        ElementOut* c, float* accum, const ElementOut* scale_a, const ElementOut* scale_b,
                        const ElementOut* bias, int block_idx, int scale_b_stride) {
-  compat::set_default_queue(*q);
-
   auto A = make_tensor(make_gmem_ptr(const_cast<int8_t*>(a)), make_shape(m, gemm_k), make_stride(lda, _1{}));
   auto B = make_tensor(make_gmem_ptr(const_cast<int8_t*>(b)), make_shape(n, gemm_k), make_stride(ldb, _1{}));
 

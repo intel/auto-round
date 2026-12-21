@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -33,6 +34,7 @@ typedef uintptr_t torch_ptr;
 #include "xpu_mxfp4_hadamard_xmx.hpp"
 // Only include declarations, implementations are in separate .cpp files
 #include "sycl_tla_common.hpp"
+#include "sparse_execution_schedule.hpp"
 #endif
 #else
 #include "ark/cpu/sdpa.h"
@@ -106,12 +108,21 @@ static void woqgemm_s8(torch_ptr stream, int m, int n, int k, torch_ptr A, int A
 
 static void woqgemm(torch_ptr stream, int m, int n, int k, torch_ptr A, int ACdt, torch_ptr BlobB, torch_ptr C,
                     torch_ptr bias, int blocksize, int compute_type, int weight_type, int scale_type, bool asym,
-                    int blob_numel = 0) {
+                   int blob_numel, const py::object& graph_workspace_factory) {
   QuantParam param{n, k, blocksize, compute_type, weight_type, scale_type, asym};
   size_t bc = static_cast<size_t>(blob_numel);
 #ifdef ARK_XPU
+  py::object graph_workspace;
+  XpuWrapper::WoqGraphPartials allocate_graph_partials;
+  if (!graph_workspace_factory.is_none()) {
+    allocate_graph_partials = [&](size_t elements) -> float* {
+      graph_workspace = graph_workspace_factory(elements);
+      if (graph_workspace.is_none()) return nullptr;
+      return reinterpret_cast<float*>(graph_workspace.attr("data_ptr")().cast<torch_ptr>());
+    };
+  }
   XpuWrapper::woq_gemm(m, (void*)A, (void*)BlobB, (void*)C, (void*)bias, (BTLA_DTYPE)ACdt, &param,
-                       (sycl::queue*)stream, bc);
+                       (sycl::queue*)stream, bc, allocate_graph_partials);
 #else
   CpuWrapper::woq_gemm(m, (void*)A, (void*)BlobB, (void*)C, (void*)bias, (BTLA_DTYPE)ACdt, &param, bc);
 #endif
@@ -336,7 +347,11 @@ static void sagev1_impl(torch_ptr stream, torch_ptr Q, torch_ptr K, torch_ptr V,
                         int scale_block_size, int q_dtype, int k_dtype, int v_dtype, int o_dtype,
                         int batch, int num_heads_q, int num_heads_kv, int seq_len_q, int seq_len_kv, int head_dim,
                         float softmax_scale, bool is_causal, bool use_int8_pv,
-                        int tensor_layout, bool use_mean_bias, torch_ptr lse = 0) {
+                        int tensor_layout, bool use_mean_bias, torch_ptr lse = 0,
+                        int q_stride_s_in = -1, int q_stride_d_in = -1, int q_stride_h_in = -1, int q_stride_b_in = -1,
+                        int k_stride_s_in = -1, int k_stride_d_in = -1, int k_stride_h_in = -1, int k_stride_b_in = -1,
+                        int v_stride_d_in = -1, int v_stride_s_in = -1,
+                        int v_stride_h_in = -1, int v_stride_b_in = -1) {
   if (mask && is_causal) {
     throw std::invalid_argument("ark::sagev1: mask and is_causal cannot both be set");
   }
@@ -346,6 +361,14 @@ static void sagev1_impl(torch_ptr stream, torch_ptr Q, torch_ptr K, torch_ptr V,
   if (q_dtype != (int)BTLA_DTYPE::F16 && q_dtype != (int)BTLA_DTYPE::BF16) {
     throw std::invalid_argument("ark::sagev1: only F16 and BF16 are supported for q_dtype");
   }
+  // Strides are expressed in elements following the tensor_layout dimension order.
+  // A stride left at its default (-1) falls back to the canonical (packed) stride
+  // derived from the shape, preserving the previous behaviour for contiguous inputs.
+  // Passing the real tensor strides lets strided views (e.g. fused-QKV projections
+  // with a non-canonical batch/head stride) reach the strided quantization kernels
+  // without the caller materializing contiguous Q/K/V copies. The head-dimension
+  // stride is always 1 for Q/K/V (enforced by the Python layer); O is freshly
+  // allocated contiguous so its strides are always derived from the shape.
   int q_stride_s, q_stride_d, q_stride_h, q_stride_b;
   int k_stride_s, k_stride_d, k_stride_h, k_stride_b;
   int v_stride_d, v_stride_s, v_stride_h, v_stride_b;
@@ -364,6 +387,22 @@ static void sagev1_impl(torch_ptr stream, torch_ptr Q, torch_ptr K, torch_ptr V,
     k_stride_s = k_hd;            k_stride_d = 1;    k_stride_h = head_dim;  k_stride_b = seq_len_kv * k_hd;
     v_stride_d = 1;               v_stride_s = k_hd; v_stride_h = head_dim;  v_stride_b = seq_len_kv * k_hd;
     o_stride_s = q_hd;            o_stride_d = 1;    o_stride_h = head_dim;  o_stride_b = seq_len_q * q_hd;
+  }
+  // Override canonical strides with caller-supplied ones where provided.
+  if (q_stride_s_in >= 0) q_stride_s = q_stride_s_in;
+  if (q_stride_d_in >= 0) q_stride_d = q_stride_d_in;
+  if (q_stride_h_in >= 0) q_stride_h = q_stride_h_in;
+  if (q_stride_b_in >= 0) q_stride_b = q_stride_b_in;
+  if (k_stride_s_in >= 0) k_stride_s = k_stride_s_in;
+  if (k_stride_d_in >= 0) k_stride_d = k_stride_d_in;
+  if (k_stride_h_in >= 0) k_stride_h = k_stride_h_in;
+  if (k_stride_b_in >= 0) k_stride_b = k_stride_b_in;
+  if (v_stride_d_in >= 0) v_stride_d = v_stride_d_in;
+  if (v_stride_s_in >= 0) v_stride_s = v_stride_s_in;
+  if (v_stride_h_in >= 0) v_stride_h = v_stride_h_in;
+  if (v_stride_b_in >= 0) v_stride_b = v_stride_b_in;
+  if (q_stride_d != 1 || k_stride_d != 1 || v_stride_d != 1) {
+    throw std::invalid_argument("ark::sagev1: head-dim stride must be 1 for Q/K/V");
   }
 #ifdef ARK_XPU
   if (use_int8_pv) {
@@ -389,20 +428,32 @@ static void sagev1(torch_ptr stream, torch_ptr Q, torch_ptr K, torch_ptr V, torc
                    int scale_block_size,
                    int q_dtype, int k_dtype, int v_dtype, int o_dtype, int batch, int num_heads_q, int num_heads_kv,
                    int seq_len_q, int seq_len_kv, int head_dim, float softmax_scale, bool is_causal,
-                   int tensor_layout, bool use_mean_bias, torch_ptr lse = 0) {
+                   int tensor_layout, bool use_mean_bias, torch_ptr lse = 0,
+                   int q_stride_s_in = -1, int q_stride_d_in = -1, int q_stride_h_in = -1, int q_stride_b_in = -1,
+                   int k_stride_s_in = -1, int k_stride_d_in = -1, int k_stride_h_in = -1, int k_stride_b_in = -1,
+                   int v_stride_d_in = -1, int v_stride_s_in = -1,
+                   int v_stride_h_in = -1, int v_stride_b_in = -1) {
   sagev1_impl(stream, Q, K, V, O, mask, scale_block_size, q_dtype, k_dtype, v_dtype, o_dtype, batch,
               num_heads_q, num_heads_kv, seq_len_q, seq_len_kv, head_dim, softmax_scale, is_causal, false,
-              tensor_layout, use_mean_bias, lse);
+              tensor_layout, use_mean_bias, lse, q_stride_s_in, q_stride_d_in, q_stride_h_in, q_stride_b_in,
+              k_stride_s_in, k_stride_d_in, k_stride_h_in, k_stride_b_in, v_stride_d_in, v_stride_s_in,
+              v_stride_h_in, v_stride_b_in);
 }
 
 static void sagev1_pvi8(torch_ptr stream, torch_ptr Q, torch_ptr K, torch_ptr V, torch_ptr O, torch_ptr mask,
                         int scale_block_size,
                         int q_dtype, int k_dtype, int v_dtype, int o_dtype, int batch, int num_heads_q, int num_heads_kv,
                         int seq_len_q, int seq_len_kv, int head_dim, float softmax_scale, bool is_causal,
-                        int tensor_layout, bool use_mean_bias, torch_ptr lse = 0) {
+                        int tensor_layout, bool use_mean_bias, torch_ptr lse = 0,
+                        int q_stride_s_in = -1, int q_stride_d_in = -1, int q_stride_h_in = -1, int q_stride_b_in = -1,
+                        int k_stride_s_in = -1, int k_stride_d_in = -1, int k_stride_h_in = -1, int k_stride_b_in = -1,
+                        int v_stride_d_in = -1, int v_stride_s_in = -1,
+                        int v_stride_h_in = -1, int v_stride_b_in = -1) {
   sagev1_impl(stream, Q, K, V, O, mask, scale_block_size, q_dtype, k_dtype, v_dtype, o_dtype, batch,
               num_heads_q, num_heads_kv, seq_len_q, seq_len_kv, head_dim, softmax_scale, is_causal, true,
-              tensor_layout, use_mean_bias, lse);
+              tensor_layout, use_mean_bias, lse, q_stride_s_in, q_stride_d_in, q_stride_h_in, q_stride_b_in,
+              k_stride_s_in, k_stride_d_in, k_stride_h_in, k_stride_b_in, v_stride_d_in, v_stride_s_in,
+              v_stride_h_in, v_stride_b_in);
 }
 
 static void sage(torch_ptr stream, torch_ptr Q, torch_ptr K, torch_ptr V, torch_ptr O, torch_ptr mask,
@@ -539,7 +590,8 @@ static void block_sparse_sdpa(torch_ptr stream, torch_ptr Q, torch_ptr K, torch_
                               int v_stride_s, int v_stride_h, int v_stride_b, int o_stride_s, int o_stride_d,
                               int o_stride_h, int o_stride_b, int q_dtype, int batch, int num_heads_q,
                               int num_heads_kv, int seq_len_q, int seq_len_kv, int head_dim, float softmax_scale,
-                              bool is_causal) {
+                              bool is_causal, torch_ptr execution_schedule, torch_ptr execution_schedule_rounds,
+                              int execution_schedule_max_rounds, torch_ptr k_block_valid) {
   if (q_dtype != (int)FlashAttnDtype::FP16 && q_dtype != (int)FlashAttnDtype::BF16) {
     throw std::invalid_argument("ark::block_sparse_sdpa: q_dtype must be FP16 or BF16");
   }
@@ -552,11 +604,22 @@ static void block_sparse_sdpa(torch_ptr stream, torch_ptr Q, torch_ptr K, torch_
   auto matches_block_size = [](int seq_len, int num_blocks, int block_size) {
     return block_size > 0 && num_blocks == ((seq_len + block_size - 1) / block_size);
   };
-  const bool key_block_is_64 = matches_block_size(seq_len_kv, num_k_blocks, 64);
-  if (!key_block_is_64) {
-    throw std::invalid_argument("ark::block_sparse_sdpa: only key block size 64 is supported");
-  }
   const bool is_bf16 = (q_dtype == (int)FlashAttnDtype::BF16);
+  const bool query_block_is_128 = head_dim == 128 && is_bf16 && !is_causal && !mask &&
+                                  q_tile_override == 128 && matches_block_size(seq_len_q, num_q_blocks, 128);
+  const bool key_block_is_64 = matches_block_size(seq_len_kv, num_k_blocks, 64);
+  if (!key_block_is_64 &&
+      !(query_block_is_128 && matches_block_size(seq_len_kv, num_k_blocks, 128))) {
+    throw std::invalid_argument(
+        "ark::block_sparse_sdpa: key block size must be 64, or 128 with non-causal, unmasked BF16 Q128 routing");
+  }
+  if (k_block_valid && !key_block_is_64) {
+    throw std::invalid_argument(
+        "ark::block_sparse_sdpa: k_block_valid requires a 64-token key block grid");
+  }
+  if ((execution_schedule || execution_schedule_rounds) && !is_bf16) {
+    throw std::invalid_argument("ark::block_sparse_sdpa: execution schedules are currently BF16-only");
+  }
   if (head_dim == 64) {
     if (!matches_block_size(seq_len_q, num_q_blocks, 64)) {
       throw std::invalid_argument("ark::block_sparse_sdpa: head_dim=64 requires query block size 64");
@@ -567,18 +630,30 @@ static void block_sparse_sdpa(torch_ptr stream, torch_ptr Q, torch_ptr K, torch_
           (void*)valid_block_num, num_q_blocks, num_k_blocks, q_tile_override, q_stride_s, q_stride_d, q_stride_h,
           q_stride_b, k_stride_s, k_stride_d, k_stride_h, k_stride_b, v_stride_d, v_stride_s, v_stride_h,
           v_stride_b, o_stride_s, o_stride_d, o_stride_h, o_stride_b, batch, num_heads_q, num_heads_kv, seq_len_q,
-          seq_len_kv, head_dim, softmax_scale, is_causal);
+          seq_len_kv, head_dim, softmax_scale, is_causal, (void*)k_block_valid);
     } else {
       ark::sdpa_impl_fp16_sparse_sdpa_d64(
           (sycl::queue*)stream, (void*)Q, (void*)K, (void*)V, (void*)O, (void*)mask, (void*)lut,
           (void*)valid_block_num, num_q_blocks, num_k_blocks, q_tile_override, q_stride_s, q_stride_d, q_stride_h,
           q_stride_b, k_stride_s, k_stride_d, k_stride_h, k_stride_b, v_stride_d, v_stride_s, v_stride_h,
           v_stride_b, o_stride_s, o_stride_d, o_stride_h, o_stride_b, batch, num_heads_q, num_heads_kv, seq_len_q,
-          seq_len_kv, head_dim, softmax_scale, is_causal);
+          seq_len_kv, head_dim, softmax_scale, is_causal, (void*)k_block_valid);
     }
     return;
   }
   if (head_dim == 128) {
+    if (query_block_is_128) {
+      if (execution_schedule || execution_schedule_rounds) {
+        throw std::invalid_argument("ark::block_sparse_sdpa: Q128 routing does not support execution schedules");
+      }
+      ark::sdpa_impl_bf16_sparse_sdpa_qtile128_row64k(
+          (sycl::queue*)stream, (void*)Q, (void*)K, (void*)V, (void*)O, nullptr, (void*)lut,
+          (void*)valid_block_num, num_q_blocks, num_k_blocks, q_tile_override, q_stride_s, q_stride_d, q_stride_h,
+          q_stride_b, k_stride_s, k_stride_d, k_stride_h, k_stride_b, v_stride_d, v_stride_s, v_stride_h,
+          v_stride_b, o_stride_s, o_stride_d, o_stride_h, o_stride_b, batch, num_heads_q, num_heads_kv, seq_len_q,
+          seq_len_kv, head_dim, softmax_scale, false, 128, (void*)k_block_valid);
+      return;
+    }
     if (matches_block_size(seq_len_q, num_q_blocks, 256)) {
       if (q_tile_override != 256) {
         throw std::invalid_argument(
@@ -590,36 +665,91 @@ static void block_sparse_sdpa(torch_ptr stream, torch_ptr Q, torch_ptr K, torch_
             (void*)valid_block_num, num_q_blocks, num_k_blocks, q_tile_override, q_stride_s, q_stride_d, q_stride_h,
             q_stride_b, k_stride_s, k_stride_d, k_stride_h, k_stride_b, v_stride_d, v_stride_s, v_stride_h,
             v_stride_b, o_stride_s, o_stride_d, o_stride_h, o_stride_b, batch, num_heads_q, num_heads_kv, seq_len_q,
-            seq_len_kv, head_dim, softmax_scale, is_causal);
+            seq_len_kv, head_dim, softmax_scale, is_causal, 256, (int const*)execution_schedule,
+            (int const*)execution_schedule_rounds, execution_schedule_max_rounds, (void*)k_block_valid);
       } else {
         ark::sdpa_impl_fp16_sparse_sdpa_qtile256_row64k(
             (sycl::queue*)stream, (void*)Q, (void*)K, (void*)V, (void*)O, (void*)mask, (void*)lut,
             (void*)valid_block_num, num_q_blocks, num_k_blocks, q_tile_override, q_stride_s, q_stride_d, q_stride_h,
             q_stride_b, k_stride_s, k_stride_d, k_stride_h, k_stride_b, v_stride_d, v_stride_s, v_stride_h,
             v_stride_b, o_stride_s, o_stride_d, o_stride_h, o_stride_b, batch, num_heads_q, num_heads_kv, seq_len_q,
-            seq_len_kv, head_dim, softmax_scale, is_causal);
+            seq_len_kv, head_dim, softmax_scale, is_causal, 256, (void*)k_block_valid);
       }
       return;
     }
     if (matches_block_size(seq_len_q, num_q_blocks, 64)) {
+      if (q_tile_override == 512) {
+        if (!is_bf16) {
+          throw std::invalid_argument("ark::block_sparse_sdpa: q_tile_override=512 is BF16-only");
+        }
+        ark::sdpa_impl_bf16_sparse_sdpa_qtile256_row64k(
+            (sycl::queue*)stream, (void*)Q, (void*)K, (void*)V, (void*)O, (void*)mask, (void*)lut,
+            (void*)valid_block_num, num_q_blocks, num_k_blocks, q_tile_override, q_stride_s, q_stride_d,
+            q_stride_h, q_stride_b, k_stride_s, k_stride_d, k_stride_h, k_stride_b, v_stride_d, v_stride_s,
+            v_stride_h, v_stride_b, o_stride_s, o_stride_d, o_stride_h, o_stride_b, batch, num_heads_q,
+            num_heads_kv, seq_len_q, seq_len_kv, head_dim, softmax_scale, is_causal, 64,
+            (int const*)execution_schedule, (int const*)execution_schedule_rounds,
+            execution_schedule_max_rounds, (void*)k_block_valid);
+        return;
+      }
+      if (q_tile_override == 256) {
+        if (is_bf16) {
+          ark::sdpa_impl_bf16_sparse_sdpa_qtile256_row64k(
+              (sycl::queue*)stream, (void*)Q, (void*)K, (void*)V, (void*)O, (void*)mask, (void*)lut,
+              (void*)valid_block_num, num_q_blocks, num_k_blocks, q_tile_override, q_stride_s, q_stride_d,
+              q_stride_h, q_stride_b, k_stride_s, k_stride_d, k_stride_h, k_stride_b, v_stride_d, v_stride_s,
+              v_stride_h, v_stride_b, o_stride_s, o_stride_d, o_stride_h, o_stride_b, batch, num_heads_q,
+              num_heads_kv, seq_len_q, seq_len_kv, head_dim, softmax_scale, is_causal, 64,
+              (int const*)execution_schedule, (int const*)execution_schedule_rounds,
+              execution_schedule_max_rounds, (void*)k_block_valid);
+        } else {
+          ark::sdpa_impl_fp16_sparse_sdpa_qtile256_row64k(
+              (sycl::queue*)stream, (void*)Q, (void*)K, (void*)V, (void*)O, (void*)mask, (void*)lut,
+              (void*)valid_block_num, num_q_blocks, num_k_blocks, q_tile_override, q_stride_s, q_stride_d,
+              q_stride_h, q_stride_b, k_stride_s, k_stride_d, k_stride_h, k_stride_b, v_stride_d, v_stride_s,
+              v_stride_h, v_stride_b, o_stride_s, o_stride_d, o_stride_h, o_stride_b, batch, num_heads_q,
+              num_heads_kv, seq_len_q, seq_len_kv, head_dim, softmax_scale, is_causal, 64, (void*)k_block_valid);
+        }
+        return;
+      }
+      if (q_tile_override == 128) {
+        if (is_bf16) {
+          ark::sdpa_impl_bf16_sparse_sdpa_qtile128_row64k(
+              (sycl::queue*)stream, (void*)Q, (void*)K, (void*)V, (void*)O, (void*)mask, (void*)lut,
+              (void*)valid_block_num, num_q_blocks, num_k_blocks, q_tile_override, q_stride_s, q_stride_d,
+              q_stride_h, q_stride_b, k_stride_s, k_stride_d, k_stride_h, k_stride_b, v_stride_d, v_stride_s,
+              v_stride_h, v_stride_b, o_stride_s, o_stride_d, o_stride_h, o_stride_b, batch, num_heads_q,
+              num_heads_kv, seq_len_q, seq_len_kv, head_dim, softmax_scale, is_causal, 64, (void*)k_block_valid);
+        } else {
+          ark::sdpa_impl_fp16_sparse_sdpa_qtile128_row64k(
+              (sycl::queue*)stream, (void*)Q, (void*)K, (void*)V, (void*)O, (void*)mask, (void*)lut,
+              (void*)valid_block_num, num_q_blocks, num_k_blocks, q_tile_override, q_stride_s, q_stride_d,
+              q_stride_h, q_stride_b, k_stride_s, k_stride_d, k_stride_h, k_stride_b, v_stride_d, v_stride_s,
+              v_stride_h, v_stride_b, o_stride_s, o_stride_d, o_stride_h, o_stride_b, batch, num_heads_q,
+              num_heads_kv, seq_len_q, seq_len_kv, head_dim, softmax_scale, is_causal, 64, (void*)k_block_valid);
+        }
+        return;
+      }
       if (is_bf16) {
         ark::sdpa_impl_bf16_sparse_sdpa_row_linear(
             (sycl::queue*)stream, (void*)Q, (void*)K, (void*)V, (void*)O, (void*)mask, (void*)lut,
             (void*)valid_block_num, num_q_blocks, num_k_blocks, q_tile_override, q_stride_s, q_stride_d, q_stride_h,
             q_stride_b, k_stride_s, k_stride_d, k_stride_h, k_stride_b, v_stride_d, v_stride_s, v_stride_h,
             v_stride_b, o_stride_s, o_stride_d, o_stride_h, o_stride_b, batch, num_heads_q, num_heads_kv, seq_len_q,
-            seq_len_kv, head_dim, softmax_scale, is_causal);
+            seq_len_kv, head_dim, softmax_scale, is_causal, (void*)k_block_valid);
       } else {
         ark::sdpa_impl_fp16_sparse_sdpa_row_linear(
             (sycl::queue*)stream, (void*)Q, (void*)K, (void*)V, (void*)O, (void*)mask, (void*)lut,
             (void*)valid_block_num, num_q_blocks, num_k_blocks, q_tile_override, q_stride_s, q_stride_d, q_stride_h,
             q_stride_b, k_stride_s, k_stride_d, k_stride_h, k_stride_b, v_stride_d, v_stride_s, v_stride_h,
             v_stride_b, o_stride_s, o_stride_d, o_stride_h, o_stride_b, batch, num_heads_q, num_heads_kv, seq_len_q,
-            seq_len_kv, head_dim, softmax_scale, is_causal);
+            seq_len_kv, head_dim, softmax_scale, is_causal, (void*)k_block_valid);
       }
       return;
     }
-    throw std::invalid_argument("ark::block_sparse_sdpa: head_dim=128 supports query block sizes 64 and 256 only");
+    throw std::invalid_argument(
+        "ark::block_sparse_sdpa: head_dim=128 supports query block sizes 64 and 256, "
+        "or 128 for non-causal, unmasked BF16");
   }
   throw std::invalid_argument("ark::block_sparse_sdpa: unsupported head_dim; supported values are 64 and 128");
 }
@@ -1614,11 +1744,27 @@ static void ark_cpu_bestla_sdpa_packed(torch_ptr Q, torch_ptr K_packed, torch_pt
 PYBIND11_MODULE(PY_NAME, m) {
   m.def("matmul", &ark::matmul);
   m.def("woqgemm_s8", &ark::woqgemm_s8);
-  m.def("woqgemm", &ark::woqgemm);
+  m.def("woqgemm", &ark::woqgemm, pybind11::arg("stream"), pybind11::arg("m"), pybind11::arg("n"),
+        pybind11::arg("k"), pybind11::arg("a"), pybind11::arg("ac_dtype"), pybind11::arg("packed_b"),
+        pybind11::arg("out"), pybind11::arg("bias"), pybind11::arg("blocksize"), pybind11::arg("compute_type"),
+        pybind11::arg("weight_type"), pybind11::arg("scale_type"), pybind11::arg("asym"),
+        pybind11::arg("blob_numel"), pybind11::arg("graph_workspace_factory") = pybind11::none());
   m.def("packed_weight_size", &ark::packed_weight_size);
   m.def("repack_quantized_weight", &ark::repack_quantized_weight);
   m.def("unpack_weight", &ark::unpack_weight);
 #if defined(ARK_XPU)
+  pybind11::register_local_exception_translator([](std::exception_ptr error) {
+    if (!error) return;
+    try {
+      std::rethrow_exception(error);
+    } catch (const ark::XpuScratchOutOfMemory& exception) {
+      auto* torch_module = PyDict_GetItemString(PyImport_GetModuleDict(), "torch");
+      auto* oom = torch_module && PyModule_Check(torch_module)
+                      ? PyDict_GetItemString(PyModule_GetDict(torch_module), "OutOfMemoryError")
+                      : nullptr;
+      PyErr_SetString(oom && PyExceptionClass_Check(oom) ? oom : PyExc_MemoryError, exception.what());
+    }
+  });
   m.def("_debug_xpu_device_context_key", &ark::debug_xpu_device_context_key);
   m.def("_debug_xpu_device_queue_key", &ark::debug_xpu_device_queue_key);
   m.def("_debug_xpu_pool_scratch_ptr", &ark::debug_xpu_pool_scratch_ptr);
@@ -1658,7 +1804,11 @@ PYBIND11_MODULE(PY_NAME, m) {
         pybind11::arg("batch"), pybind11::arg("num_heads_q"), pybind11::arg("num_heads_kv"),
         pybind11::arg("seq_len_q"), pybind11::arg("seq_len_kv"),
         pybind11::arg("head_dim"), pybind11::arg("softmax_scale"), pybind11::arg("is_causal"),
-        pybind11::arg("tensor_layout"), pybind11::arg("use_mean_bias"), pybind11::arg("lse") = 0);
+        pybind11::arg("tensor_layout"), pybind11::arg("use_mean_bias"), pybind11::arg("lse") = 0,
+        pybind11::arg("q_stride_s") = -1, pybind11::arg("q_stride_d") = -1, pybind11::arg("q_stride_h") = -1,
+        pybind11::arg("q_stride_b") = -1, pybind11::arg("k_stride_s") = -1, pybind11::arg("k_stride_d") = -1,
+        pybind11::arg("k_stride_h") = -1, pybind11::arg("k_stride_b") = -1, pybind11::arg("v_stride_d") = -1,
+        pybind11::arg("v_stride_s") = -1, pybind11::arg("v_stride_h") = -1, pybind11::arg("v_stride_b") = -1);
   // High-level SAGEV1 PVi8 API: input Q/K/V are FP16 and quantized internally.
   m.def("sagev1_pvi8", &ark::sagev1_pvi8, pybind11::arg("stream"), pybind11::arg("Q"), pybind11::arg("K"),
         pybind11::arg("V"), pybind11::arg("O"), pybind11::arg("mask"),
@@ -1667,7 +1817,11 @@ PYBIND11_MODULE(PY_NAME, m) {
         pybind11::arg("batch"), pybind11::arg("num_heads_q"), pybind11::arg("num_heads_kv"),
         pybind11::arg("seq_len_q"), pybind11::arg("seq_len_kv"),
         pybind11::arg("head_dim"), pybind11::arg("softmax_scale"), pybind11::arg("is_causal"),
-        pybind11::arg("tensor_layout"), pybind11::arg("use_mean_bias"), pybind11::arg("lse") = 0);
+        pybind11::arg("tensor_layout"), pybind11::arg("use_mean_bias"), pybind11::arg("lse") = 0,
+        pybind11::arg("q_stride_s") = -1, pybind11::arg("q_stride_d") = -1, pybind11::arg("q_stride_h") = -1,
+        pybind11::arg("q_stride_b") = -1, pybind11::arg("k_stride_s") = -1, pybind11::arg("k_stride_d") = -1,
+        pybind11::arg("k_stride_h") = -1, pybind11::arg("k_stride_b") = -1, pybind11::arg("v_stride_d") = -1,
+        pybind11::arg("v_stride_s") = -1, pybind11::arg("v_stride_h") = -1, pybind11::arg("v_stride_b") = -1);
   m.def("sage", &ark::sage, pybind11::arg("stream"), pybind11::arg("Q"), pybind11::arg("K"),
         pybind11::arg("V"), pybind11::arg("O"), pybind11::arg("mask"),
         pybind11::arg("scale_block_size"),
@@ -1678,7 +1832,33 @@ PYBIND11_MODULE(PY_NAME, m) {
         pybind11::arg("head_dim"), pybind11::arg("softmax_scale"), pybind11::arg("is_causal"),
         pybind11::arg("tensor_layout"), pybind11::arg("lse") = 0);
   m.def("sage_sparse", &ark::sage_sparse);
-  m.def("block_sparse_sdpa", &ark::block_sparse_sdpa);
+  m.def("block_sparse_sdpa", &ark::block_sparse_sdpa, pybind11::arg("stream"), pybind11::arg("Q"),
+        pybind11::arg("K"), pybind11::arg("V"), pybind11::arg("O"), pybind11::arg("mask"),
+        pybind11::arg("lut"), pybind11::arg("valid_block_num"), pybind11::arg("num_q_blocks"),
+        pybind11::arg("num_k_blocks"), pybind11::arg("q_tile_override"), pybind11::arg("q_stride_s"),
+        pybind11::arg("q_stride_d"), pybind11::arg("q_stride_h"), pybind11::arg("q_stride_b"),
+        pybind11::arg("k_stride_s"), pybind11::arg("k_stride_d"), pybind11::arg("k_stride_h"),
+        pybind11::arg("k_stride_b"), pybind11::arg("v_stride_d"), pybind11::arg("v_stride_s"),
+        pybind11::arg("v_stride_h"), pybind11::arg("v_stride_b"), pybind11::arg("o_stride_s"),
+        pybind11::arg("o_stride_d"), pybind11::arg("o_stride_h"), pybind11::arg("o_stride_b"),
+        pybind11::arg("q_dtype"), pybind11::arg("batch"), pybind11::arg("num_heads_q"),
+        pybind11::arg("num_heads_kv"), pybind11::arg("seq_len_q"), pybind11::arg("seq_len_kv"),
+        pybind11::arg("head_dim"), pybind11::arg("softmax_scale"), pybind11::arg("is_causal"),
+        pybind11::arg("execution_schedule") = 0, pybind11::arg("execution_schedule_rounds") = 0,
+        pybind11::arg("execution_schedule_max_rounds") = 0, pybind11::arg("k_block_valid") = 0);
+  // Capability flags so Python can tell what this compiled extension supports
+  // without relying on private helpers or docstring parsing.
+  m.attr("ARK_BLOCK_SPARSE_K_BLOCK_VALID") = pybind11::bool_(true);
+  m.attr("ARK_BLOCK_SPARSE_Q256_MULTIROW") = pybind11::bool_(true);
+  m.def("build_sparse_execution_schedule", &ark::build_sparse_execution_schedule,
+        "Build a round-based multirow execution schedule.\n\n"
+        "execution_schedule must be [batch, heads, q_groups, rows_per_group, max_rounds]. "
+        "A negative entry in execution_schedule_rounds means the routing row needed more than "
+        "max_rounds rounds; callers must treat that as a build failure.", pybind11::arg("stream"),
+        pybind11::arg("lut"), pybind11::arg("valid_block_num"), pybind11::arg("execution_schedule"),
+        pybind11::arg("execution_schedule_rounds"), pybind11::arg("batch"), pybind11::arg("num_heads"),
+        pybind11::arg("num_q_blocks"), pybind11::arg("num_k_blocks"), pybind11::arg("rows_per_group"),
+        pybind11::arg("max_rounds"));
   // Low-level SAGE PVi8 API: input Q/K/V are pre-quantized int8 with qscale/kscale/vscale.
   m.def("sage_pvi8", &ark::sage_pvi8, pybind11::arg("stream"), pybind11::arg("Q"), pybind11::arg("K"),
         pybind11::arg("V"), pybind11::arg("O"), pybind11::arg("mask"),

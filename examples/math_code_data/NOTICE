@@ -1,0 +1,8 @@
+OnQ: Right On Q
+Copyright 2026 The OnQ Authors
+
+Data preparation scripts and sampling recipe were ported from
+https://github.com/Boyuannz/onq at 89aa79b4deecf587701eb087d5316230db83ac5a
+under the Apache License, Version 2.0. Imports and entry points were adapted
+for AutoRound. The source datasets retain their respective terms; no data
+rows are redistributed.

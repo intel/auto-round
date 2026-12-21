@@ -22,9 +22,11 @@ import pytest
 import torch
 
 from auto_round.utils.missing_tensors import (
+    _ct_mxfp_quantize_missing_tensors,
     _get_woq_config_from_dir,
     _normalize_tensor_name_for_warning,
     _register_missing_modules_in_ct_ignore,
+    _woq_quantize_missing_tensors,
     copy_missing_tensors_from_source,
     quantize_weight_rtn,
     restore_fp32_tensors_from_source,
@@ -310,6 +312,29 @@ class TestSplitFusedExpertTensors:
         for k, v in result.items():
             assert v.is_contiguous(), f"{k} is not contiguous"
 
+    @pytest.mark.parametrize("scale_suffix", ["_scale_inv", "_weight_scale_inv"])
+    def test_block_fp8_fused_scale_inv_split(self, scale_suffix):
+        """Hy4-flash style: experts.gate_up_proj + experts.gate_up_proj_scale_inv (128x128 blocks)."""
+        N, I, H, B = 2, 256, 128, 128
+        weight = torch.randn(N, 2 * I, H).to(torch.float8_e4m3fn)
+        scale = torch.rand(N, 2 * I // B, H // B)
+        down_scale = torch.rand(N, H // B, I // B)
+        result = split_fused_expert_tensors(
+            {
+                "mlp.experts.gate_up_proj": weight,
+                f"mlp.experts.gate_up_proj{scale_suffix}": scale,
+                f"mlp.experts.down_proj{scale_suffix}": down_scale,
+            }
+        )
+        assert not any("proj_scale_inv" in k or "_weight_scale_inv" in k for k in result)
+        for i in range(N):
+            gs = result[f"mlp.experts.{i}.gate_proj.weight_scale_inv"]
+            us = result[f"mlp.experts.{i}.up_proj.weight_scale_inv"]
+            assert torch.equal(gs, scale[i, : I // B])
+            assert torch.equal(us, scale[i, I // B :])
+            assert result[f"mlp.experts.{i}.gate_proj.weight"].shape == (I, H)
+            assert torch.equal(result[f"mlp.experts.{i}.down_proj.weight_scale_inv"], down_scale[i])
+
 
 # ===========================================================================
 #  quantize_weight_rtn
@@ -402,6 +427,18 @@ class TestQuantizeWeightRtn:
         z = (qz[:, :, None].to(torch.int64) >> (torch.arange(8, dtype=torch.int32) * 4)[None, None, :]) & 0xF
         assert (z == 7).all()
 
+    @pytest.mark.parametrize("packing,stored_zp", [("auto_round:auto_gptq", 7), ("auto_round", 8)])
+    def test_sym_opt_rtn_matches_qdq_scale(self, packing, stored_zp):
+        from auto_round.data_type.int import quant_tensor_opt_rtn_sym
+
+        torch.manual_seed(5)
+        w = torch.randn(16, 64)
+        qw, qz, sc = quantize_weight_rtn(w, bits=4, group_size=32, sym=True, disable_opt_rtn=False, packing=packing)
+        _, ref_scale, _ = quant_tensor_opt_rtn_sym(w, bits=4, group_size=32)
+        assert torch.equal(sc, ref_scale.reshape(16, 2).t().to(torch.float16))
+        _, z, _ = self._unpack_4bit(qw, qz, sc)
+        assert (z == stored_zp).all()
+
     def test_output_shapes_8bit(self):
         out_f, in_f, bits, gs = 16, 128, 8, 128
         qw, qz, sc = quantize_weight_rtn(
@@ -478,6 +515,41 @@ class TestGetWoqConfigFromDir:
         assert cfg["bits"] == 4
         assert "block_name_to_quantize" in cfg
         assert "extra_config" in cfg
+
+    @pytest.mark.parametrize("bits", [4, 8])
+    def test_mxfp_quantizes_missing_linear_weights(self, tmp_path, bits):
+        target_dir = str(tmp_path)
+        _write_config(
+            target_dir,
+            {
+                "quant_method": "auto-round",
+                "packing_format": "auto_round:llm_compressor",
+                "bits": bits,
+                "group_size": 32,
+                "sym": True,
+                "data_type": "mx_fp",
+            },
+        )
+        weight_name = "mtp.layers.0.self_attn.q_proj.weight"
+        full_precision_name = "mtp.fc.weight"
+        tensors = {
+            weight_name: torch.randn(32, 64, dtype=torch.bfloat16),
+            full_precision_name: torch.randn(32, 64, dtype=torch.bfloat16),
+        }
+
+        result = _woq_quantize_missing_tensors(target_dir, tensors)
+
+        assert "mtp.layers.0.self_attn.q_proj.weight_scale" in result
+        if bits == 4:
+            assert weight_name not in result
+            assert "mtp.layers.0.self_attn.q_proj.weight_packed" in result
+        else:
+            assert result[weight_name].dtype == torch.float8_e4m3fn
+        assert torch.equal(result[full_precision_name], tensors[full_precision_name])
+        with open(os.path.join(target_dir, "config.json")) as f:
+            qcfg = json.load(f)["quantization_config"]
+        assert qcfg["extra_config"]["mtp.fc"]["bits"] == 16
+        assert qcfg["extra_config"]["mtp.fc"]["act_data_type"] == "float"
 
 
 # ===========================================================================
@@ -1001,13 +1073,132 @@ class TestRegisterMissingModulesInCtIgnore:
         with open(os.path.join(tgt, "config.json")) as f:
             embedded_ignore = json.load(f)["quantization_config"]["ignore"]
         assert "mtp.fc" in embedded_ignore
-        assert "mtp.layers.0.self_attn.q_proj" in embedded_ignore
+        assert "mtp.layers.0.self_attn.q_proj" not in embedded_ignore
         assert "mtp.norm" not in embedded_ignore  # 1-D norm is not matched by a "Linear" catch-all
+
+        extra_tensors = _load_safetensors(os.path.join(tgt, "model_extra_tensors.safetensors"))
+        assert extra_tensors["mtp.layers.0.self_attn.q_proj.weight"].dtype == torch.float8_e4m3fn
+        assert "mtp.layers.0.self_attn.q_proj.weight_packed" not in extra_tensors
+        assert "mtp.layers.0.self_attn.q_proj.weight_scale" in extra_tensors
 
         with open(os.path.join(tgt, "quantization_config.json")) as f:
             standalone_ignore = json.load(f)["ignore"]
         assert "mtp.fc" in standalone_ignore
-        assert "mtp.layers.0.self_attn.q_proj" in standalone_ignore
+        assert "mtp.layers.0.self_attn.q_proj" not in standalone_ignore
+
+    def test_explicit_mxfp_targets_include_quantized_missing_module(self, tmp_path):
+        tgt = str(tmp_path)
+        qcfg = _make_compressed_tensors_config()
+        qcfg["config_groups"]["group_0"]["targets"] = ["model.layers.0.self_attn.q_proj"]
+        with open(os.path.join(tgt, "config.json"), "w") as f:
+            json.dump({"quantization_config": qcfg}, f)
+        with open(os.path.join(tgt, "quantization_config.json"), "w") as f:
+            json.dump(qcfg, f)
+        tensors = {"mtp.layers.0.self_attn.q_proj.weight": torch.randn(32, 64, dtype=torch.bfloat16)}
+
+        result, quantized = _ct_mxfp_quantize_missing_tensors(tgt, tensors)
+
+        assert quantized == {"mtp.layers.0.self_attn.q_proj"}
+        assert result["mtp.layers.0.self_attn.q_proj.weight"].dtype == torch.float8_e4m3fn
+        for cfg_file in ("config.json", "quantization_config.json"):
+            with open(os.path.join(tgt, cfg_file)) as f:
+                cfg = json.load(f)
+            target_qcfg = cfg.get("quantization_config", cfg)
+            assert "mtp.layers.0.self_attn.q_proj" in target_qcfg["config_groups"]["group_0"]["targets"]
+
+    def test_mxfp4_group_packs_missing_module(self, tmp_path):
+        tgt = str(tmp_path)
+        qcfg = _make_compressed_tensors_config()
+        qcfg["config_groups"]["group_0"]["format"] = "mxfp4-pack-quantized"
+        qcfg["config_groups"]["group_0"]["weights"]["num_bits"] = 4
+        with open(os.path.join(tgt, "config.json"), "w") as f:
+            json.dump({"quantization_config": qcfg}, f)
+        tensors = {"mtp.layers.0.self_attn.q_proj.weight": torch.randn(32, 64, dtype=torch.bfloat16)}
+
+        result, quantized = _ct_mxfp_quantize_missing_tensors(tgt, tensors)
+
+        assert quantized == {"mtp.layers.0.self_attn.q_proj"}
+        assert "mtp.layers.0.self_attn.q_proj.weight_packed" in result
+        assert "mtp.layers.0.self_attn.q_proj.weight" not in result
+
+    def test_exact_mxfp_group_overrides_linear_fallback(self, tmp_path):
+        tgt = str(tmp_path)
+        qcfg = _make_compressed_tensors_config()
+        exact_module = "mtp.layers.0.self_attn.q_proj"
+        qcfg["config_groups"]["group_1"] = {
+            "format": "mxfp4-pack-quantized",
+            "targets": [exact_module],
+            "weights": {"num_bits": 4, "type": "float", "group_size": 32},
+        }
+        with open(os.path.join(tgt, "config.json"), "w") as f:
+            json.dump({"quantization_config": qcfg}, f)
+        tensors = {
+            f"{exact_module}.weight": torch.randn(32, 64, dtype=torch.bfloat16),
+            "mtp.layers.1.self_attn.q_proj.weight": torch.randn(32, 64, dtype=torch.bfloat16),
+        }
+
+        result, quantized = _ct_mxfp_quantize_missing_tensors(tgt, tensors)
+
+        assert quantized == {exact_module, "mtp.layers.1.self_attn.q_proj"}
+        assert f"{exact_module}.weight_packed" in result
+        assert f"{exact_module}.weight" not in result
+        fallback_weight = "mtp.layers.1.self_attn.q_proj.weight"
+        assert result[fallback_weight].dtype == torch.float8_e4m3fn
+        with open(os.path.join(tgt, "config.json")) as f:
+            groups = json.load(f)["quantization_config"]["config_groups"]
+        assert exact_module in groups["group_1"]["targets"]
+        assert "mtp.layers.1.self_attn.q_proj" not in groups["group_1"]["targets"]
+
+    def test_explicit_non_mxfp_group_is_not_overridden_by_mxfp_fallback(self, tmp_path):
+        tgt = str(tmp_path)
+        qcfg = _make_compressed_tensors_config()
+        exact_module = "mtp.layers.0.self_attn.q_proj"
+        qcfg["config_groups"]["group_1"] = {
+            "format": "float-quantized",
+            "targets": [exact_module],
+            "weights": {"num_bits": 8, "type": "float", "group_size": 32},
+        }
+        with open(os.path.join(tgt, "config.json"), "w") as f:
+            json.dump({"quantization_config": qcfg}, f)
+        weight_name = f"{exact_module}.weight"
+        tensors = {weight_name: torch.randn(32, 64, dtype=torch.bfloat16)}
+
+        result, quantized = _ct_mxfp_quantize_missing_tensors(tgt, tensors)
+
+        assert quantized == set()
+        assert result is tensors
+
+    def test_fp8_static_group_does_not_mxfp_quantize_missing_module(self, tmp_path):
+        tgt = str(tmp_path)
+        qcfg = _make_compressed_tensors_config()
+        qcfg["config_groups"]["group_0"]["format"] = "float-quantized"
+        with open(os.path.join(tgt, "config.json"), "w") as f:
+            json.dump({"quantization_config": qcfg}, f)
+        weight_name = "mtp.layers.0.self_attn.q_proj.weight"
+        tensors = {weight_name: torch.randn(32, 64, dtype=torch.bfloat16)}
+
+        result, quantized = _ct_mxfp_quantize_missing_tensors(tgt, tensors)
+
+        assert quantized == set()
+        assert result is tensors
+
+    def test_non_mxfp_catch_all_skips_mxfp_override_group(self, tmp_path):
+        tgt = str(tmp_path)
+        qcfg = _make_compressed_tensors_config()
+        qcfg["config_groups"]["group_0"]["targets"] = ["model.layers.0.self_attn.q_proj"]
+        qcfg["config_groups"]["group_1"] = {
+            "format": "pack-quantized",
+            "targets": ["Linear"],
+            "weights": {"num_bits": 4, "type": "int", "group_size": 128},
+        }
+        with open(os.path.join(tgt, "config.json"), "w") as f:
+            json.dump({"quantization_config": qcfg}, f)
+        tensors = {"mtp.layers.0.self_attn.q_proj.weight": torch.randn(32, 64, dtype=torch.bfloat16)}
+
+        result, quantized = _ct_mxfp_quantize_missing_tensors(tgt, tensors)
+
+        assert quantized == set()
+        assert result is tensors
 
     def test_existing_regex_ignore_not_duplicated(self, tmp_path):
         tgt = str(tmp_path / "tgt")
@@ -1454,3 +1645,20 @@ class TestKeepSpecialFp32Params:
 
         assert keep_special_fp32_params(model, str(tmp_path)) == []
         assert model.norm.weight.dtype == torch.bfloat16
+
+
+def test_model_free_index_total_size_matches_payload(tmp_path):
+    """_write_index_file must record the real referenced payload, not 0."""
+    from safetensors.torch import save_file
+
+    from auto_round.utils.model_free_utils import _write_index_file
+
+    save_file({"a": torch.zeros(4, 8, dtype=torch.bfloat16)}, str(tmp_path / "s1.safetensors"))
+    save_file(
+        {"b": torch.zeros(3, dtype=torch.float32), "c": torch.zeros(5, dtype=torch.uint8)},
+        str(tmp_path / "s2.safetensors"),
+    )
+    _write_index_file(str(tmp_path), {"a": "s1.safetensors", "b": "s2.safetensors", "c": "s2.safetensors"})
+    with open(tmp_path / "model.safetensors.index.json") as f:
+        index = json.load(f)
+    assert index["metadata"]["total_size"] == 4 * 8 * 2 + 3 * 4 + 5

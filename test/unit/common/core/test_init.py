@@ -1,9 +1,10 @@
 import inspect
 import logging
+from unittest.mock import MagicMock
 
 import pytest
 
-from auto_round import AutoRound
+from auto_round import AutoRound, SignRoundConfig
 from auto_round.auto_scheme import AutoScheme
 from auto_round.cli.main import _to_autoround_kwargs
 from auto_round.cli.parser import build_quantize_parser
@@ -94,6 +95,96 @@ def test_cli_dataset_tracks_explicit_value():
     assert (
         parser.parse_args(["--model", "test-model", "--dataset", "NeelNanda/pile-10k"]).dataset == "NeelNanda/pile-10k"
     )
+
+
+@pytest.mark.parametrize(
+    "kind,overrides,code_model,template_state,expected",
+    [
+        pytest.param("llm", {}, False, "valid", "mix", id="llm-w4"),
+        pytest.param("mllm", {}, False, "valid", "mix", id="text-only-mllm-w4"),
+        pytest.param("llm", {"scheme": "W8A16"}, False, "valid", "mix", id="llm-w8"),
+        pytest.param("llm", {"scheme": "W2A16"}, False, "valid", "pile", id="llm-w2"),
+        pytest.param("llm", {"scheme": "W3A16"}, False, "valid", "pile", id="llm-w3"),
+        pytest.param("mllm", {"scheme": "W3A16"}, False, "valid", "pile", id="text-only-mllm-w3"),
+        pytest.param("llm", {}, True, "valid", "code", id="code-model"),
+        pytest.param("llm", {"scheme": "W2A16"}, True, "valid", "code", id="code-model-w2"),
+        pytest.param("llm", {}, False, "raises", "pile", id="missing-template"),
+        pytest.param("mllm", {}, False, "raises", "pile", id="text-only-mllm-missing-template"),
+        pytest.param("llm", {}, False, "empty", "pile", id="empty-template"),
+        pytest.param("llm", {}, False, "non-string", "pile", id="non-string-template"),
+        pytest.param("mllm", {"quant_nontext_module": True}, False, "valid", "pile", id="full-multimodal"),
+        pytest.param(
+            "llm", {"dataset": "custom/calibration"}, False, "valid", "custom/calibration", id="explicit-dataset"
+        ),
+        pytest.param("llm", {"dataset": "NeelNanda/pile-10k"}, False, "valid", "pile", id="explicit-pile"),
+        pytest.param("llm", {"scheme_overrides": {"bits": 3}}, False, "valid", "pile", id="w4-overridden-to-w3"),
+        pytest.param(
+            "llm", {"scheme": "W3A16", "scheme_overrides": {"bits": 4}}, False, "valid", "mix", id="w3-overridden-to-w4"
+        ),
+    ],
+)
+def test_default_calibration_dataset_selection(monkeypatch, kind, overrides, code_model, template_state, expected):
+    from transformers import OPTConfig, OPTForCausalLM
+
+    import auto_round.calib_dataset as calib_dataset
+
+    model = OPTForCausalLM(
+        OPTConfig(
+            vocab_size=32,
+            hidden_size=8,
+            ffn_dim=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            max_position_embeddings=32,
+            word_embed_proj_dim=8,
+        )
+    )
+    tokenizer = MagicMock()
+    if template_state == "raises":
+        tokenizer.apply_chat_template.side_effect = ValueError("No chat template")
+    else:
+        tokenizer.apply_chat_template.return_value = {
+            "valid": "user: Hi assistant: Hello",
+            "empty": "   ",
+            "non-string": None,
+        }[template_state]
+    code_recipe = MagicMock(return_value="code-calibration")
+    monkeypatch.setattr(calib_dataset, "get_code_calibration_dataset", code_recipe)
+    monkeypatch.setattr("auto_round.utils.model.is_code_model", lambda *args: code_model)
+    monkeypatch.setattr(BaseOrchestrator, "_get_calibrator_kind", lambda self: kind, raising=False)
+    kwargs = {"scheme": "W4A16", **overrides}
+
+    compressor = BaseOrchestrator(
+        config=SignRoundConfig(iters=1),
+        model=model,
+        tokenizer=tokenizer,
+        nsamples=8,
+        seqlen=8,
+        device_map="cpu",
+        low_cpu_mem_usage=False,
+        enable_torch_compile=False,
+        **kwargs,
+    )
+
+    expected_dataset = {
+        "mix": "HuggingFaceH4/ultrachat_200k:apply_chat_template=true:ratio=0.75,nvidia/OpenCodeInstruct:ratio=0.25",
+        "pile": "NeelNanda/pile-10k",
+        "code": "code-calibration",
+    }.get(expected, expected)
+    assert compressor.dataset == expected_dataset
+    assert compressor.calibration_context.dataset == expected_dataset
+    if expected == "code":
+        code_recipe.assert_called_once_with(8)
+    else:
+        code_recipe.assert_not_called()
+    if expected == "mix" or template_state != "valid":
+        tokenizer.apply_chat_template.assert_called_once_with(
+            [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"}],
+            tokenize=False,
+            add_generation_prompt=False,
+        )
+    else:
+        tokenizer.apply_chat_template.assert_not_called()
 
 
 def test_auto_scheme_inherits_torch_compile_setting():

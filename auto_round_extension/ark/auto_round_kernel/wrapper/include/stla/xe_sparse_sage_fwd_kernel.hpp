@@ -39,16 +39,15 @@
 #include "cutlass/kernel_hardware_info.hpp"
 
 #include "cute/util/type_traits.hpp"
-#include "flash_attention_v2/collective/fmha_fusion.hpp"
-#include "flash_attention_v2/collective/xe_fmha_fwd_epilogue.hpp"
-#include "flash_attention_v2/collective/xe_fmha_fwd_mainloop.hpp"
+#include "flash_attention_v2/utils/mha_varlen.hpp"
 #include "xe_sparse_sagev1_fwd_mainloop.hpp"
-#include "flash_attention_v2/kernel/xe_tile_scheduler.hpp"
 #include <type_traits>
 
 namespace cutlass::fmha::kernel {
 
 using namespace cute;
+
+namespace sparse_varlen = cutlass::mha;
 
 template <class T, class = void>
 struct has_canonical_nhd_k : std::false_type {};
@@ -64,7 +63,7 @@ struct has_sparse_q_block_size<T, std::void_t<decltype(std::declval<T&>().sparse
 
 template <bool IsVarLen_ = false>
 struct SparseSageProblemShape {
-  using SeqLenType = cute::conditional_t<IsVarLen_, cutlass::fmha::collective::VariableLength, int>;
+  using SeqLenType = cute::conditional_t<IsVarLen_, sparse_varlen::VariableLength, int>;
   int batch;
   int num_heads_q, num_heads_kv;
   SeqLenType seq_len_qo, seq_len_kv, seq_len_kv_cache;
@@ -75,8 +74,8 @@ template <class ProblemShape_, class CollectiveMainloop_, class CollectiveEpilog
 class XeSparseSageFwdKernel {
  public:
   using ProblemShape = ProblemShape_;
-  using VariableLength = cutlass::fmha::collective::VariableLength;
-  static constexpr bool is_var_len = cutlass::fmha::collective::is_variable_length_v<typename ProblemShape::SeqLenType>;
+  using VariableLength = sparse_varlen::VariableLength;
+  static constexpr bool is_var_len = sparse_varlen::is_variable_length_v<typename ProblemShape::SeqLenType>;
   using CollectiveMainloop = CollectiveMainloop_;
   using MainloopArguments = typename CollectiveMainloop::Arguments;
   using MainloopParams = typename CollectiveMainloop::Params;
@@ -123,6 +122,9 @@ class XeSparseSageFwdKernel {
     StrideK dK_cache{};
     const ElementV* V_cache;
     StrideV dV_cache{};
+    const int* execution_schedule = nullptr;
+    const int* execution_schedule_rounds = nullptr;
+    int execution_schedule_max_rounds = 0;
   };
   using KernelParams = KernelArguments;
 
@@ -166,7 +168,7 @@ class XeSparseSageFwdKernel {
   CUTLASS_DEVICE
   Shape<int, int, int> get_sequence_length_shape(ProblemShape const& problem_shape, int const& batch) {
     if constexpr (is_var_len) {
-      return cutlass::fmha::collective::apply_variable_length(
+      return sparse_varlen::apply_variable_length(
           Shape<VariableLength, VariableLength, VariableLength>{problem_shape.seq_len_qo, problem_shape.seq_len_kv,
                                                                 problem_shape.seq_len_kv_cache},
           batch);
@@ -298,6 +300,18 @@ class XeSparseSageFwdKernel {
                                (((idx_b * s.num_heads_q + head_q) * params.mainloop.num_q_blocks + sparse_q_block) *
                                 params.mainloop.num_k_blocks)
                          : nullptr;
+      int const* execution_schedule_rows = nullptr;
+      int execution_schedule_rounds = 0;
+      if (params.kernel.execution_schedule != nullptr && params.kernel.execution_schedule_rounds != nullptr &&
+          params.kernel.execution_schedule_max_rounds > 0 && sparse_q_block_size > 0 && sparse_q_rows_in_tile > 1) {
+        int q_blocks_per_tile = cute::max(1, int(get<0>(TileShapeQK{})) / sparse_q_block_size);
+        int q_groups = cute::ceil_div(params.mainloop.num_q_blocks, q_blocks_per_tile);
+        int schedule_group = (idx_b * s.num_heads_q + head_q) * q_groups + blk_q;
+        execution_schedule_rounds = params.kernel.execution_schedule_rounds[schedule_group];
+        execution_schedule_rows =
+            params.kernel.execution_schedule +
+            size_t(schedule_group) * q_blocks_per_tile * params.kernel.execution_schedule_max_rounds;
+      }
       auto ptrO = p.O + offset_o;
 
       auto stride_q = is_var_len ? cutlass::make_cute_packed_stride(StrideQ{}, shape_Q) : p.dQ;
@@ -330,11 +344,18 @@ class XeSparseSageFwdKernel {
       // sparse_q_rows_in_tile is the key extra argument versus dense mainloop:
       // it tells the sparse kernel whether this workgroup should walk a single
       // LUT row linearly or merge multiple LUT rows inside one Q tile.
-      mainloop(Q(_, _, head_q, l_coord), K(_, _, head, l_coord), V(_, _, head, l_coord), tArA, tA_max, tA_sum, blk_qv,
-               0, k_blocks, k_blocks, thr_id, seq_len, seq_len_kv_cache, idx_b, scaleQ, scaleK, scaleV,
-               full_tile_offset, discard_seq_coord, lut_rows_base, valid_blocks_base, sparse_q_rows_in_tile,
-               K_cache(_, _, head, l_coord),
-               V_cache(_, _, head, l_coord));
+      if constexpr (cute::is_same_v<ElementQ, cute::int8_t>) {
+        mainloop(Q(_, _, head_q, l_coord), K(_, _, head, l_coord), V(_, _, head, l_coord), tArA, tA_max, tA_sum,
+                 blk_qv, 0, k_blocks, k_blocks, thr_id, seq_len, seq_len_kv_cache, idx_b, scaleQ, scaleK, scaleV,
+                 full_tile_offset, discard_seq_coord, lut_rows_base, valid_blocks_base, sparse_q_rows_in_tile,
+                 K_cache(_, _, head, l_coord), V_cache(_, _, head, l_coord));
+      } else {
+        mainloop(Q(_, _, head_q, l_coord), K(_, _, head, l_coord), V(_, _, head, l_coord), tArA, tA_max, tA_sum,
+                 blk_qv, 0, k_blocks, k_blocks, thr_id, seq_len, seq_len_kv_cache, idx_b, scaleQ, scaleK, scaleV,
+                 full_tile_offset, discard_seq_coord, lut_rows_base, valid_blocks_base, sparse_q_rows_in_tile,
+                 execution_schedule_rows, execution_schedule_rounds, params.kernel.execution_schedule_max_rounds,
+                 K_cache(_, _, head, l_coord), V_cache(_, _, head, l_coord));
+      }
 
       if constexpr (!is_empty_v<MainloopSharedStorage> && !is_empty_v<EpilogueSharedStorage>) {
         sycl::group_barrier(get_work_group<3>());
