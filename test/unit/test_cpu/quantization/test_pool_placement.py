@@ -389,6 +389,26 @@ class TestResolvePoolPlacement(unittest.TestCase):
         self.assertNotIn("cuda:2", plan.counts())
 
 
+class TestProbeUsableBytes(unittest.TestCase):
+    def test_unindexed_device_uses_the_current_device(self):
+        from auto_round.utils.device import probe_usable_bytes
+
+        fake = mock.Mock()
+        fake.current_device.return_value = 1
+        fake.mem_get_info.return_value = (100, 200)
+        fake.memory_reserved.return_value = 10
+        fake.memory_allocated.return_value = 5
+        with mock.patch(
+            "auto_round.utils.device_manager.get_ar_device", return_value=fake
+        ):
+            result = probe_usable_bytes("cuda")
+
+        self.assertEqual(result, 105)
+        fake.mem_get_info.assert_called_once_with(1)
+        fake.memory_reserved.assert_called_once_with(1)
+        fake.memory_allocated.assert_called_once_with(1)
+
+
 class TestPoolBytes(unittest.TestCase):
     def test_tensor_bytes_nested(self):
         t = torch.zeros(2048, 4096, dtype=torch.float32)
