@@ -1391,8 +1391,11 @@ def is_mllm_model(model_or_path: str | torch.nn.Module, platform: str | None = N
     elif isinstance(model_path, str) and os.path.isdir(model_path):
         _cfg_path = os.path.join(model_path, "config.json")
         if os.path.exists(_cfg_path):
-            with open(_cfg_path) as _f:
-                _model_type = json.load(_f).get("model_type")
+            try:
+                with open(_cfg_path, encoding="utf-8") as _f:
+                    _model_type = json.load(_f).get("model_type")
+            except (OSError, json.JSONDecodeError) as e:
+                raise ValueError(f"Failed to read config file {_cfg_path}: {e}") from e
     if _model_type in _LLM_ONLY_MODEL_TYPES:
         return False
 
@@ -1411,8 +1414,12 @@ def is_mllm_model(model_or_path: str | torch.nn.Module, platform: str | None = N
         ):
             result = True
         elif os.path.exists(os.path.join(model_path, "config.json")):
-            with open(os.path.join(model_path, "config.json")) as f:
-                config = json.load(f)
+            _cfg_path = os.path.join(model_path, "config.json")
+            try:
+                with open(_cfg_path, encoding="utf-8") as f:
+                    config = json.load(f)
+            except (OSError, json.JSONDecodeError) as e:
+                raise ValueError(f"Failed to read config file {_cfg_path}: {e}") from e
             for key in config.keys():
                 if any(k in key for k in MM_KEYS):
                     result = True
@@ -1506,10 +1513,22 @@ def is_diffusion_model(model_or_path: str | object, trust_remote_code: bool = Fa
             # A special case for NextStep
             if model_type == "nextstep":
                 return True
-        except Exception:
+        except Exception as e:
+            if os.path.isdir(model_or_path):
+                config_path = os.path.join(model_or_path, "config.json")
+                if os.path.exists(config_path):
+                    raise ValueError(f"Failed to parse config file {config_path}: {e}") from e
+                if _find_pipeline_index_file(model_or_path) is not None:
+                    return True
+                raise FileNotFoundError(
+                    f"No config.json or model_index.json found in {model_or_path}. "
+                    "The checkpoint directory may be incomplete or a nested snapshot directory."
+                ) from e
             logger.warning(
-                f"Failed to load config for {model_or_path}, trying to check model_index.json for diffusion pipeline."
+                f"Failed to load config for {model_or_path}: {e}, "
+                "trying to check model_index.json for diffusion pipeline."
             )
+            return _find_pipeline_index_file(model_or_path) is not None
         return _find_pipeline_index_file(model_or_path) is not None
     elif not isinstance(model_or_path, torch.nn.Module):
         check_diffusers_installed()
