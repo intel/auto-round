@@ -29,9 +29,13 @@ import torch
 from transformers import AutoModelForCausalLM, AutoRoundConfig, AutoTokenizer
 
 from auto_round import AutoRound
-from auto_round.utils.device_manager import get_major_device
 
-_AVAILABLE_DEVICES = [get_major_device()]
+DEVICE = "xpu"
+
+pytestmark = pytest.mark.skipif(
+    not (hasattr(torch, "xpu") and torch.xpu.is_available()),
+    reason="XPU is not available on this host",
+)
 
 # (sym, group_size, format) combinations for 4-bit quantization.
 _4BIT_CASES = [
@@ -52,12 +56,21 @@ class TestTorchBackendFunctional:
         yield
         shutil.rmtree("runs", ignore_errors=True)
 
-    @pytest.mark.parametrize("device", _AVAILABLE_DEVICES)
     @pytest.mark.parametrize("iters", [0, 1], ids=["rtn", "tuning"])
     @pytest.mark.parametrize("sym,group_size,format", _4BIT_CASES)
-    def test_torch_backend_4bit(self, tiny_opt_model_path, sym, group_size, format, iters, device):
+    def test_torch_backend_4bit(self, tiny_opt_model_path, sym, group_size, format, iters):
         """4-bit (a)symmetric model, RTN or tuned, loads via the torch backend and generates text."""
-        ar = AutoRound(tiny_opt_model_path, bits=4, group_size=group_size, sym=sym, iters=iters, seqlen=2, nsamples=1)
+        device = DEVICE
+        ar = AutoRound(
+            tiny_opt_model_path,
+            bits=4,
+            group_size=group_size,
+            sym=sym,
+            iters=iters,
+            seqlen=2,
+            nsamples=1,
+            device_map=device,
+        )
         _, quantized_model_path = ar.quantize_and_save(output_dir=self.save_dir, format=format)
 
         quantization_config = AutoRoundConfig(backend="torch")
@@ -70,10 +83,19 @@ class TestTorchBackendFunctional:
         tokenizer = AutoTokenizer.from_pretrained(quantized_model_path)
         model_infer(model, tokenizer)
 
-    @pytest.mark.parametrize("device", _AVAILABLE_DEVICES)
-    def test_torch_backend_3bit_asym(self, tiny_opt_model_path, dataloader, device):
+    def test_torch_backend_3bit_asym(self, tiny_opt_model_path, dataloader):
         """3-bit asymmetric model loads via the torch backend and generates text."""
-        ar = AutoRound(tiny_opt_model_path, bits=3, group_size=128, sym=False, iters=2, seqlen=2, dataset=dataloader)
+        device = DEVICE
+        ar = AutoRound(
+            tiny_opt_model_path,
+            bits=3,
+            group_size=128,
+            sym=False,
+            iters=2,
+            seqlen=2,
+            dataset=dataloader,
+            device_map=device,
+        )
         ar.quantize()
         ar.save_quantized(output_dir=self.save_dir, inplace=False, format="auto_round:gptqmodel")
 
@@ -84,10 +106,19 @@ class TestTorchBackendFunctional:
     @pytest.mark.skip_ci(
         reason="Matrix: Not necessary to test both symmetric and asymmetric for 3-bit quantization in CI"
     )
-    @pytest.mark.parametrize("device", _AVAILABLE_DEVICES)
-    def test_torch_backend_3bit_sym(self, tiny_opt_model_path, dataloader, device):
+    def test_torch_backend_3bit_sym(self, tiny_opt_model_path, dataloader):
         """3-bit symmetric model loads via the torch backend and generates text."""
-        ar = AutoRound(tiny_opt_model_path, bits=3, group_size=128, sym=True, iters=2, seqlen=2, dataset=dataloader)
+        device = DEVICE
+        ar = AutoRound(
+            tiny_opt_model_path,
+            bits=3,
+            group_size=128,
+            sym=True,
+            iters=2,
+            seqlen=2,
+            dataset=dataloader,
+            device_map=device,
+        )
         ar.quantize()
         _, quantized_model_path = ar.save_quantized(
             output_dir=self.save_dir, inplace=False, format="auto_round", return_folders=True

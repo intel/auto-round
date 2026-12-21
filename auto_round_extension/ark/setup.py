@@ -4,6 +4,7 @@
 import ctypes
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +12,15 @@ from pathlib import Path
 from setuptools import Extension, find_packages, setup
 from setuptools.command.build_ext import build_ext
 from setuptools.command.build_py import build_py
+
+
+def _add_generator(cmake_cmd):
+    # Prefer the Ninja build program whenever 'ninja' is on PATH (e.g. the
+    # venv ships it but the container has no 'make' and no network to install
+    # one). Windows always uses Ninja too. Otherwise fall back to CMake's
+    # default generator (Unix Makefiles), which requires 'make'.
+    if shutil.which("ninja") is not None or sys.platform == "win32":
+        cmake_cmd.append("-GNinja")
 
 
 def _build_log(message):
@@ -288,8 +298,7 @@ class CMakeBuild(build_ext):
             str(BUILD_DIR),
             "-DCMAKE_BUILD_TYPE=Release",
         ]
-        if sys.platform == "win32":
-            cmake_cmd.append("-GNinja")
+        _add_generator(cmake_cmd)
         subprocess.check_call(cmake_cmd)
 
         cpu_count = get_cpu_count()
@@ -324,8 +333,7 @@ class CMakeBuild(build_ext):
         ]
         if sycl_target:
             cmake_cmd.append(f"-DDPCPP_SYCL_TARGET={sycl_target}")
-        if sys.platform == "win32":
-            cmake_cmd.append("-GNinja")
+        _add_generator(cmake_cmd)
         xpu_n_job = get_sycl_tla_job_count(n_job) if enable_sycl_tla else n_job
         _build_log(f"Building XPU extension with {xpu_n_job} parallel job(s)")
         subprocess.check_call(cmake_cmd)

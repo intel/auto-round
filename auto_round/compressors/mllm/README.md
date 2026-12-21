@@ -7,9 +7,9 @@ adjustments to default parameters
 
 ### API Usage (Gaudi2/CPU/GPU) Recommended
 
-By default, AutoRound only quantizes the text module of VLMs and uses `NeelNanda/pile-10k` for calibration. To
-quantize the entire model, you can enable `quant_nontext_module` by setting it to True, though support for this feature
-is limited.
+By default, AutoRound quantizes only the text modules of VLMs (`quant_nontext_module=False`). For weight quantization at 4 bits and above, omitting `dataset` selects 75% UltraChat with the model's chat template and 25% OpenCode. If the tokenizer has no usable chat template, it falls back to `NeelNanda/pile-10k`. W2/W3 and full multimodal quantization retain their previous defaults and model-specific calibration handling. Explicitly supplied datasets are unchanged. To quantize the entire model, enable `quant_nontext_module=True`; support for this feature is limited.
+
+The following example explicitly selects `NeelNanda/pile-10k`. Omit `dataset` to use automatic selection.
 
 ```python
 from auto_round import AutoRound  # same as llm, AutoRound can determine mllm automatically
@@ -22,8 +22,7 @@ output_dir = "./tmp_autoround"
 autoround.quantize_and_save(output_dir, format="auto_round")
 ```
 
-- `dataset`: the dataset for quantization training. Currently only support NeelNanda/pile-10k, llava_conv_58k,
-  llava_instruct_80k and llava_instruct_150k. Please note that the feasibility of the Llava calibration dataset has only been validated on five models so far.
+- `dataset`: the dataset for calibration. Text-only calibration supports the default UltraChat/OpenCode mix and explicit text datasets such as `NeelNanda/pile-10k`. Multimodal calibration datasets include `llava_conv_58k`, `llava_instruct_80k`, and `llava_instruct_150k`; their feasibility has only been validated on five models so far. See the [calibration dataset study](../../../docs/calibration_acc.md) for the default mix and proportional sampling example.
 
 - `quant_nontext_module`: whether to quantize non-text module, e.g. vision component.
 
@@ -51,6 +50,8 @@ component while excluding the visual component. Besides, we also support quantiz
 follow the Hugging Face standard, i.e., those with a typical processor, though inference may have some issues due to
 model architecture or kernel limitations. Audio models (MiMo-Audio, Qwen3-TTS, etc.) use text-only calibration
 by default.
+
+The dataset column below records calibration recipes for the listed checkpoints, not the current automatic defaults.
 
 | Model                                         | calibration dataset | quant nontext module | Quantized Model Link                                                                                                                                                                                                                                                                                                                                                                                                                                             | 
 |-----------------------------------------------|---------------------|----------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -81,9 +82,7 @@ by default.
 <details>
 <summary style="font-size:17px;">Calibration Dataset</summary>
 
-For mllm, we used **text-only** calibration dataset (NeelNanda/pile-10k) as our default. If the model type does not
-support plain text calibration(e.g. Llama-3.2-vision), it will also automatically switch to llava dataset and adjust the
-hyperparameters.
+For MLLMs quantizing only text modules at 4 bits and above, the default is **75% UltraChat + 25% OpenCode** when `dataset` is omitted. UltraChat uses the model's chat template; if no usable template is available, calibration falls back to `NeelNanda/pile-10k`. W2/W3 and full multimodal quantization retain their previous defaults. Model-specific handling still applies: models that do not support plain-text calibration (e.g. Llama-3.2-Vision) automatically switch to a Llava dataset and adjust the hyperparameters. Explicitly supplied datasets are unchanged.
 
 Through argument --dataset(text file), user can use other datasets such as "liuhaotian/llava_conv_58k" "
 liuhaotian/llava_instruct_80k", "liuhaotian/llava_instruct_150k" or a file path to use local file.

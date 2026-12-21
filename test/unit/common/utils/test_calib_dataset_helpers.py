@@ -452,6 +452,46 @@ class TestApplyChatTemplateToSamples:
         assert all(m["role"] != "system" for m in msgs_arg)
 
 
+def _bos_chat_tokenizer():
+    """A tiny fast tokenizer that adds BOS itself and whose chat template also renders BOS (like Llama 3)."""
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import PreTrainedTokenizerFast
+
+    vocab = {"<unk>": 0, "<bos>": 1, "<eos>": 2, "user:": 3, "assistant:": 4, "hello": 5, "p1": 6, "s1": 7}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    backend.post_processor = processors.TemplateProcessing(single="<bos> $A", special_tokens=[("<bos>", 1)])
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, bos_token="<bos>", eos_token="<eos>", unk_token="<unk>"
+    )
+    tokenizer.chat_template = (
+        "{{ bos_token }}{% for m in messages %}{{ ' ' + m['role'] + ': ' + m['content'] }}{% endfor %}"
+    )
+    return tokenizer
+
+
+class TestChatTemplateSingleBos:
+    """Rendered chat text already starts with BOS; tokenizing it must not prepend a second one."""
+
+    def test_apply_chat_template_to_samples(self):
+        from auto_round.calib_dataset import apply_chat_template_to_samples
+
+        tokenizer = _bos_chat_tokenizer()
+        result = apply_chat_template_to_samples(["hello"], tokenizer, seqlen=16)
+        assert result["input_ids"][0] == [1, 3, 5]
+
+    def test_competition_math_with_chat_template(self, monkeypatch):
+        import auto_round.calib_dataset as calib_dataset
+
+        rows = Dataset.from_dict({"problem": ["p1"], "solution": ["s1"]})
+        monkeypatch.setattr(calib_dataset, "load_dataset", lambda *a, **k: rows)
+        tokenizer = _bos_chat_tokenizer()
+        dataset = calib_dataset.get_competition_math_dataset(
+            tokenizer, seqlen=4, split="train", apply_chat_template=True, nsamples=1
+        )
+        assert dataset[0]["input_ids"][:4] == [1, 3, 6, 4]
+
+
 # ---------------------------------------------------------------------------
 # _get_dataset_impl
 # ---------------------------------------------------------------------------
@@ -650,6 +690,192 @@ class TestMixedDatasetSampleAllocation:
 
         assert len(dataset) == 20
         assert self._count_by_source(dataset) == {1: 4, 2: 8, 3: 8}
+
+    @pytest.mark.parametrize(
+        "ratios,nsamples,expected",
+        [
+            ([0.75, 0.25], 128, [96, 32]),
+            ([0.75, 0.25], 2, [2, 0]),
+            ([0.3333, 0.3333, 0.3333], 8, [3, 3, 2]),
+            ([0.4996, 0.4996], 4096, [2048, 2048]),
+            ([0.5004, 0.5004], 4096, [2048, 2048]),
+        ],
+    )
+    def test_ratio_tolerance_preserves_exact_quotas(self, monkeypatch, ratios, nsamples, expected):
+        import auto_round.calib_dataset as calib_dataset
+
+        names = [f"_ar_ratio_{index}_" for index in range(len(ratios))]
+        for index, name in enumerate(names):
+            self._register(monkeypatch, name, num_rows=nsamples, base=(index + 1) * 10000)
+        dataset_name = ",".join(f"{name}:ratio={ratio}" for name, ratio in zip(names, ratios))
+
+        dataset = calib_dataset._get_dataset_impl(MagicMock(), seqlen=4, dataset_name=dataset_name, nsamples=nsamples)
+
+        counts = [0] * len(ratios)
+        for row in dataset:
+            counts[int(row["input_ids"][0]) // 10000 - 1] += 1
+        assert len(dataset) == nsamples
+        assert counts == expected
+
+    @pytest.mark.parametrize(
+        "ratios",
+        [
+            [0.4995, 0.4995],
+            [0.5005, 0.5005],
+            [0.49, 0.49],
+            [0.51, 0.51],
+            [-0.1, 1.1],
+            [0, 0],
+        ],
+    )
+    def test_invalid_ratio_sum_is_rejected_before_loading(self, monkeypatch, ratios):
+        import auto_round.calib_dataset as calib_dataset
+
+        loader = MagicMock()
+        monkeypatch.setattr(calib_dataset, "_get_generic_dataset", loader)
+        dataset_name = ",".join(f"_ar_ratio_{index}_:ratio={ratio}" for index, ratio in enumerate(ratios))
+
+        with pytest.raises(ValueError, match="Dataset ratios must be between 0 and 1 and sum to 1"):
+            calib_dataset._get_dataset_impl(MagicMock(), seqlen=4, dataset_name=dataset_name, nsamples=128)
+
+        loader.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "dataset_name",
+        [
+            "_ar_ratio_a_:ratio=0.75,_ar_ratio_b_",
+            "_ar_ratio_a_:ratio=0.75:num=3,_ar_ratio_b_:ratio=0.25",
+            "_ar_ratio_a_:ratio=0.75,_ar_ratio_b_:num=1",
+        ],
+    )
+    def test_missing_or_mixed_ratio_is_rejected_before_loading(self, monkeypatch, dataset_name):
+        import auto_round.calib_dataset as calib_dataset
+
+        loader = MagicMock()
+        monkeypatch.setattr(calib_dataset, "_get_generic_dataset", loader)
+
+        with pytest.raises(ValueError, match="Specify ratio for every dataset, without mixing ratio and num"):
+            calib_dataset._get_dataset_impl(MagicMock(), seqlen=4, dataset_name=dataset_name, nsamples=4)
+
+        loader.assert_not_called()
+
+    def test_ratio_quota_shortage_after_filtering(self, monkeypatch):
+        import auto_round.calib_dataset as calib_dataset
+
+        dataset = Dataset.from_dict(
+            {
+                "input_ids": [[1, 2, 3, 4], [1, 2], [1, 2]],
+                "attention_mask": [[1] * 4, [1] * 2, [1] * 2],
+            }
+        )
+        loader = MagicMock(return_value=dataset)
+        monkeypatch.setitem(calib_dataset.CALIB_DATASETS, "_ar_ratio_short_", loader)
+        self._register(monkeypatch, "_ar_ratio_other_", num_rows=4, base=2000)
+
+        with pytest.raises(ValueError, match="requested 3 samples, found 1 after filtering"):
+            calib_dataset._get_dataset_impl(
+                MagicMock(),
+                seqlen=4,
+                dataset_name="_ar_ratio_short_:ratio=0.75,_ar_ratio_other_:ratio=0.25",
+                nsamples=4,
+            )
+
+    def test_multi_config_same_repo_quota_isolation(self, monkeypatch):
+        import auto_round.calib_dataset as calib_dataset
+
+        def _get(config=None, **kwargs):
+            base = 1000 if config == "cfg_a" else 2000
+            input_ids = [[base + i, base + i + 1, base + i + 2, base + i + 3] for i in range(50)]
+            return Dataset.from_dict({"input_ids": input_ids, "attention_mask": [[1] * 4] * 50})
+
+        monkeypatch.setitem(calib_dataset.CALIB_DATASETS, "_ar_multi_cfg_", _get)
+
+        dataset = calib_dataset._get_dataset_impl(
+            MagicMock(),
+            seqlen=4,
+            dataset_name="_ar_multi_cfg_:config=cfg_a:num=3,_ar_multi_cfg_:config=cfg_b",
+            nsamples=10,
+        )
+
+        assert len(dataset) == 10
+        assert self._count_by_source(dataset) == {1: 3, 2: 7}
+
+    def test_configured_dataset_under_delivery_frees_budget_for_unconfigured(self, monkeypatch):
+        import auto_round.calib_dataset as calib_dataset
+
+        self._register(monkeypatch, "_ar_under_delivering_", num_rows=5, base=1000)
+        self._register(monkeypatch, "_ar_unconfigured_", num_rows=50, base=2000)
+
+        dataset = calib_dataset._get_dataset_impl(
+            MagicMock(),
+            seqlen=4,
+            dataset_name="_ar_under_delivering_:num=10,_ar_unconfigured_",
+            nsamples=10,
+        )
+
+        assert len(dataset) == 10
+        assert self._count_by_source(dataset) == {1: 5, 2: 5}
+
+    def test_configured_dataset_under_delivery_with_smaller_unconfigured_dataset(self, monkeypatch):
+        import auto_round.calib_dataset as calib_dataset
+
+        self._register(monkeypatch, "_ar_under_delivering_", num_rows=5, base=1000)
+        self._register(monkeypatch, "_ar_unconfigured_small_", num_rows=3, base=2000)
+
+        dataset = calib_dataset._get_dataset_impl(
+            MagicMock(),
+            seqlen=4,
+            dataset_name="_ar_under_delivering_:num=10,_ar_unconfigured_small_",
+            nsamples=10,
+        )
+
+        assert len(dataset) == 8
+        assert self._count_by_source(dataset) == {1: 5, 2: 3}
+
+
+# ---------------------------------------------------------------------------
+# select_dataset helper and fallback handling
+# ---------------------------------------------------------------------------
+class TestSelectDataset:
+    def test_select_dataset_fallback_handles_custom_or_failed_select(self):
+        import auto_round.calib_dataset as calib_dataset
+
+        class _CustomDataset:
+            def __iter__(self):
+                return iter(
+                    [
+                        {"input_ids": [101, 102], "attention_mask": [1, 1]},
+                        {"input_ids": [201, 202], "attention_mask": [1, 1]},
+                    ]
+                )
+
+            def __len__(self):
+                return 2
+
+        ds = _CustomDataset()
+        result = calib_dataset.select_dataset(ds, [1])
+        assert isinstance(result, Dataset)
+        assert len(result) == 1
+        assert result[0]["input_ids"] == [201, 202]
+
+    def test_select_dataset_empty_indices(self):
+        import auto_round.calib_dataset as calib_dataset
+
+        class _CustomDataset:
+            def __iter__(self):
+                return iter([])
+
+        ds = _CustomDataset()
+        result = calib_dataset.select_dataset(ds, [])
+        assert isinstance(result, Dataset)
+        assert len(result) == 0
+
+    def test_select_dataset_empty_indices_on_hf_dataset(self):
+        import auto_round.calib_dataset as calib_dataset
+
+        ds = Dataset.from_dict({"input_ids": [[1]], "attention_mask": [[1]]})
+        result = calib_dataset.select_dataset(ds, [])
+        assert len(result) == 0
 
 
 # ---------------------------------------------------------------------------

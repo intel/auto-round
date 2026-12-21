@@ -485,6 +485,12 @@ class ShardWriter:
             )
 
         self._flush_shard()
+        if self._existing_shards_discovered:
+            self._offload_to_meta(self._all_saved)
+            for pname in stale_unpacked_tensors:
+                stale_mod = get_module(self.model, pname.rsplit(".", 1)[0])
+                if stale_mod is not None and isinstance(stale_mod, torch.nn.Module):
+                    stale_mod.to("meta")
 
         total_skipped = len(self.skipped_meta_tensors) + len(finalize_skipped_meta_tensors)
         if total_skipped > 0:
@@ -505,7 +511,11 @@ class ShardWriter:
                 else f"model-{idx:05d}-of-{self.shard_counter:05d}.{self.shard_suffix}"
             )
             new_path = os.path.join(shard_dir, new_name)
-            os.rename(old_path, new_path)
+            # os.rename() refuses to replace an existing file on Windows
+            # (FileExistsError / WinError 183) while POSIX silently overwrites
+            # it, so re-saving into a directory that already holds
+            # model.safetensors failed on Windows only.
+            os.replace(old_path, new_path)
             for p in meta["params"]:
                 self.global_weight_map[p] = new_name
 
