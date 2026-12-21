@@ -338,9 +338,7 @@ def save_quantized(
     finally:
         _clear_gguf_model_instances()
         staging_writer = getattr(model, "_gguf_staging_writer", None)
-        if staging_writer is not None and (
-            succeeded or not getattr(staging_writer, "_resume_bound", False)
-        ):
+        if staging_writer is not None and (succeeded or not getattr(staging_writer, "_resume_bound", False)):
             # Keep the staging directory on failure only when this run was bound to
             # a resume state (AR_RESUME_DIR + manifest), so a later run can resume.
             staging_writer.cleanup()
