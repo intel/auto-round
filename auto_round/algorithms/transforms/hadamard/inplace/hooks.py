@@ -185,10 +185,21 @@ class FullOnlineHadamardHook(nn.Module):
                 x = (x.float() @ H.T).to(x_dtype)
             else:
                 x = x @ H.T
-        elif self.fp32_had:
-            x = matmul_hadU_cuda(x.float(), self.had_K, self.K, use_fast_had=self.use_fast_had).to(x_dtype)
+        elif self.use_fast_had and fast_hadamard_transform is not None:
+            if self.fp32_had:
+                x = matmul_hadU_cuda(x.float(), self.had_K, self.K, use_fast_had=self.use_fast_had).to(x_dtype)
+            else:
+                x = matmul_hadU_cuda(x, self.had_K, self.K, use_fast_had=self.use_fast_had)
         else:
-            x = matmul_hadU_cuda(x, self.had_K, self.K, use_fast_had=self.use_fast_had)
+            # The stage-by-stage butterfly is cheap eagerly, but its nested
+            # views make Inductor emit exponentially large index expressions
+            # when an online hook is traced by torch.compile. Use a cached
+            # dense Hadamard matrix so the compiled graph is a single matmul.
+            H = _dense_hadamard(x.shape[-1]).to(device=x.device)
+            if self.fp32_had:
+                x = (x.float() @ H.float()).to(x_dtype)
+            else:
+                x = x @ H.to(x.dtype)
 
         if isinstance(args, tuple):
             return (x,) + args[1:]
@@ -373,6 +384,22 @@ def get_hadK(n: int, transpose=False) -> (torch.Tensor, int):
         if hadK is not None:
             return hadK, 1 if is_pow2(hadK.shape[0]) else hadK.shape[0]
         assert is_pow2(n)
+
+
+_DENSE_HADAMARD_CACHE: dict[int, torch.Tensor] = {}
+
+
+def _dense_hadamard(dim: int) -> torch.Tensor:
+    """Return the normalized dense Hadamard operator for ``dim`` as float64.
+
+    The rows are ``matmul_hadU(e_i)``, so applying the operator to a row vector
+    ``v`` is ``v @ _dense_hadamard(dim)``, matching ``matmul_hadU(v)``.
+    """
+    mat = _DENSE_HADAMARD_CACHE.get(dim)
+    if mat is None:
+        mat = matmul_hadU(torch.eye(dim, dtype=torch.float64))
+        _DENSE_HADAMARD_CACHE[dim] = mat
+    return mat
 
 
 def matmul_hadU(X, transpose=False):
