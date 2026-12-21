@@ -45,7 +45,7 @@ jobs:
               "CI for fork PRs must be triggered manually by a repository member after review, with:",
               "",
               "```text",
-              "/azp run PR-Gate-AutoRound,Unit-Test-AutoRound,Unit-Test-XPU-AutoRound,Unit-Test-CUDA-AutoRound,Performance-Test-AutoRound,Compatibility-Test-AutoRound",
+              "/azp run PR-Gate-AutoRound,Unit-Test-AutoRound,Unit-Test-XPU-AutoRound,Unit-Test-CUDA-AutoRound,Unit-Test-HPU-AutoRound,Performance-Test-AutoRound,Compatibility-Test-AutoRound,Unit-Test-ARK,Night-Unit-Test-XPU-AutoRound,Night-Unit-Test-CPU-AutoRound",
               "```",
             ].join("\n");
             await github.rest.issues.createComment({
