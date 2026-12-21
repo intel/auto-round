@@ -398,9 +398,7 @@ class TestProbeUsableBytes(unittest.TestCase):
         fake.mem_get_info.return_value = (100, 200)
         fake.memory_reserved.return_value = 10
         fake.memory_allocated.return_value = 5
-        with mock.patch(
-            "auto_round.utils.device_manager.get_ar_device", return_value=fake
-        ):
+        with mock.patch("auto_round.utils.device_manager.get_ar_device", return_value=fake):
             result = probe_usable_bytes("cuda")
 
         self.assertEqual(result, 105)
