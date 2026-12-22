@@ -72,7 +72,7 @@ def to_standard_regex(pattern: str) -> str:
     # Validate regex
     try:
         re.compile(regex)
-    except re.error as e:
+    except (re.error, OverflowError) as e:
         raise ValueError(f"Invalid regex generated from pattern '{pattern}': {e}")
     return regex
 
@@ -96,7 +96,7 @@ def matches_any_regex(layer_name: str, regex_config: dict[str, dict]) -> bool:
         try:
             if re.search(raw_pattern, layer_name):
                 return True
-        except re.error as e:
+        except (re.error, OverflowError) as e:
             logger.warning("Skipping invalid regex pattern %r: %s", pattern, e)
             continue
 

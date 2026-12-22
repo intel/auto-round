@@ -108,12 +108,21 @@ static void woqgemm_s8(torch_ptr stream, int m, int n, int k, torch_ptr A, int A
 
 static void woqgemm(torch_ptr stream, int m, int n, int k, torch_ptr A, int ACdt, torch_ptr BlobB, torch_ptr C,
                     torch_ptr bias, int blocksize, int compute_type, int weight_type, int scale_type, bool asym,
-                    int blob_numel = 0) {
+                   int blob_numel, const py::object& graph_workspace_factory) {
   QuantParam param{n, k, blocksize, compute_type, weight_type, scale_type, asym};
   size_t bc = static_cast<size_t>(blob_numel);
 #ifdef ARK_XPU
+  py::object graph_workspace;
+  XpuWrapper::WoqGraphPartials allocate_graph_partials;
+  if (!graph_workspace_factory.is_none()) {
+    allocate_graph_partials = [&](size_t elements) -> float* {
+      graph_workspace = graph_workspace_factory(elements);
+      if (graph_workspace.is_none()) return nullptr;
+      return reinterpret_cast<float*>(graph_workspace.attr("data_ptr")().cast<torch_ptr>());
+    };
+  }
   XpuWrapper::woq_gemm(m, (void*)A, (void*)BlobB, (void*)C, (void*)bias, (BTLA_DTYPE)ACdt, &param,
-                       (sycl::queue*)stream, bc);
+                       (sycl::queue*)stream, bc, allocate_graph_partials);
 #else
   CpuWrapper::woq_gemm(m, (void*)A, (void*)BlobB, (void*)C, (void*)bias, (BTLA_DTYPE)ACdt, &param, bc);
 #endif
@@ -1735,7 +1744,11 @@ static void ark_cpu_bestla_sdpa_packed(torch_ptr Q, torch_ptr K_packed, torch_pt
 PYBIND11_MODULE(PY_NAME, m) {
   m.def("matmul", &ark::matmul);
   m.def("woqgemm_s8", &ark::woqgemm_s8);
-  m.def("woqgemm", &ark::woqgemm);
+  m.def("woqgemm", &ark::woqgemm, pybind11::arg("stream"), pybind11::arg("m"), pybind11::arg("n"),
+        pybind11::arg("k"), pybind11::arg("a"), pybind11::arg("ac_dtype"), pybind11::arg("packed_b"),
+        pybind11::arg("out"), pybind11::arg("bias"), pybind11::arg("blocksize"), pybind11::arg("compute_type"),
+        pybind11::arg("weight_type"), pybind11::arg("scale_type"), pybind11::arg("asym"),
+        pybind11::arg("blob_numel"), pybind11::arg("graph_workspace_factory") = pybind11::none());
   m.def("packed_weight_size", &ark::packed_weight_size);
   m.def("repack_quantized_weight", &ark::repack_quantized_weight);
   m.def("unpack_weight", &ark::unpack_weight);

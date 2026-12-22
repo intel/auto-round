@@ -529,7 +529,7 @@ class _PatternMatcher:
         for pattern, config in layer_config.items():
             try:
                 self._compiled_lc.append((re.compile(to_standard_regex(pattern)), None, config))
-            except re.error:
+            except (ValueError, re.error):
                 self._compiled_lc.append((None, pattern, config))
 
         self._ignore_cache: dict[str, bool] = {}
