@@ -446,25 +446,57 @@ def install_debug_layer_config_patch() -> None:
     logger.debug("Installed AR_DEBUG_LAYER_NUM config patch on PretrainedConfig.from_dict")
 
 
-_LOCAL_TOKENIZER_FILES = (
-    "tokenizer.json",
-    "tokenizer.model",
-    "spiece.model",
-    "sentencepiece.bpe.model",
-    "vocab.json",
-    "vocab.txt",
-    "vocab.bpe",
-    "merges.txt",
-)
+def _resolve_local_model_dir(model_dir: str) -> str:
+    """Resolve the directory that holds ``config.json`` for a local checkpoint.
 
-
-def _has_local_tokenizer_files(model_dir: str) -> bool:
-    """Return True when ``model_dir`` contains any recognizable tokenizer file."""
+    Handles a plain checkpoint directory, a pipeline root whose ``model_index.json``
+    selects the model subfolder (``_find_pipeline_model_subfolder``), and one level of
+    nesting such as a snapshot directory containing a single checkpoint subfolder.
+    Returns ``model_dir`` unchanged when nothing resolves.
+    """
+    if os.path.isfile(os.path.join(model_dir, "config.json")) or os.path.isfile(
+        os.path.join(model_dir, "config.json.gz")
+    ):
+        return model_dir
+    if os.path.isfile(os.path.join(model_dir, "model_index.json")):
+        try:
+            subfolder, _, _ = _find_pipeline_model_subfolder(model_dir)
+        except (FileNotFoundError, OSError, ValueError):
+            return model_dir
+        return os.path.join(model_dir, subfolder)
     try:
-        entries = os.listdir(model_dir)
+        entries = sorted(os.listdir(model_dir))
     except OSError:
-        return True
-    return any(name in _LOCAL_TOKENIZER_FILES or name.endswith(".tiktoken") for name in entries)
+        return model_dir
+    nested = [
+        os.path.join(model_dir, name)
+        for name in entries
+        if os.path.isdir(os.path.join(model_dir, name)) and os.path.isfile(os.path.join(model_dir, name, "config.json"))
+    ]
+    return nested[0] if len(nested) == 1 else model_dir
+
+
+def _check_local_model_dir(model_dir: str) -> str:
+    """Validate a local checkpoint as a set: config, weights, tokenizer.
+
+    Returns the resolved model directory. Raises ``FileNotFoundError`` naming each
+    missing component; tokenizer files are still left to ``AutoTokenizer`` so
+    transformers' own fallback chain stays the source of truth.
+    """
+    from auto_round.utils.model_free_utils import _list_weight_shards
+
+    resolved = _resolve_local_model_dir(model_dir)
+    has_config = any(os.path.isfile(os.path.join(resolved, name)) for name in ("config.json", "config.json.gz"))
+    missing = []
+    if not has_config:
+        missing.append("config (config.json)")
+    elif not _list_weight_shards(resolved):
+        missing.append("weights (*.safetensors or *.bin)")
+    if missing:
+        raise FileNotFoundError(
+            f"Incomplete local model directory {resolved} (from {model_dir}): missing {', '.join(missing)}"
+        )
+    return resolved
 
 
 def llm_load_model(
@@ -562,15 +594,28 @@ def llm_load_model(
 
     is_glm = bool(re.search("chatglm", pretrained_model_name_or_path.lower()))
 
-    if os.path.isdir(pretrained_model_name_or_path) and not _has_local_tokenizer_files(pretrained_model_name_or_path):
-        raise FileNotFoundError(
-            f"No tokenizer files found in {pretrained_model_name_or_path}. "
-            "A local checkpoint must contain tokenizer.json, tokenizer.model, or vocabulary files "
-            "(e.g. vocab.json + merges.txt); the directory may be an incomplete copy or a nested "
-            "snapshot directory."
-        )
+    if os.path.isdir(pretrained_model_name_or_path):
+        pretrained_model_name_or_path = _check_local_model_dir(pretrained_model_name_or_path)
 
-    tokenizer = AutoTokenizer.from_pretrained(pretrained_model_name_or_path, trust_remote_code=trust_remote_code)
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(pretrained_model_name_or_path, trust_remote_code=trust_remote_code)
+    except (OSError, ValueError) as e:
+        text = str(e)
+        if "Couldn't instantiate the backend tokenizer" in text or "Can't load tokenizer" in text:
+            raise FileNotFoundError(
+                f"Incomplete local model directory {pretrained_model_name_or_path}: "
+                "config and weights are present but no tokenizer files were found"
+            ) from e
+        raise
+    try:
+        empty_vocab = len(tokenizer) <= 1
+    except TypeError:
+        empty_vocab = False
+    if empty_vocab:
+        raise FileNotFoundError(
+            f"Incomplete local model directory {pretrained_model_name_or_path}: "
+            "config and weights are present but the tokenizer has no vocabulary files"
+        )
 
     model_cls = AutoModel if is_glm else AutoModelForCausalLM
     if "deepseek" in pretrained_model_name_or_path.lower() and trust_remote_code:
