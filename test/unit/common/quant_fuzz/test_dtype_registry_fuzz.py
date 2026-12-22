@@ -141,18 +141,9 @@ EXCLUDED = {"fp8_gaudi3_sym": "HPU-only kernel, exercised by the HPU test suite"
 # ``nv_fp4_rtn`` is the RTN candidate/fallback of the opt-RTN NVFP4 search.
 TUNABLE = [key for key in CASES if not key.startswith(("opt_rtn_", "rtn_")) and key != "nv_fp4_rtn"]
 
-_MX_INT2_REASON = (
-    "fuzz-found: {key!r} is not in MXFP_FORMAT_CACHE and the bits fallback looks up 'mx_fp2', "
-    "raising KeyError; see test_mx_quant_fuzz.py::test_mx_registry_key_uses_its_own_element_format"
-)
-CALL_FAILS = {key: _MX_INT2_REASON.format(key=key) for key in ("opt_rtn_mx_int2", "mx_int2_rceil")}
+CALL_FAILS = {}
 
 FP16_CODE_OVERFLOW = ("int_sym", "int_asym", "int_sym_gptq", "int_asym_float_zp")
-
-# Float-zp kernels round ``x / s`` *before* adding the fractional zero point, so interior values sit
-# on ``s * k`` while the clamped ends sit on ``m + s * q``: up to ``2**bits + 1`` levels per group.
-# The resulting q4_1/q5_1 export mismatch is pinned in gguf_fuzz/test_gguf_roundtrip_fuzz.py.
-LEVELS_UNCHECKED = {"int_asym_float_zp", "opt_rtn_int_asym_float_zp"}
 
 
 def _params(keys):
@@ -221,7 +212,7 @@ def _check_contract(key, x, config, make_kwargs, mode):
     xd, qd = to_f64(x), to_f64(qdq)
 
     bits = config["bits"]
-    if key not in LEVELS_UNCHECKED and 2**bits < _groups(qd, config["group_size"]).shape[-1]:
+    if 2**bits < _groups(qd, config["group_size"]).shape[-1]:
         levels = _distinct_per_group(qd, config["group_size"])
         assert_where(levels <= 2**bits, f"more than 2**{bits} distinct values in a group", levels=levels)
 
