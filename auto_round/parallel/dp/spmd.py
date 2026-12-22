@@ -459,11 +459,12 @@ def run_ranks(rank_fns: list[Callable[[], Any]], devices: list[torch.device], gr
             _tls.ctx = None
 
     threads = [threading.Thread(target=_run, args=(r,), name=f"ar-rank-{r}", daemon=True) for r in range(1, world)]
-    for t in threads:
-        t.start()
-    _run(0)
-    for t in threads:
-        t.join()
+    with tolerate_concurrent_traces():  # process-wide config on torch<2.12: hold it until all joined
+        for t in threads:
+            t.start()
+        _run(0)
+        for t in threads:
+            t.join()
     real = [e for e in errors if e is not None and not isinstance(e, RankAborted)]
     if real:
         raise real[0]

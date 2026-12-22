@@ -522,6 +522,51 @@ class TestConcurrentTraces:
         run_threaded_spawn([lambda: _go(0), lambda: _go(1)])
         assert out == [1.0, 3.0]
 
+    @pytest.mark.parametrize("entry", ["threaded_spawn", "run_ranks", "search_seam"])
+    def test_process_wide_config_is_held_until_all_threads_joined(self, monkeypatch, entry):
+        """torch<2.12 shares dynamo's config between threads: only the coordinator may save/restore it."""
+        import torch._dynamo
+
+        from auto_round.parallel.dp import engine
+        from auto_round.parallel.dp.search_shard import _run_on_devices
+
+        baseline = set(threading.enumerate())
+        racy_saves = []
+
+        class _SharedConfig:
+            value = True
+
+            @property
+            def error_on_nested_fx_trace(self):
+                # saving the original value once engine threads run means restoring it under a peer
+                if self.value and set(threading.enumerate()) - baseline:
+                    racy_saves.append(threading.current_thread().name)
+                return self.value
+
+            @error_on_nested_fx_trace.setter
+            def error_on_nested_fx_trace(self, value):
+                self.value = value
+
+        config = _SharedConfig()
+        monkeypatch.setattr(torch._dynamo, "config", config)
+        monkeypatch.setattr(engine, "fx_tracing_flag_is_process_wide", lambda: True)
+        barrier = threading.Barrier(2, timeout=30)
+        seen = []
+
+        def _fn():
+            barrier.wait()  # both threads are inside their scopes
+            seen.append(config.value)
+
+        if entry == "threaded_spawn":
+            engine.run_threaded_spawn([_fn, _fn])
+        elif entry == "run_ranks":
+            spmd.run_ranks([_fn, _fn], CPU2, spmd.RankGroup(CPU2, serial_first_phase=False))
+        else:
+            _run_on_devices([_fn, _fn], CPU2)
+        assert seen == [False, False]
+        assert racy_saves == []
+        assert config.value is True
+
     def test_guard_is_a_noop_with_a_per_thread_flag(self, monkeypatch):
         import torch._dynamo.config as dynamo_config
         import torch.fx._symbolic_trace as st

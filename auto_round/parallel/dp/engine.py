@@ -1208,10 +1208,15 @@ def tolerate_concurrent_traces():
     call). The tracing thread is unaffected: the tracer's dispatch modes are
     thread-local, so other threads' ops are not recorded into its graph.
 
-    Dynamo's config lives in context variables, so the setting is scoped to
-    the calling thread: every engine thread that may call compiled code
-    enters this scope itself. Where the flag is per thread (torch>=2.14) no
-    peer can see another thread's trace and this scope changes nothing.
+    Enter it twice: in the coordinating thread around start/join, and in every
+    engine thread that may call compiled code. Dynamo's config is process-wide
+    on torch<2.12, where the outer scope keeps the setting off until all
+    threads joined (the threads' own scopes then save and restore ``False``;
+    alone, the first thread to leave would re-enable the error under its
+    peers). On torch>=2.12 the config lives in context variables, which new
+    threads do not inherit, so each thread needs its own scope. Where the
+    tracing flag is per thread (torch>=2.14) no peer can see another thread's
+    trace and this scope changes nothing.
     """
     if not fx_tracing_flag_is_process_wide():
         yield
@@ -1299,10 +1304,11 @@ def run_threaded_spawn(fns: Sequence) -> None:
             errors[idx] = exc
 
     threads = [threading.Thread(target=_guarded, args=(i, fn)) for i, fn in enumerate(fns)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    with tolerate_concurrent_traces():  # process-wide config on torch<2.12: hold it until all joined
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
     if errors:
         raise errors[min(errors)]
 

@@ -84,11 +84,12 @@ def _run_on_devices(fns: Sequence[Callable[[], Any]], devices: Sequence[torch.de
             errors[i] = e
 
     threads = [threading.Thread(target=_run, args=(i,), name=f"ar-search-{i}", daemon=True) for i in range(1, n)]
-    for t in threads:
-        t.start()
-    _run(0)
-    for t in threads:
-        t.join()
+    with tolerate_concurrent_traces():  # process-wide config on torch<2.12: hold it until all joined
+        for t in threads:
+            t.start()
+        _run(0)
+        for t in threads:
+            t.join()
     first = next((e for e in errors if e is not None), None)
     if first is not None:
         raise first
