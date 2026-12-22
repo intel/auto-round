@@ -502,3 +502,15 @@ class TestPredefinedIgnoreLayersBlockFilter:
 
         assert "vision_tower" in stub.ignore_layers
         assert "mm_projector" in stub.ignore_layers
+
+
+def test_expand_layer_config_skips_backreference_rename_targets():
+    core = pytest.importorskip("transformers.core_model_loading")
+    save_map = [
+        core.WeightRenaming(source_patterns=rf"\.experts\.(\d+)\.{p}\.", target_patterns=rf".experts.\1.{p}.")
+        for p in ("gate_proj", "up_proj", "down_proj")
+    ]
+    model = SimpleNamespace(config=SimpleNamespace(model_type="qwen3_moe"), _weight_conversions=save_map)
+    config = {"model.layers.0.mlp.experts.5.gate_proj": {"bits": 4}}
+    expanded = expand_layer_config_for_weight_renames(config, model=model, to_model_names=True)
+    assert expanded == config

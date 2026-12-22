@@ -1612,6 +1612,13 @@ def expand_layer_config_for_weight_renames(
             if isinstance(target_patterns, str):
                 target_patterns = [target_patterns]
             for target_pattern in target_patterns:
+                try:
+                    re.subn(target_pattern, source_pattern, "")
+                except re.error:
+                    # The swap uses the target as a regex and the source as its replacement.
+                    # A template with backreferences (e.g. ".experts.\1.gate_proj.") cannot be
+                    # used that way; skip it instead of crashing layer-config resolution.
+                    continue
                 key_mapping.setdefault(target_pattern, []).append(source_pattern)
         convert_name = lambda name: apply_checkpoint_conversion_mapping(name, key_mapping)
     else:
