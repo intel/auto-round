@@ -1572,7 +1572,21 @@ def apply_checkpoint_conversion_mapping(name: str, key_mapping: dict[str, str]) 
         if isinstance(target_patterns, str):
             target_patterns = [target_patterns]
         for target_pattern in target_patterns:
-            name, n_replace = re.subn(source_pattern, target_pattern, name)
+            try:
+                name, n_replace = re.subn(source_pattern, target_pattern, name)
+            except re.error:
+                # Mappings registered by loaders such as llm-compressor's linearized
+                # MoE support (``\.experts\.(\d+)\.gate_proj\.`` -> ``.experts.\1.gate_proj.``)
+                # are reversed into the key mapping, which turns the replacement
+                # template into the pattern and trips "invalid group reference".
+                # Such rules are near-identity renames, so skip them instead of
+                # aborting the whole quantization run.
+                logger.debug(
+                    "Skipping checkpoint conversion rule that is not a valid regex: '%s' -> '%s'",
+                    source_pattern,
+                    target_pattern,
+                )
+                continue
             if n_replace > 0:
                 break
     return name
