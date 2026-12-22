@@ -446,59 +446,6 @@ def install_debug_layer_config_patch() -> None:
     logger.debug("Installed AR_DEBUG_LAYER_NUM config patch on PretrainedConfig.from_dict")
 
 
-def _resolve_local_model_dir(model_dir: str) -> str:
-    """Resolve the directory that holds ``config.json`` for a local checkpoint.
-
-    Handles a plain checkpoint directory, a pipeline root whose ``model_index.json``
-    selects the model subfolder (``_find_pipeline_model_subfolder``), and one level of
-    nesting such as a snapshot directory containing a single checkpoint subfolder.
-    Returns ``model_dir`` unchanged when nothing resolves.
-    """
-    if os.path.isfile(os.path.join(model_dir, "config.json")) or os.path.isfile(
-        os.path.join(model_dir, "config.json.gz")
-    ):
-        return model_dir
-    if os.path.isfile(os.path.join(model_dir, "model_index.json")):
-        try:
-            subfolder, _, _ = _find_pipeline_model_subfolder(model_dir)
-        except (FileNotFoundError, OSError, ValueError):
-            return model_dir
-        return os.path.join(model_dir, subfolder)
-    try:
-        entries = sorted(os.listdir(model_dir))
-    except OSError:
-        return model_dir
-    nested = [
-        os.path.join(model_dir, name)
-        for name in entries
-        if os.path.isdir(os.path.join(model_dir, name)) and os.path.isfile(os.path.join(model_dir, name, "config.json"))
-    ]
-    return nested[0] if len(nested) == 1 else model_dir
-
-
-def _check_local_model_dir(model_dir: str) -> str:
-    """Validate a local checkpoint as a set: config, weights, tokenizer.
-
-    Returns the resolved model directory. Raises ``FileNotFoundError`` naming each
-    missing component; tokenizer files are still left to ``AutoTokenizer`` so
-    transformers' own fallback chain stays the source of truth.
-    """
-    from auto_round.utils.model_free_utils import _list_weight_shards
-
-    resolved = _resolve_local_model_dir(model_dir)
-    has_config = any(os.path.isfile(os.path.join(resolved, name)) for name in ("config.json", "config.json.gz"))
-    missing = []
-    if not has_config:
-        missing.append("config (config.json)")
-    elif not _list_weight_shards(resolved):
-        missing.append("weights (*.safetensors or *.bin)")
-    if missing:
-        raise FileNotFoundError(
-            f"Incomplete local model directory {resolved} (from {model_dir}): missing {', '.join(missing)}"
-        )
-    return resolved
-
-
 def llm_load_model(
     pretrained_model_name_or_path: str,
     platform: str = "hf",
@@ -594,29 +541,6 @@ def llm_load_model(
 
     is_glm = bool(re.search("chatglm", pretrained_model_name_or_path.lower()))
 
-    if os.path.isdir(pretrained_model_name_or_path):
-        pretrained_model_name_or_path = _check_local_model_dir(pretrained_model_name_or_path)
-
-    try:
-        tokenizer = AutoTokenizer.from_pretrained(pretrained_model_name_or_path, trust_remote_code=trust_remote_code)
-    except (OSError, ValueError) as e:
-        text = str(e)
-        if "Couldn't instantiate the backend tokenizer" in text or "Can't load tokenizer" in text:
-            raise FileNotFoundError(
-                f"Incomplete local model directory {pretrained_model_name_or_path}: "
-                "config and weights are present but no tokenizer files were found"
-            ) from e
-        raise
-    try:
-        empty_vocab = len(tokenizer) <= 1
-    except TypeError:
-        empty_vocab = False
-    if empty_vocab:
-        raise FileNotFoundError(
-            f"Incomplete local model directory {pretrained_model_name_or_path}: "
-            "config and weights are present but the tokenizer has no vocabulary files"
-        )
-
     model_cls = AutoModel if is_glm else AutoModelForCausalLM
     if "deepseek" in pretrained_model_name_or_path.lower() and trust_remote_code:
         logger.warning("trust_remote_code is explicitly enabled, please ensure the model source is trusted.")
@@ -648,6 +572,10 @@ def llm_load_model(
     handle_generation_config(model)
     _keep_checkpoint_fp32_params(model, pretrained_model_name_or_path, platform, revision=load_kwargs.get("revision"))
     model = _to_model_dtype(model, model_dtype)
+
+    # Load the tokenizer only after the model: an incomplete local checkpoint fails in
+    # ``from_pretrained`` with the real error instead of a misleading tokenizer error.
+    tokenizer = AutoTokenizer.from_pretrained(pretrained_model_name_or_path, trust_remote_code=trust_remote_code)
 
     return model, tokenizer
 
