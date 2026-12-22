@@ -55,4 +55,3 @@ def test_llm_load_model_reports_missing_tokenizer_files(tmp_path):
 
     with pytest.raises(FileNotFoundError, match="no (tokenizer files|vocabulary files)"):
         llm_load_model(str(model_dir))
-
