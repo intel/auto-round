@@ -36,9 +36,11 @@ Policy:
 keyword): ``auto`` (default) | ``off`` | ``cpu`` | explicit csv (``cuda:1,cuda:2``).
 There is deliberately no environment variable for this knob.
 
-CUDA-only today: the free-memory probe underneath is a cuda API, so on other
-accelerator families the resolver returns ``None`` (policy inactive, pools keep
-their today placement) rather than guessing at unprobed capacities.
+The free-memory probe delegates to the active backend through ``ARDevice``.
+Unindexed keys such as ``xpu``/``cuda`` are normalized to ``type:<current_device>``
+before placement so the primary, consumer, candidates and charges all use the
+same device key. Backends without a usable probe return ``None`` (policy
+inactive) rather than guessing at unprobed capacities.
 """
 
 from collections.abc import Callable, Sequence
@@ -123,6 +125,30 @@ def _short_device_key(dev: str) -> str:
     if d.startswith("cuda:"):
         return d.split(":", 1)[1]
     return d
+
+
+def _normalize_device_key(device: str) -> str:
+    """Resolve an unindexed accelerator key to ``type:<current_device>``.
+
+    ``device_map``-style callers may pass ``xpu`` or ``cuda`` while tensors and
+    per-device charges are keyed by ``xpu:0``/``cuda:0``. Normalize once so
+    placement does not count the same card twice or miss its occupied/activation
+    charges.
+    """
+    key = str(device)
+    try:
+        dev = torch.device(key)
+    except (RuntimeError, ValueError):
+        return key
+    if dev.type == "cpu" or dev.index is not None:
+        return key
+    try:
+        from auto_round.utils.device_manager import get_ar_device
+
+        index = int(get_ar_device(dev.type).current_device())
+    except Exception:
+        return key
+    return f"{dev.type}:{index}"
 
 
 def calib_data_line(
@@ -229,6 +255,7 @@ def consolidate_pool_onto(
     fits-home rung of the ladder: fit-primary / fit-home -> single device,
     oversized pool -> spread + per-batch gather.
     """
+    target = _normalize_device_key(target)
     if not str(target).startswith("cuda"):
         return "spread"
     if any(isinstance(o, (tuple, torch.Tensor)) for o in objs if o is not None):
@@ -320,6 +347,9 @@ def resolve_pool_placement(
         return None
     if mode == "cpu":
         return PoolPlacement(["cpu"], [1], n_chunks)  # explicit host-RAM parking
+    primary = _normalize_device_key(primary)
+    consumer = _normalize_device_key(consumer) if consumer is not None else None
+    candidate_devices = [_normalize_device_key(d) for d in candidate_devices]
     if str(primary).startswith("cpu"):
         logger.debug("[calib-data-device] resolve: none (cpu primary)")
         return None  # low_gpu_mem_usage (or a CPU lane) owns placement here
@@ -328,6 +358,7 @@ def resolve_pool_placement(
         # plain csv list: "cuda:1,cuda:2" or bare indices "1,2" (accelerate
         # device_map style) -- digit tokens get the cuda: prefix
         forced = ["cuda:" + t if t.isdigit() else t for t in (d.strip() for d in mode.split(",")) if t]
+        forced = [_normalize_device_key(d) for d in forced]
 
     consumer = str(consumer) if consumer is not None else None
     if consumer is not None and (consumer == str(primary) or not consumer.startswith("cuda")):
@@ -654,6 +685,9 @@ def resolve_placement_for_pool(
     n_chunks = _pool_chunk_count(pool)
     if n_chunks <= 0 or pool_bytes <= 0:
         return None
+    primary = _normalize_device_key(primary)
+    consumer = _normalize_device_key(consumer) if consumer is not None else None
+    candidate_devices = [_normalize_device_key(d) for d in candidate_devices]
     consumer = str(consumer) if consumer is not None else None
     by_dev, _ = _bytes_by_device(pool)
     # occupied = pool bytes already resident on the SINGLE-DEVICE candidate
