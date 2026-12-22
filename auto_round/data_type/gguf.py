@@ -154,7 +154,7 @@ def quant_tensor_asym_float_zp(
     # so the zero point has to be added *before* rounding. Rounding ``tensor / scale``
     # first and adding the fractional ``zp`` afterwards puts the values on the grid
     # ``k * scale``, which q4_1/q5_1 cannot store, so the export rounds them again.
-    q = torch.clamp(round_ste(divide_for_int_quantization(tensor, scale) + zp + v), 0, maxq)
+    q = torch.clamp(round_ste(divide_for_int_quantization(tensor, scale).float() + zp.float() + v), 0, maxq)
     qdq_result = (scale * (q - zp)).to(tensor.dtype)
     qdq_result = revert_tensor_by_pad(qdq_result, orig_shape=orig_shape, pad_len=pad_len)
     return qdq_result, scale, zp
