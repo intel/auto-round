@@ -16,7 +16,12 @@ import torch
 
 from auto_round import envs
 from auto_round.data_type.register import register_dtype
-from auto_round.data_type.utils import reshape_pad_tensor_by_group_size, revert_tensor_by_pad, round_ste
+from auto_round.data_type.utils import (
+    divide_for_int_quantization,
+    reshape_pad_tensor_by_group_size,
+    revert_tensor_by_pad,
+    round_ste,
+)
 from auto_round.utils import get_reciprocal
 
 
@@ -217,7 +222,7 @@ def quant_tensor_sym(
             scale = init_scale * max_scale
         scale = scale.to(scale_dtype)
         scale = torch.where(scale < 0, torch.clamp(scale, max=-q_scale_thresh), torch.clamp(scale, min=q_scale_thresh))
-        int_w = round_ste(tensor / scale + v)
+        int_w = round_ste(divide_for_int_quantization(tensor, scale) + v)
         q = torch.clamp(int_w, -maxq, maxq - 1)
         qdq_result = (scale * q).to(tensor.dtype)
         qdq_result = revert_tensor_by_pad(qdq_result, orig_shape=orig_shape, pad_len=pad_len)
@@ -239,7 +244,7 @@ def quant_tensor_sym(
     scale = (max_v / maxq).to(scale_dtype)
     scale = torch.where(scale < 0, torch.clamp(scale, max=-q_scale_thresh), torch.clamp(scale, min=q_scale_thresh))
     scale = scale.unsqueeze(dim=-1)
-    int_w = round_ste(tensor / scale + v)
+    int_w = round_ste(divide_for_int_quantization(tensor, scale) + v)
     q = torch.clamp(int_w, -maxq, maxq - 1)
     qdq_result = (scale * q).to(tensor.dtype)
     qdq_result = revert_tensor_by_pad(qdq_result, orig_shape=orig_shape, pad_len=pad_len)
@@ -300,7 +305,7 @@ def quant_tensor_asym(
         zp = init_zp
         if not return_qdq:
             return None, scale, zp
-        int_w = round_ste(tensor / scale + v)
+        int_w = round_ste(divide_for_int_quantization(tensor, scale) + v)
         q = torch.clamp(int_w + zp, 0, maxq)
         qdq_result = (scale * (q - zp)).to(tensor.dtype)
         qdq_result = revert_tensor_by_pad(qdq_result, orig_shape=orig_shape, pad_len=pad_len)
@@ -323,12 +328,12 @@ def quant_tensor_asym(
         wmax = wmax_tmp
     scale = ((wmax - wmin) / maxq).to(scale_dtype)
     scale = torch.clamp(scale, min=q_scale_thresh)
-    zp = round_ste(-wmin / scale)  # pylint: disable=E1130
+    zp = round_ste((-wmin / scale).clamp(0, maxq))  # pylint: disable=E1130
     if not return_qdq:
         return None, scale.unsqueeze(dim=-1), zp.unsqueeze(dim=-1)
     scale = scale.unsqueeze(dim=-1)
     zp = zp.unsqueeze(dim=-1)
-    int_w = round_ste(tensor / scale + v)
+    int_w = round_ste(divide_for_int_quantization(tensor, scale) + v)
     q = torch.clamp(int_w + zp, 0, maxq)
     qdq_result = (scale * (q - zp)).to(tensor.dtype)
     qdq_result = revert_tensor_by_pad(qdq_result, orig_shape=orig_shape, pad_len=pad_len)
@@ -395,7 +400,7 @@ def quant_tensor_sym_gptq(
     scale = scale.unsqueeze(dim=-1)
     zp = torch.full_like(scale, (maxq + 1) / 2)
 
-    int_w = round_ste(tensor / scale + v)
+    int_w = round_ste(divide_for_int_quantization(tensor, scale) + v)
     q = torch.clamp(int_w + zp, 0, maxq)
     qdq_result = (scale * (q - zp)).to(tensor.dtype)
     qdq_result = revert_tensor_by_pad(qdq_result, orig_shape=orig_shape, pad_len=pad_len)

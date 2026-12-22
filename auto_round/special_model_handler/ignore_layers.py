@@ -249,7 +249,11 @@ if not torch_version_at_least("2.14.0"):
         reason="the GLM-5 architecture is incompatible with torch.compile during tuning on torch < 2.14.0",
     )
 
-_PRE_DEFINED_FIXED_ATTR = {"gemma4_unified": {"has_variable_block_shape": True}}
+_PRE_DEFINED_FIXED_ATTR = {
+    "gemma4_unified": {"has_variable_block_shape": True},
+    "gemma4_unified_text": {"has_variable_block_shape": True},
+    "gemma4_text": {"has_variable_block_shape": True},
+}
 
 
 def get_predefined_fixed_attr(model: torch.nn.Module) -> dict | None:
