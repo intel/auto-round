@@ -141,11 +141,7 @@ EXCLUDED = {"fp8_gaudi3_sym": "HPU-only kernel, exercised by the HPU test suite"
 # ``nv_fp4_rtn`` is the RTN candidate/fallback of the opt-RTN NVFP4 search.
 TUNABLE = [key for key in CASES if not key.startswith(("opt_rtn_", "rtn_")) and key != "nv_fp4_rtn"]
 
-_MX_INT2_REASON = (
-    "fuzz-found: {key!r} is not in MXFP_FORMAT_CACHE and the bits fallback looks up 'mx_fp2', "
-    "raising KeyError; see test_mx_quant_fuzz.py::test_mx_registry_key_uses_its_own_element_format"
-)
-CALL_FAILS = {key: _MX_INT2_REASON.format(key=key) for key in ("opt_rtn_mx_int2", "mx_int2_rceil")}
+CALL_FAILS = {}
 
 _MUTATES_REASON = (
     "fuzz-found: the kernel runs in-place ops on reshape_pad_tensor_by_group_size(...) / .to(float32), "
