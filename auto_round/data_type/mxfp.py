@@ -212,7 +212,7 @@ def quant_mx_opt_rtn(
 
     scale = torch.pow(2.0, shared_exp)
 
-    tensor.div_(scale)
+    tensor = tensor.div(scale)
     if v != 0:
         tensor.add_(v)
 

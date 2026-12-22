@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Architecture-matrix e2e for the lm_head tail lane across post-block tail classes.
+"""Architecture-matrix test for the lm_head tail lane across post-block tail classes.
 
 Each case builds a tiny random-weight model from a real transformers
 architecture (one per audited tail class), quantizes ONLY the language head
 (body pinned to 16-bit, iters=2, 2 samples), and checks the mocked-capture
 lane against the ordinary capture walk: identical tuning rows and identical
-quantized weights. The classes covered (see E:/tmp/postblock-audit.md):
+quantized weights. The classes covered:
 
 - PURE            qwen3          single final norm -> head
 - GLUE-FUNC divide  minicpm3     hidden / logits_scaling before the head
@@ -302,7 +302,6 @@ class TestLmHeadTailArchMatrix:
             spy = _RowSpy()
             spy.install(monkeypatch)
             run = _quantize(path, None, block_prefix)
-            assert spy.calls == {} or all(rows is None or True for rows in spy.calls.values())
             return run, None
 
         # walk arm (lane bypassed at the name level) - the reference behavior

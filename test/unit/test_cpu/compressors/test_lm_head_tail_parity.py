@@ -1,7 +1,7 @@
 # Copyright (c) 2025 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""End-to-end parity: lm_head tuned from the calibration chain tail (chunked,
+"""Parity: lm_head tuned from the calibration chain tail (chunked,
 no whole-model capture) must reproduce the full-residency capture path.
 
 Both arms run the real data-driven pipeline on the same tiny model with the
@@ -89,7 +89,7 @@ def _lm_head_weight(model):
     return lm.weight.detach().clone()
 
 
-class TestLmHeadTailParityE2E:
+class TestLmHeadTailParity:
     def test_tail_rows_and_quantized_weight_match_capture_path(self, tiny_gptj_model_path, monkeypatch, tmp_path):
         from transformers import AutoConfig
 
