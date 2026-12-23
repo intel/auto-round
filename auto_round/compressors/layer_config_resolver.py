@@ -425,7 +425,7 @@ def _traverse_and_expand_layer_config(
                 + "Please check for typos or update the regex pattern, ignore it for now"
             )
         val = layer_config.pop(name)
-        regex_config[name] = val  # keep regex config
+        skipped_any_nontext = False
         for match in matched:
             if match not in exact_names:
                 if (
@@ -434,8 +434,14 @@ def _traverse_and_expand_layer_config(
                     and is_nontext_module_name(match)
                     and check_to_quantized(val)
                 ):
+                    skipped_any_nontext = True
                     continue
                 layer_config[match] = val
+        # Omit patterns that skipped non-text layers from regex_config so exported
+        # metadata does not describe unquantized non-text weights as quantized;
+        # the remaining matched layers are already materialized in layer_config.
+        if not skipped_any_nontext:
+            regex_config[name] = val  # keep regex config
 
     return layer_config, regex_config, embedding_layer_names, supported_types
 
@@ -572,7 +578,10 @@ def extract_regex_config(
     scale_dtype=None,
     supported_types=None,
     inner_supported_types=None,
+    quant_block_list=None,
     ignore_layers: str = "",
+    is_mllm: bool = False,
+    quant_nontext_module: bool = False,
     fill_default_value: bool = True,
     format: str | None = None,
 ) -> LayerConfig:
@@ -608,6 +617,9 @@ def extract_regex_config(
         ignore_patterns,
         scheme_keys,
         gguf_name,
+        is_mllm=is_mllm,
+        quant_nontext_module=quant_nontext_module,
+        quant_block_list=quant_block_list,
     )
     return freeze_mapping(regex_config)
 

@@ -22,10 +22,11 @@ from auto_round.compressors.config_resolution import (
 )
 from auto_round.compressors.layer_config_resolver import (
     apply_plan_to_model,
+    extract_regex_config,
     has_quantized_layer_outside_blocks,
     resolve_layer_config,
 )
-from auto_round.compressors.utils import _get_quantized_layer_names_outside_blocks
+from auto_round.compressors.utils import _get_quantized_layer_names_outside_blocks, set_layer_config
 from auto_round.export.base import _check_divisible_by_32
 from auto_round.schemes import preset_name_to_scheme
 from auto_round.utils import check_to_quantized
@@ -82,6 +83,12 @@ def test_outside_block_layers_skip_nontext_when_disabled():
         model, layer_config, (nn.Linear,), [["language_model.layers.0"]], quant_nontext_module=True
     )
     assert sorted(names_all) == sorted(layer_config.keys())
+
+    # Non-multimodal models must not filter outside-block layers by non-text keywords
+    names_non_mllm = _get_quantized_layer_names_outside_blocks(
+        model, layer_config, (nn.Linear,), [["language_model.layers.0"]], quant_nontext_module=False, is_mllm=False
+    )
+    assert sorted(names_non_mllm) == sorted(layer_config.keys())
 
 
 @pytest.mark.parametrize(
@@ -175,3 +182,67 @@ def test_check_divisible_by_32_skips_nontext_when_disabled():
         quant_block_list=[["language_model.layers.0"], ["vision_tower.encoder.layers.0"]],
     )
     assert cfg_enabled["vision_tower.encoder.layers.0.mlp"]["bits"] == 16
+
+
+def test_extract_regex_config_omits_patterns_that_skipped_nontext():
+    model = _DummyMLLM()
+    scheme = ResolvedScheme.from_scheme(preset_name_to_scheme("W4A16"))
+    quant_block_list = [["language_model.layers.0"]]
+
+    regex_cfg = extract_regex_config(
+        model=model,
+        scheme=scheme,
+        layer_config={
+            "q_proj": {"bits": 4, "data_type": "int"},
+            "language_model.layers.0.mlp": {"bits": 8, "data_type": "int"},
+        },
+        quant_block_list=quant_block_list,
+        is_mllm=True,
+        quant_nontext_module=False,
+    )
+    # "q_proj" matched vision/audio layers that were skipped, so it must not be exported as a regex override
+    assert "q_proj" not in regex_cfg
+
+    # When quant_nontext_module=True, no layers are skipped and the regex is retained
+    regex_cfg_enabled = extract_regex_config(
+        model=model,
+        scheme=scheme,
+        layer_config={"q_proj": {"bits": 4, "data_type": "int"}},
+        quant_block_list=quant_block_list,
+        is_mllm=True,
+        quant_nontext_module=True,
+    )
+    assert "q_proj" in regex_cfg_enabled
+
+
+def test_set_layer_config_forwards_quant_nontext_module():
+    model = _DummyMLLM()
+    scheme = preset_name_to_scheme("W4A16")
+    quant_block_list = [["language_model.layers.0"]]
+
+    cfg_off, _, _ = set_layer_config(
+        model=model,
+        layer_config={"vision_tower.encoder.layers.0.q_proj": {"bits": 4, "data_type": "int"}},
+        default_scheme=scheme,
+        default_scale_dtype=None,
+        supported_types=(nn.Linear,),
+        inner_supported_types=(),
+        quant_block_list=quant_block_list,
+        is_mllm=True,
+        quant_nontext_module=False,
+    )
+    assert "vision_tower.encoder.layers.0.q_proj" not in cfg_off
+
+    cfg_on, has_outside, _ = set_layer_config(
+        model=model,
+        layer_config={"vision_tower.encoder.layers.0.q_proj": {"bits": 4, "data_type": "int"}},
+        default_scheme=scheme,
+        default_scale_dtype=None,
+        supported_types=(nn.Linear,),
+        inner_supported_types=(),
+        quant_block_list=quant_block_list,
+        is_mllm=True,
+        quant_nontext_module=True,
+    )
+    assert check_to_quantized(cfg_on["vision_tower.encoder.layers.0.q_proj"])
+    assert has_outside
