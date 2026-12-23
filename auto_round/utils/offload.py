@@ -47,6 +47,7 @@ import gc
 import json
 import os
 import shutil
+import socket
 import sys
 import tempfile
 from collections import defaultdict
@@ -61,9 +62,58 @@ from auto_round.utils.path_safety import resolve_within_directory, validate_weig
 
 __all__ = ["OffloadManager"]
 
+#: Name of the file each offload temp dir drops to prove which process (and
+#: which machine) created it. Only directories carrying one are ever swept.
+_OWNER_MARKER = ".ar_offload_owner.json"
+
 # =====================================================================
 # Low-level helpers
 # =====================================================================
+
+
+def _hostname_tag() -> str:
+    """Return a stable tag identifying this machine.
+
+    Pids are only meaningful on the host that allocated them, and
+    ``AR_WORK_SPACE`` may sit on shared storage, so a leftover directory from
+    another machine must never be judged by *our* pid table.
+    """
+    try:
+        return socket.gethostname() or ""
+    except OSError:
+        return ""
+
+
+def _windows_pid_alive(pid: int) -> bool:
+    """Windows liveness probe that cannot terminate the process it probes."""
+    try:
+        import psutil  # pylint: disable=C0415
+    except ImportError:
+        # Without psutil the only safe answer is "assume alive": falling back
+        # to os.kill() here would terminate an unrelated live process.
+        return True
+    try:
+        return psutil.pid_exists(pid)
+    except Exception:  # pragma: no cover - defensive
+        return True
+
+
+def _is_zombie(pid: int) -> bool:
+    """Return *True* when *pid* exists only as an unreaped zombie.
+
+    A zombie holds no file descriptors and owns no temp dir, but
+    ``os.kill(pid, 0)`` still succeeds for it. On Linux ``/proc`` is the only
+    portable-enough way to tell; elsewhere we simply report "not a zombie".
+    """
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            # The comm field is parenthesised and may contain spaces, so read
+            # the state from after the last ')'.
+            data = f.read()
+        state = data[data.rindex(b")") + 2 : data.rindex(b")") + 3]
+    except (OSError, ValueError):
+        return False
+    return state == b"Z"
 
 
 def _maybe_split_fused_expert_keys(state_dict: dict, module: torch.nn.Module) -> dict:
@@ -108,12 +158,32 @@ def _maybe_split_fused_expert_keys(state_dict: dict, module: torch.nn.Module) ->
     return state_dict
 
 
+_EXTRA_QUANT_TENSOR_ATTRS = (
+    "scale",
+    "zp",
+    "w_d_scale",
+    "w_d_wmin",
+    "w_wmin",
+    "imatrix",
+    "weight_global_scale",
+    "input_global_scale",
+    "act_max",
+)
+_EXTRA_ATTR_KEY_PREFIX = "__ar_extra_attr__."
+_RESUME_META_FILENAME = "_resume_meta.json"
+
+
 def _load_state_dict_into_module(state_dict: dict, module: torch.nn.Module) -> None:
     """Assign every key in *state_dict* to the corresponding sub-module.
 
     Handles cleared parameters (empty tensors) and wrapper objects that store
     the original layer in an ``orig_layer`` attribute.
     """
+    extra_attrs = {
+        key[len(_EXTRA_ATTR_KEY_PREFIX) :]: state_dict.pop(key)
+        for key in list(state_dict.keys())
+        if key.startswith(_EXTRA_ATTR_KEY_PREFIX)
+    }
     state_dict = _maybe_split_fused_expert_keys(state_dict, module)
     for name, param in state_dict.items():
         parts = name.split(".")
@@ -140,7 +210,23 @@ def _load_state_dict_into_module(state_dict: dict, module: torch.nn.Module) -> N
                 setattr(target, param_name, torch.nn.Parameter(param, requires_grad=old_param.requires_grad))
             else:
                 setattr(target, param_name, param)
-    del state_dict
+    for rel_name, tensor in extra_attrs.items():
+        parts = rel_name.split(".")
+        target = module
+        try:
+            for part in parts[:-1]:
+                target = getattr(target, part)
+        except AttributeError:
+            continue
+        if hasattr(target, "orig_layer"):
+            target = target.orig_layer
+        ref_tensor = next(target.parameters(recurse=False), None)
+        if ref_tensor is None:
+            ref_tensor = next(target.buffers(recurse=False), None)
+        if ref_tensor is not None and ref_tensor.device.type != "meta":
+            tensor = tensor.to(device=ref_tensor.device)
+        setattr(target, parts[-1], tensor)
+    del state_dict, extra_attrs
 
 
 def _clear_module_weights(
@@ -183,6 +269,12 @@ def _clear_module_weights(
             if restorable_params is not None and name not in restorable_params:
                 continue
             module.register_buffer(name, torch.empty(0, dtype=buf.dtype, device="cpu"))
+        if restorable_params is None:
+            for attr in _EXTRA_QUANT_TENSOR_ATTRS:
+                if attr in module._parameters or attr in module._buffers:
+                    continue
+                if isinstance(getattr(module, attr, None), torch.Tensor):
+                    setattr(module, attr, None)
 
 
 # =====================================================================
@@ -385,6 +477,7 @@ class OffloadManager:
         cache_numel: bool = False,
         retain_saved_entries: bool = False,
         model_revision: str | None = None,
+        offload_dir: str | None = None,
     ):
         from auto_round import envs
 
@@ -398,10 +491,13 @@ class OffloadManager:
         self.cache_numel = cache_numel
         self._prefix = offload_dir_prefix
         self.retain_saved_entries = retain_saved_entries
+        self._explicit_offload_dir = offload_dir
 
         # Disk state (offload mode)
         self._tempdir: str | None = None
         self._saved: dict[str, dict] = {}  # name -> {"save_path": str}
+        self._allowed_resume_names: set[str] | None = None
+        self._resume_signature: str | None = None
 
         # Cached weight map for clean mode (avoids repeated disk I/O)
         self._weight_map: dict[str, str] | None = None
@@ -428,7 +524,7 @@ class OffloadManager:
 
     def __del__(self):
         try:
-            self.cleanup(_skip_reload=True)
+            self.cleanup(_skip_reload=True, _from_del=True)
         except Exception:
             pass
 
@@ -549,7 +645,7 @@ class OffloadManager:
         required_bytes = int(total_bytes * 1.2)
         from auto_round import envs
 
-        target_dir = os.path.join(envs.AR_WORK_SPACE, "offload")
+        target_dir = self._explicit_offload_dir or os.path.join(envs.AR_WORK_SPACE, "offload")
         os.makedirs(target_dir, exist_ok=True)
         free_bytes = shutil.disk_usage(target_dir).free
         if free_bytes < required_bytes:
@@ -641,7 +737,10 @@ class OffloadManager:
                 # process's real work is sitting right there on disk.
                 from auto_round import envs
 
-                if envs.AR_RESUME_DIR:
+                can_discover = (self._allowed_resume_names is not None and name in self._allowed_resume_names) or (
+                    self._allowed_resume_names is None and model_dir is None
+                )
+                if envs.AR_RESUME_DIR and can_discover:
                     safe_name = name.replace(".", "_")
                     candidate_path = os.path.join(self._ensure_dir(), f"{safe_name}.safetensors")
                     if os.path.exists(candidate_path):
@@ -797,7 +896,7 @@ class OffloadManager:
         self._current_loaded = None
         self._last_loaded = None
 
-    def cleanup(self, _skip_reload: bool = False) -> None:
+    def cleanup(self, _skip_reload: bool = False, _from_del: bool = False) -> None:
         """Reload remaining modules and remove temp files.
 
         Normally this is called automatically -- ``reload`` deletes each
@@ -805,6 +904,8 @@ class OffloadManager:
         Explicit calls are usually unnecessary; the context-manager exit
         and ``__del__`` use this as a fallback.
         """
+        from auto_round import envs
+
         self._remove_hooks()
         # Auto-reload offloaded modules if we still have a model reference
         if not _skip_reload and self._model_ref is not None and self._saved:
@@ -812,7 +913,10 @@ class OffloadManager:
                 self.reload(self._model_ref)
             except Exception as e:
                 logger.warning(f"OffloadManager: auto-reload during cleanup failed: {e}")
-        self._cleanup_tempdir()
+        # Under AR_RESUME_DIR, process exit / GC after a crash must leave the
+        # deterministic resume directory intact for the next process to adopt.
+        if not (_from_del and envs.AR_RESUME_DIR):
+            self._cleanup_tempdir()
         self._saved = {}
         self._current_loaded = None
         self._module_names = []
@@ -858,42 +962,184 @@ class OffloadManager:
         if self._tempdir is None:
             from auto_round import envs
 
-            base_dir = os.path.join(envs.AR_WORK_SPACE, "offload")
-            os.makedirs(base_dir, exist_ok=True)
-            if envs.AR_RESUME_DIR:
-                # A fresh tempfile.mkdtemp()
-                # directory is unique to this process and can never be found
-                # again by a resumed run in a new process -- that's the whole
-                # reason bare in-memory .quantize() (no format=) resumability
-                # didn't actually work: ResumeState correctly skipped
-                # re-tuning already-done blocks, but their quantized weights,
-                # offloaded here, were unreachable from the resumed process,
-                # leaving those blocks on meta in the returned model. Use a
-                # stable, deterministic path instead whenever AR_RESUME_DIR is
-                # set, so a resumed process's OffloadManager can find (see
-                # _reload()'s discovery check below) and reuse what a prior
-                # crashed process already saved here.
-                self._tempdir = os.path.join(base_dir, f"{self._prefix}_resume")
-                os.makedirs(self._tempdir, exist_ok=True)
+            if self._explicit_offload_dir is not None:
+                os.makedirs(self._explicit_offload_dir, exist_ok=True)
+                self._tempdir = self._explicit_offload_dir
             else:
-                self._tempdir = tempfile.mkdtemp(prefix=f"{self._prefix}_", dir=base_dir)
+                base_dir = os.path.join(envs.AR_WORK_SPACE, "offload")
+                os.makedirs(base_dir, exist_ok=True)
+                # Reclaim disk from runs that were killed before cleanup() could
+                # run (SIGKILL, OOM-killer, host reboot). Safe regardless of mode:
+                # a directory is only removed when its owning process is provably
+                # gone, and the persistent ``{prefix}_resume`` dir carries no owner
+                # marker, so it is never a sweep candidate.
+                self._sweep_stale_dirs(base_dir)
+                if envs.AR_RESUME_DIR:
+                    # A fresh tempfile.mkdtemp()
+                    # directory is unique to this process and can never be found
+                    # again by a resumed run in a new process -- that's the whole
+                    # reason bare in-memory .quantize() (no format=) resumability
+                    # didn't actually work: ResumeState correctly skipped
+                    # re-tuning already-done blocks, but their quantized weights,
+                    # offloaded here, were unreachable from the resumed process,
+                    # leaving those blocks on meta in the returned model. Use a
+                    # stable, deterministic path instead whenever AR_RESUME_DIR is
+                    # set, so a resumed process's OffloadManager can find (see
+                    # _reload()'s discovery check below) and reuse what a prior
+                    # crashed process already saved here.
+                    self._tempdir = os.path.join(base_dir, f"{self._prefix}_resume")
+                    os.makedirs(self._tempdir, exist_ok=True)
+                else:
+                    self._tempdir = tempfile.mkdtemp(prefix=f"{self._prefix}_{os.getpid()}_", dir=base_dir)
+                # Claim the directory so a later run can prove it is stale. The
+                # resume dir is shared across runs by design, so it is never
+                # claimed -- that is what keeps it out of the sweep.
+                if not envs.AR_RESUME_DIR:
+                    self._write_owner_marker(self._tempdir)
             logger.info(f"OffloadManager ({self._prefix}): tempdir = {self._tempdir}")
         return self._tempdir
+
+    def _write_resume_meta(self, tmpdir: str, run_signature: str) -> None:
+        meta_path = os.path.join(tmpdir, _RESUME_META_FILENAME)
+        fd, tmp_meta = tempfile.mkstemp(dir=tmpdir, prefix=".tmp_meta_", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"run_signature": run_signature}, f)
+            os.replace(tmp_meta, meta_path)
+        except Exception:
+            try:
+                os.remove(tmp_meta)
+            except OSError:
+                pass
+            raise
+
+    def bind_resume_blocks(self, run_signature: str, completed_blocks: set[str]) -> set[str]:
+        """Validate persisted resume offload files against ``run_signature`` and ``completed_blocks``.
+
+        Stale files from a previous incompatible run (or unconfirmed blocks) are removed
+        so ``_reload`` only discovers blocks verified by the current ``ResumeState``.
+        """
+        self._resume_signature = run_signature
+        if not self.enabled or self.mode != "offload":
+            self._allowed_resume_names = set()
+            return set()
+
+        tmpdir = self._ensure_dir()
+        meta_path = os.path.join(tmpdir, _RESUME_META_FILENAME)
+
+        def _reset_clean() -> set[str]:
+            if os.path.isdir(tmpdir):
+                for entry in os.listdir(tmpdir):
+                    entry_path = os.path.join(tmpdir, entry)
+                    try:
+                        if os.path.isdir(entry_path):
+                            shutil.rmtree(entry_path, ignore_errors=True)
+                        else:
+                            os.remove(entry_path)
+                    except OSError:
+                        pass
+            os.makedirs(tmpdir, exist_ok=True)
+            self._write_resume_meta(tmpdir, run_signature)
+            self._allowed_resume_names = set()
+            return set()
+
+        if not completed_blocks or not os.path.isfile(meta_path):
+            return _reset_clean()
+
+        try:
+            with open(meta_path, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception as exc:
+            logger.warning("OffloadManager: failed to read %s (%s); discarding stale offload files.", meta_path, exc)
+            return _reset_clean()
+
+        if data.get("run_signature") != run_signature:
+            logger.info(
+                "OffloadManager: resume offload directory %s belongs to a different run; discarding stale files.",
+                tmpdir,
+            )
+            return _reset_clean()
+
+        valid_files = {_RESUME_META_FILENAME}
+        found: set[str] = set()
+        for block_name in completed_blocks:
+            fname = f"{block_name.replace('.', '_')}.safetensors"
+            if os.path.isfile(os.path.join(tmpdir, fname)):
+                found.add(block_name)
+                valid_files.add(fname)
+
+        if found != set(completed_blocks):
+            logger.warning(
+                "OffloadManager: resume offload files incomplete in %s (%d/%d blocks found); restarting from scratch.",
+                tmpdir,
+                len(found),
+                len(completed_blocks),
+            )
+            return _reset_clean()
+
+        for entry in os.listdir(tmpdir):
+            if entry not in valid_files:
+                entry_path = os.path.join(tmpdir, entry)
+                try:
+                    if os.path.isdir(entry_path):
+                        shutil.rmtree(entry_path, ignore_errors=True)
+                    else:
+                        os.remove(entry_path)
+                except OSError:
+                    pass
+
+        self._allowed_resume_names = set(found)
+        return set(found)
 
     def _save_to_disk(self, name: str, module: torch.nn.Module) -> None:
         tmpdir = self._ensure_dir()
         safe_name = name.replace(".", "_")
         save_path = os.path.join(tmpdir, f"{safe_name}.safetensors")
+        tmp_path = None
         try:
             from safetensors.torch import save_file as safe_save_file
 
             # Skip meta tensors: they contain no real data (e.g. quantized weights
             # already flushed to disk by an immediate-saving shard writer).
-            state_dict = {
-                k: v.cpu().contiguous()
-                for k, v in module.state_dict().items()
-                if isinstance(v, torch.Tensor) and v.device.type != "meta"
-            }
+            state_dict: dict[str, torch.Tensor] = {}
+            seen_storage_ptrs: set[int] = set()
+
+            def _put_unique_tensor(
+                key: str,
+                tensor: torch.Tensor,
+                out_dict: dict[str, torch.Tensor] = state_dict,
+                ptrs: set[int] = seen_storage_ptrs,
+            ) -> None:
+                cpu_t = tensor.detach().cpu().contiguous()
+                if cpu_t.numel() > 0:
+                    ptr = cpu_t.untyped_storage().data_ptr()
+                    if ptr in ptrs:
+                        cpu_t = cpu_t.clone()
+                    else:
+                        ptrs.add(ptr)
+                out_dict[key] = cpu_t
+
+            for k, v in module.state_dict().items():
+                if isinstance(v, torch.Tensor) and v.device.type != "meta":
+                    _put_unique_tensor(k, v)
+
+            seen_targets: set[int] = set()
+            for sub_name, sub_mod in module.named_modules():
+                target = sub_mod.orig_layer if hasattr(sub_mod, "orig_layer") else sub_mod
+                if id(target) in seen_targets:
+                    continue
+                seen_targets.add(id(target))
+                for attr in _EXTRA_QUANT_TENSOR_ATTRS:
+                    if attr in target._parameters or attr in target._buffers:
+                        continue
+                    val = getattr(target, attr, None)
+                    if isinstance(val, torch.Tensor) and val.device.type != "meta" and val.numel() > 0:
+                        key = (
+                            f"{_EXTRA_ATTR_KEY_PREFIX}{sub_name}.{attr}"
+                            if sub_name
+                            else f"{_EXTRA_ATTR_KEY_PREFIX}{attr}"
+                        )
+                        _put_unique_tensor(key, val)
             if not state_dict:
                 # Nothing real to save -- the
                 # module was still on meta (e.g. the model started as a meta
@@ -903,10 +1149,23 @@ class OffloadManager:
                 # the original checkpoint (see _reload), not silently load an
                 # empty file and leave the block on meta.
                 return
-            safe_save_file(state_dict, save_path)
+            fd, tmp_path = tempfile.mkstemp(dir=tmpdir, prefix=f".tmp_{safe_name}_", suffix=".safetensors")
+            os.close(fd)
+            safe_save_file(state_dict, tmp_path)
+            os.replace(tmp_path, save_path)
+            tmp_path = None
             self._saved[name] = {"save_path": save_path}
-            del state_dict
+            if self._resume_signature is not None:
+                meta_path = os.path.join(tmpdir, _RESUME_META_FILENAME)
+                if not os.path.isfile(meta_path):
+                    self._write_resume_meta(tmpdir, self._resume_signature)
+            state_dict.clear()
         except Exception as e:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
             # Keeping the module resident in memory after a failed save (e.g. disk
             # quota exceeded) silently increases memory pressure and can lead to a
             # confusing OOM later on, so fail fast instead.
@@ -964,6 +1223,104 @@ class OffloadManager:
                     pass  # not empty or already removed
         self._tempdir = None
 
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        """Return *True* if a process with *pid* is, or may be, still running.
+
+        Deliberately biased towards *True*: treating a live owner as dead would
+        delete data another process is still using, while the reverse merely
+        leaves a directory behind for a later run to collect.
+        """
+        if pid <= 0:
+            return False
+        if sys.platform == "win32":
+            # ``os.kill`` is not a liveness probe on Windows -- every signal
+            # except CTRL_C_EVENT/CTRL_BREAK_EVENT is routed to
+            # ``TerminateProcess``, so probing a live pid would kill it.
+            return _windows_pid_alive(pid)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False  # no such process
+        except (OverflowError, ValueError):
+            # pid outside this platform's range -- the tag is not trustworthy.
+            return True
+        except OSError:
+            return True  # e.g. PermissionError -> exists, owned by another user
+        # A killed-but-unreaped child still answers kill(pid, 0). It owns
+        # nothing any more, so treat it as dead where we can tell.
+        return not _is_zombie(pid)
+
+    def _write_owner_marker(self, tempdir: str) -> None:
+        """Record who owns *tempdir* so a later run can prove it is stale."""
+        try:
+            with open(os.path.join(tempdir, _OWNER_MARKER), "w") as f:
+                json.dump({"pid": os.getpid(), "host": _hostname_tag()}, f)
+        except OSError as e:
+            # Without a marker the directory is simply never auto-reclaimed;
+            # never fail the run over it.
+            logger.debug(f"OffloadManager ({self._prefix}): could not write owner marker in {tempdir}: {e}")
+
+    @staticmethod
+    def _read_owner_marker(path: str) -> dict | None:
+        """Return the owner record of *path*, or *None* when it is unknown."""
+        if not os.path.isdir(path):
+            return None
+        try:
+            with open(os.path.join(path, _OWNER_MARKER)) as f:
+                owner = json.load(f)
+        except (OSError, ValueError):
+            return None
+        return owner if isinstance(owner, dict) else None
+
+    def _sweep_stale_dirs(self, base_dir: str) -> None:
+        """Remove leftover offload temp dirs whose owning process is dead.
+
+        A run that is killed or crashes mid-tuning (SIGKILL, OOM-killer, host
+        reboot) never reaches :meth:`cleanup`, so its temp dir stays on disk
+        forever; nothing ever reads it again. Sweeping here reclaims that space.
+
+        Only directories carrying an owner marker written by this module are
+        candidates:
+
+        * a directory without one (the persistent ``{prefix}_resume`` dir, or
+          leftovers from an older AutoRound) cannot be *proven* stale;
+        * a directory owned by another host is skipped as well, because a pid
+          only means something on the machine that allocated it and
+          ``AR_WORK_SPACE`` may live on shared storage.
+
+        Every manager sweeps every prefix, not just its own: ``offload/`` is
+        shared by the ``compressor`` and ``autoscheme`` offloaders, so a crash
+        in one would otherwise leak a directory the other never touches.
+
+        Known limitation: if the dead owner's pid is later reused by an
+        unrelated process, its directory reads as alive and is kept. That is
+        the safe direction to fail in (see :meth:`_pid_alive`); the space is
+        reclaimed by hand, or by whichever run eventually observes the pid
+        gone.
+        """
+        try:
+            entries = os.listdir(base_dir)
+        except OSError:
+            return  # base dir vanished between makedirs() and here
+        host = _hostname_tag()
+        for entry in sorted(entries):
+            full = os.path.join(base_dir, entry)
+            owner = self._read_owner_marker(full)
+            if owner is None or owner.get("host") != host:
+                continue
+            pid = owner.get("pid")
+            if not isinstance(pid, int) or pid <= 0:
+                continue
+            if self._pid_alive(pid):
+                continue
+            try:
+                shutil.rmtree(full)
+            except Exception as e:
+                logger.warning(f"OffloadManager ({self._prefix}): could not remove stale dir {full}: {e}")
+                continue
+            logger.info(f"OffloadManager ({self._prefix}): removed stale temp dir {full} (dead pid {pid})")
+
     # ------------------------------------------------------------------
     # Internal: clearing
     # ------------------------------------------------------------------
@@ -1004,8 +1361,10 @@ class OffloadManager:
         restorable = self._get_restorable_params(block_name) if block_name else None
         for name, submodule in module.named_modules():
             if restorable is not None:
-                # Build the set of param basenames that are restorable for this submodule
-                sub_prefix = (name + ".") if name else ""
+                # Wrapped layers expose their original Linear as ``<name>.orig_layer``,
+                # while checkpoint keys use ``<name>.weight`` without ``.orig_layer``.
+                clean_name = ".".join(part for part in name.split(".") if part != "orig_layer") if name else ""
+                sub_prefix = (clean_name + ".") if clean_name else ""
                 sub_restorable = {
                     k[len(sub_prefix) :]
                     for k in restorable

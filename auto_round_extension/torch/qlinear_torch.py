@@ -75,7 +75,7 @@ class GenericBitPackingMixin:
             intweight = torch.round(W.to(device) / repeat_scales[:, : W.shape[1]] + repeat_zeros[:, : W.shape[1]])
         else:
             intweight = torch.round(W.to(device) / repeat_scales[:, : W.shape[1]] + zeros)
-        return intweight.to(torch.int32)
+        return intweight.clamp_(0, self.maxq).to(torch.int32)
 
     def pack_generic_bits(self, linear, scales, zeros, g_idx=None, device=None, zp_offset=0):
         """Pack 5/6/7-bit weights using the generic little-endian bit-stream layout.
@@ -101,11 +101,16 @@ class GenericBitPackingMixin:
         num_zero_words = scales_t.shape[1] * self.bits // 32
         if isinstance(zeros, torch.Tensor):
             zeros = zeros.t().contiguous().to(device).to(torch.int32) + zp_offset
+            if zp_offset < 0:
+                zeros.clamp_(0, self.maxq)
             self.qzeros = pack_bitstream(zeros, self.bits, dim=1).to("cpu")
         else:
-            self.qzeros = pack_scalar_zero(
-                int(zeros) + zp_offset, self.bits, num_zero_words, (scales_t.shape[0], num_zero_words)
-            ).to("cpu")
+            zero = int(zeros) + zp_offset
+            if zp_offset < 0:
+                zero = min(max(zero, 0), self.maxq)
+            self.qzeros = pack_scalar_zero(zero, self.bits, num_zero_words, (scales_t.shape[0], num_zero_words)).to(
+                "cpu"
+            )
 
 
 class QuantLinear(GenericBitPackingMixin, nn.Module):
@@ -432,13 +437,13 @@ class QuantLinear(GenericBitPackingMixin, nn.Module):
             weight = weight.reshape(weight.shape[0] * weight.shape[1], weight.shape[2])
         if hasattr(self, "g_idx"):
             num_itr = self.g_idx.shape[0] // self.infeatures
-            num_dim = self.g_idx.shape[0] // num_itr
+            num_dim = self.outfeatures // num_itr
             weights = []
             for i in range(num_itr):
                 scale_i = self.scales[:, i * num_dim : (i + 1) * num_dim]
                 weight_i = weight[:, i * num_dim : (i + 1) * num_dim]
                 zeros_i = zeros[:, i * num_dim : (i + 1) * num_dim]
-                g_idx_i = self.g_idx[i * num_dim : (i + 1) * num_dim]
+                g_idx_i = self.g_idx[i * self.infeatures : (i + 1) * self.infeatures]
                 weights.append(scale_i[g_idx_i.long()] * (weight_i - zeros_i[g_idx_i.long()]))
             weights = torch.cat(weights, dim=1)
         else:

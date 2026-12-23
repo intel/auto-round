@@ -61,13 +61,37 @@ class AutoGPTQFormat(OutputFormat):
     # AutoGPTQ/GPTQModel kernels cannot read -- so restrict them to ``auto_round:*``.
     EXTENDED_BITS = (5, 6, 7)
 
-    def check_and_reset_format(self, scheme: QuantizationScheme, ctx):
-        if scheme.bits in self.EXTENDED_BITS and not self.output_format.startswith("auto_round"):
+    @classmethod
+    def validate_supported_config(
+        cls,
+        config: dict | QuantizationScheme,
+        *,
+        output_format: str = "auto_gptq",
+        layer_name: str | None = None,
+    ) -> None:
+        """Fail fast on ``auto_gptq`` bit/asym combinations that lack loadable kernel support."""
+        if output_format.startswith("auto_round"):
+            return
+        bits = config.get("bits")
+        if bits is None or bits >= 16:
+            return
+        if bits in cls.EXTENDED_BITS:
             raise ValueError(
-                f"{self.output_format} format does not support bits={scheme.bits}. "
-                f"{self.EXTENDED_BITS} bit packing is only defined for the `auto_round` format family, "
+                f"{output_format} format does not support bits={bits}. "
+                f"{cls.EXTENDED_BITS} bit packing is only defined for the `auto_round` format family, "
                 "please export to `auto_round` or `auto_round:auto_gptq`."
             )
+        sym = config.get("sym", True)
+        if not sym and bits != 4:
+            target_desc = f"layer '{layer_name}' with " if layer_name else ""
+            raise ValueError(
+                f"{output_format} format does not support asymmetric quantization for "
+                f"{target_desc}bits={bits} (only 4-bit asymmetric is supported). "
+                "Please use `auto_round` format instead."
+            )
+
+    def check_and_reset_format(self, scheme: QuantizationScheme, ctx):
+        self.validate_supported_config(scheme, output_format=self.output_format)
         if scheme.bits in self.EXTENDED_BITS:
             logger.warning_once(
                 "bits=%d is not supported by vLLM's GPTQ/GPTQ-Marlin kernels (4/8-bit only). vLLM (>=0.30) loads "

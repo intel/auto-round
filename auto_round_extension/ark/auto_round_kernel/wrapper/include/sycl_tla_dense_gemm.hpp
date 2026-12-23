@@ -191,8 +191,6 @@ template <bool HasBias, int TileM, int TileN, class SGLayout, class ATensor, cla
           typename TB, typename BiasElement, char layoutA, char layoutB>
 void gemm_cute_store_tile(sycl::queue* q, ATensor const& A, BTensor const& B, CTensor& C,
                           const BiasElement* bias_ptr) {
-  compat::set_default_queue(*q);
-
   auto C_accum = make_tensor(make_gmem_ptr(static_cast<float*>(nullptr)), C.shape(), C.stride());
   auto mma = choose_tiled_mma_tile<TileM, TileN, SGLayout>(A, B, C_accum);
 

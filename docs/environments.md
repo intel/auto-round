@@ -242,6 +242,27 @@ export AR_AUTO_SCHEME_NSAMPLES=1  # set 1 for quick execution
 export AR_AUTO_SCHEME_BATCH_SIZE=1
 ```
 
+### AR_AUTO_SCHEME_LOSS
+- **Description**: Selects the calibration objective used to score AutoScheme candidates. KL objectives use the unquantized model output as the teacher distribution. When at least two candidate schemes need scoring, teacher outputs are cached under `AR_WORK_SPACE` and shared across schemes (including parallel workers) so each batch's teacher forward runs once; the estimated disk usage is logged, and the cache is removed right after scoring. Full logits for `reverse_kl` take about `nsamples × seqlen × vocab_size × dtype_bytes` (e.g. 16 × 256 × 152k × 2 B ≈ 1.25 GB in BF16); `topk_kl` stores only top-K values and indices.
+- **Default**: `ce`
+- **Valid Values**: `ce`, `reverse_kl`, `topk_kl`
+- **Usage**: Set this to compare candidate schemes with reverse KL or teacher top-K KL instead of label cross-entropy.
+
+```bash
+export AR_AUTO_SCHEME_LOSS=reverse_kl
+```
+
+### AR_AUTO_SCHEME_TOPK
+- **Description**: Number of teacher-logit entries retained per token for the `topk_kl` AutoScheme objective. Teacher and student distributions are renormalized over the teacher's top-K indices.
+- **Default**: `128`
+- **Valid Values**: Any positive integer; values larger than the vocabulary size use the full vocabulary.
+- **Usage**: Set this when `AR_AUTO_SCHEME_LOSS=topk_kl`.
+
+```bash
+export AR_AUTO_SCHEME_LOSS=topk_kl
+export AR_AUTO_SCHEME_TOPK=128
+```
+
 ### AR_AUTO_SCHEME_SEQLEN
 - **Description**: Controls the default calibration sequence length used by AutoScheme scoring when `AutoScheme.seqlen` is not explicitly set.
 - **Default**: unset → built-in heuristic applies (128 for MoE models, 256 otherwise)
@@ -333,7 +354,7 @@ AR_DISABLE_BATCHED_SEARCH=1 python -m auto_round --model ... --device_map 0,1,2,
 ```
 
 ### AR_PERF_COUNTERS
-- **Description**: Emits one per-block `[perf] tune phases` INFO line with the wall time of each tuning phase (wrap / prepare / loop / tail) and, inside the loop, the sampler draw, best-params snapshots, gradient sync + optimizer step, rest, and the serial forward+loss+backward time. Intended for performance attribution of large multi-device quantization runs; adds negligible overhead.
+- **Description**: Emits one per-block `[perf] tune phases` INFO line with the wall time of each tuning phase (wrap / prepare / loop / tail) and, inside the loop, the sampler draw, best-params snapshots, gradient sync + optimizer step, rest, and the serial forward+loss+backward time. Also one per-block `[perf] pipeline phases` line (preprocessor calibration forward, pre-quantize transforms, reference and quantized-input collection, tuning, quantized-output cascade) and, with AWQ, a per-block `[perf] awq searches` line (grid and clip search walls, how many ran sharded under `--data_parallel`) and one `[perf] awq grid split` line per grid search (reference replay, candidate QDQ, candidate replay; sharded searches add the replica build and call staging). Intended for performance attribution of large multi-device quantization runs; adds negligible overhead.
 - **Default**: `0` (disabled)
 - **Valid Values**: `0` / `1`
 - **Usage**: Set during benchmarking runs to attribute block time to wrap searches vs the tuning loop.

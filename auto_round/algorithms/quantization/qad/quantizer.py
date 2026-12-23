@@ -885,6 +885,7 @@ class QADQuantizer(SignRoundQuantizer):
         grad_accum = max(1, self.gradient_accumulate_steps)
         global_bs = min(nsamples, batch_size * grad_accum)
         sampler = IndexSampler(nsamples, global_bs)
+        valid_tokens = [int((self._as_batch_ids(ids, "cpu")[:, 1:] != -100).sum().item()) for ids in token_ids]
         best_loss = float("inf")
         best_iter = -1
         best_params: dict = {}
@@ -904,6 +905,7 @@ class QADQuantizer(SignRoundQuantizer):
             run.prepare_training(self)
             for it in pbar:
                 global_indices = run.next_batch(sampler)
+                total_valid_tokens = max(1, sum(valid_tokens[i] for i in global_indices))
                 if self._qad_use_teacher:
                     self._teacher_cache.prefetch(global_indices)
                 optimizer.zero_grad()
@@ -919,6 +921,8 @@ class QADQuantizer(SignRoundQuantizer):
                     model_inputs = self._load_model_batch(idx, token_ids, device)
                     logits = self._forward_logits(model, model_inputs, vocab_size, run)
                     loss = self._qad_loss(logits, t_index, t_prob, batch_ids)
+                    # Each microbatch loss is averaged over its valid next-token labels.
+                    loss = loss * (sum(valid_tokens[i] for i in idx) / total_valid_tokens)
                     self._scale_loss_and_backward(scaler, loss)
                     total_loss += loss.item()
                     # Drop the large per-microbatch logits/graph before the next

@@ -81,7 +81,7 @@ class _LegacyAliasAction(argparse.Action):
 
 def _parse_group_size(s: str):
     """Parse group_size: a plain int, or comma-separated ints for block-wise fp8."""
-    if s.lstrip("-").isdigit():
+    if "," not in s:
         return int(s)
     return tuple(int(x.strip()) for x in s.split(","))
 

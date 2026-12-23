@@ -1689,6 +1689,8 @@ def get_expert_linear_names(module: torch.nn.Module) -> list[str]:
             "Qwen3VLMoeTextSparseMoeBlock",
             "Qwen3OmniMoeThinkerTextSparseMoeBlock",
             "Qwen3OmniMoeTalkerTextSparseMoeBlock",
+            "SequentialGPTOSSMoE",
+            "GptOssMLP",
         ],
     ):
         return ["gate_proj", "down_proj", "up_proj"]
@@ -1730,6 +1732,8 @@ def get_expert_input_proj_names(module: torch.nn.Module) -> list[str]:
             "DeepseekMoE",
             "DeepseekV2MoE",
             "DeepseekV3MoE",
+            "SequentialGPTOSSMoE",
+            "GptOssMLP",
         ],
     ):
         # gate_proj and up_proj are input projections, down_proj is output
@@ -2804,12 +2808,12 @@ def rename_weights_files(path: str, prefix="diffusion_pytorch_model"):
     total = len(files)
     if total == 1:
         new = f"{prefix}.safetensors"
-        os.rename(files[0], os.path.join(path, new))
+        os.replace(files[0], os.path.join(path, new))
         return
 
     for i, f in enumerate(files, 1):
         new = f"{prefix}-{i:05d}-of-{total:05d}.safetensors"
-        os.rename(f, os.path.join(path, new))
+        os.replace(f, os.path.join(path, new))
 
     # rename index.json
     idx = os.path.join(path, "model.safetensors.index.json")

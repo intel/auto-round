@@ -234,7 +234,7 @@ def _handle_special_model(model):
         from auto_round.special_model_handler.mimo_audio import _mimo_audio_forward
 
         model.forward = partial(_mimo_audio_forward, model)
-    if hasattr(model, "config") and (model_type == "gemma4"):
+    if hasattr(model, "config") and model_type in ("gemma4", "gemma4_text"):
         import transformers
         from packaging import version
 
@@ -252,7 +252,7 @@ def _handle_special_model(model):
             "This patch has only been validated with limited Transformers versions. "
             "Proceed with caution."
         )
-    if hasattr(model, "config") and model_type == "gemma4_unified":
+    if hasattr(model, "config") and model_type in ("gemma4_unified", "gemma4_unified_text"):
         from auto_round.special_model_handler.gemma4 import _attach_gemma4_unified_rotary_emb
 
         _attach_gemma4_unified_rotary_emb(model)
