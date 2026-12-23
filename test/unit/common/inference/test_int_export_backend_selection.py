@@ -118,8 +118,15 @@ def test_asym_checkpoint_names_the_missing_package(monkeypatch, device, packing_
 
 
 @pytest.mark.parametrize("device, group_size", [("xpu", 128), ("cuda", 16)])
-def test_checkpoint_without_a_usable_kernel_is_reported_as_unsupported(device, group_size):
+def test_checkpoint_without_a_usable_kernel_is_reported_as_unsupported(monkeypatch, device, group_size):
     """Nothing runs asym W4 GPTQ on XPU, and only AutoGPTQ takes group size 16 on CUDA, so suggest no package."""
+
+    def nothing_installed(requirement, *args, **kwargs):
+        raise ImportError(requirement)
+
+    # An installed AutoGPTQ would be selected for the CUDA case and nothing would raise.
+    monkeypatch.setattr(backend_module, "require_version", nothing_installed)
+    monkeypatch.setattr(BackendInfos["auto_round:fake"], "requirements", None)
     config = {"bits": 4, "group_size": group_size, "sym": False, "data_type": "int"}
 
     with pytest.raises(ValueError, match="not supported for loading"):
