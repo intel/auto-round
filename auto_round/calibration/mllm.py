@@ -76,6 +76,11 @@ class MLLMCalibrator(LLMCalibrator):
         if template_name is None:
             template_name = "default"
 
+        from auto_round.compressors.mllm.dataset import MLLM_DATASET
+        from auto_round.utils.dataset_utils import strip_dataset_spec_whitespace
+
+        # Preserve whitespace inside dataset options such as separators and prompts.
+        dataset = strip_dataset_spec_whitespace(self.dataset) if isinstance(self.dataset, str) else self.dataset
         template_obj = get_template(
             template_name,
             model=self.model,
@@ -83,17 +88,28 @@ class MLLMCalibrator(LLMCalibrator):
             processor=self.processor,
             image_processor=image_processor,
             quiet=not self.quant_nontext_module,
+            skip_missing_processor=True,
         )
+        if template_obj is None:
+            model_type = resolve_model_type(self.model)
+            if self.quant_nontext_module:
+                raise ValueError("quant_nontext_module=True requires a loaded multimodal processor.")
+            if template_name in NOT_SUPPORT_ONLY_TEXT_MODELS or model_type in NOT_SUPPORT_ONLY_TEXT_MODELS:
+                raise ValueError(
+                    f"Model type {model_type or template_name!r} does not support text-only calibration "
+                    "and requires a loaded multimodal processor."
+                )
+            if isinstance(dataset, str) and dataset in MLLM_DATASET:
+                raise ValueError(f"Calibration dataset {dataset!r} requires a loaded multimodal processor.")
+            if dataset is None:
+                from auto_round.calib_dataset import get_default_calibration_dataset
 
-        logger.info(f"Using MLLM template: {template_name}")
-
-        from auto_round.utils.dataset_utils import strip_dataset_spec_whitespace
-
-        # Strip only cosmetic whitespace; spaces inside option values
-        # (e.g. separator / template / system_prompt) are preserved.
-        dataset = strip_dataset_spec_whitespace(self.dataset) if isinstance(self.dataset, str) else self.dataset
-        if dataset is None:
-            dataset = template_obj.default_dataset
+                dataset = get_default_calibration_dataset(tokenizer)
+            logger.info("No multimodal processor is available. Using text-only calibration.")
+        else:
+            logger.info(f"Using MLLM template: {template_name}")
+            if dataset is None:
+                dataset = template_obj.default_dataset
 
         if isinstance(dataset, str):
             dataset = strip_dataset_spec_whitespace(dataset)
@@ -107,15 +123,17 @@ class MLLMCalibrator(LLMCalibrator):
                     " switching to liuhaotian/llava_conv_58k"
                 )
                 dataset = "liuhaotian/llava_conv_58k"
-            elif dataset in CALIB_DATASETS and template_obj.model_type in NOT_SUPPORT_ONLY_TEXT_MODELS:
+            elif (
+                template_obj is not None
+                and dataset in CALIB_DATASETS
+                and template_obj.model_type in NOT_SUPPORT_ONLY_TEXT_MODELS
+            ):
                 logger.warning(
                     f"{getattr(self.model.config, 'model_type', template_obj.model_type)}"
                     f" does not support for {dataset},"
                     " will use liuhaotian/llava_conv_58k with default config as an alternative."
                 )
                 dataset = "liuhaotian/llava_conv_58k"
-            from auto_round.compressors.mllm.dataset import MLLM_DATASET
-
             if not self.quant_nontext_module and dataset not in MLLM_DATASET:
                 # A local text dataset (file/dir/HF
                 # text set) is valid calibration for a VLM whose non-text
@@ -167,6 +185,12 @@ class MLLMCalibrator(LLMCalibrator):
         for data in self.dataloader:
             if data is None:
                 continue
+
+            if template_obj is None and (isinstance(data, str) or (isinstance(data, dict) and "text" in data)):
+                raise ValueError(
+                    "Raw calibration records require a loaded multimodal processor. "
+                    "Use a text dataset name or supply tokenized batches."
+                )
 
             try:
                 if isinstance(data, str):
