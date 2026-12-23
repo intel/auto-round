@@ -100,7 +100,14 @@ class AutoGPTQFormat(OutputFormat):
                 "the AutoRound format(2/3/4/5/6/7/8 bits)."
             )
         if self.backend is None:
-            ctx.layer_config = _check_divisible_by_32(scheme, ctx.model, ctx.layer_config)
+            ctx.layer_config = _check_divisible_by_32(
+                scheme,
+                ctx.model,
+                ctx.layer_config,
+                is_mllm=getattr(ctx, "mllm", False),
+                quant_nontext_module=getattr(ctx, "quant_nontext_module", False),
+                quant_block_list=getattr(ctx, "quant_block_list", None),
+            )
         return super().check_and_reset_format(scheme, ctx)
 
     @classmethod

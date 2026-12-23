@@ -36,6 +36,7 @@ from auto_round.utils import (
     infer_bits_by_data_type,
     to_standard_regex,
 )
+from auto_round.utils.common import is_nontext_module_name
 from auto_round.utils.model import get_module
 
 
@@ -49,9 +50,14 @@ def apply_layer_config_special_cases(
     quant_lm_head,
     gguf_name,
     export_to_awq=False,
+    is_mllm=False,
+    quant_nontext_module=False,
 ) -> tuple[dict, bool, str | None, bool]:
     """Apply lm-head, shape-divisibility, and block-membership layer rules."""
     from auto_round.utils.model import get_lm_head_name
+
+    skip_nontext = is_mllm and not quant_nontext_module
+    layers_in_block = set(get_layer_names_in_block(model, supported_types, quant_block_list, inner_supported_types))
 
     lm_head_name = get_lm_head_name(model)
     tie_word_embeddings = bool(getattr(getattr(model, "config", None), "tie_word_embeddings", False))
@@ -70,6 +76,8 @@ def apply_layer_config_special_cases(
     if default_dict["data_type"] == "int" and default_dict["act_bits"] >= 16 and not gguf_name:
         for n, m in model.named_modules():
             if type(m) in supported_types or m.__class__.__name__ in inner_supported_types:
+                if skip_nontext and n not in layers_in_block and is_nontext_module_name(n):
+                    continue
                 if m.weight.shape[0] % 32 or m.weight.shape[1] % 32:
                     layer_config.setdefault(n, copy.deepcopy(default_dict))
                     layer_config[n].update({"bits": 16, "data_type": "fp", "fixed_by_user": True})
@@ -86,6 +94,8 @@ def apply_layer_config_special_cases(
         skipped_layers = []
         for n, m in model.named_modules():
             if type(m) in supported_types or m.__class__.__name__ in inner_supported_types:
+                if skip_nontext and n not in layers_in_block and is_nontext_module_name(n):
+                    continue
                 if m.weight.shape[1] % default_dict["group_size"]:
                     layer_config.setdefault(n, copy.deepcopy(default_dict))
                     layer_config[n].update(
@@ -99,11 +109,23 @@ def apply_layer_config_special_cases(
                 f"{compressed_skipped_layers}"
             )
 
-    for name in get_layer_names_in_block(model, supported_types, quant_block_list, inner_supported_types):
+    for name in layers_in_block:
         if name not in layer_config:
             layer_config[name] = copy.deepcopy(default_dict)
             layer_config[name]["fixed_by_user"] = False
         layer_config[name]["in_blocks"] = True
+
+    if skip_nontext and not gguf_name:
+        dropped_nontext = []
+        for name in list(layer_config.keys()):
+            if name not in layers_in_block and is_nontext_module_name(name) and check_to_quantized(layer_config[name]):
+                layer_config.pop(name, None)
+                dropped_nontext.append(name)
+        if dropped_nontext:
+            logger.warning_once(
+                "Skipping quantization for non-text layers while quant_nontext_module=False "
+                f"(set quant_nontext_module=True to quantize them): {compress_layer_names(dropped_nontext)}"
+            )
 
     has_qlayer_outside_block = False
     for cfg in layer_config.values():
@@ -319,7 +341,17 @@ def _resolve_layer_config_presets(
 
 
 def _traverse_and_expand_layer_config(
-    layer_config, model, supported_types, inner_supported_types, ignore_layer_patterns, scheme_keys, gguf_name
+    layer_config,
+    model,
+    supported_types,
+    inner_supported_types,
+    ignore_layer_patterns,
+    scheme_keys,
+    gguf_name,
+    *,
+    is_mllm: bool = False,
+    quant_nontext_module: bool = False,
+    quant_block_list=None,
 ) -> tuple[dict, dict, list[str], tuple]:
     """Steps 5-6 of layer-config resolution: supported-module collection (incl. the
     GGUF embedding-type-detection branch) and regex-config expansion."""
@@ -353,6 +385,13 @@ def _traverse_and_expand_layer_config(
     # Also include layer names from safetensor files not loaded into the model
     # (e.g. MTP layers that transformers does not instantiate).
     safetensor_only_names = _get_safetensor_layer_names_not_in_model(model, all_module_names)
+
+    skip_nontext = is_mllm and not quant_nontext_module and not gguf_name
+    layers_in_block = (
+        set(get_layer_names_in_block(model, supported_types, quant_block_list, inner_supported_types))
+        if skip_nontext and quant_block_list
+        else set()
+    )
 
     # 6. expand regex configs; exact layer names always take precedence over patterns.
     regex_config = {}
@@ -389,6 +428,13 @@ def _traverse_and_expand_layer_config(
         regex_config[name] = val  # keep regex config
         for match in matched:
             if match not in exact_names:
+                if (
+                    skip_nontext
+                    and match not in layers_in_block
+                    and is_nontext_module_name(match)
+                    and check_to_quantized(val)
+                ):
+                    continue
                 layer_config[match] = val
 
     return layer_config, regex_config, embedding_layer_names, supported_types
@@ -449,6 +495,7 @@ def resolve_layer_config(
     quant_lm_head: bool = False,
     enable_gguf_official_mixed: bool = True,
     is_mllm: bool = False,
+    quant_nontext_module: bool = False,
     fill_default_value: bool = True,
     format: str | None = None,
 ) -> LayerConfig:
@@ -482,6 +529,9 @@ def resolve_layer_config(
         ignore_patterns,
         scheme_keys,
         gguf_name,
+        is_mllm=is_mllm,
+        quant_nontext_module=quant_nontext_module,
+        quant_block_list=quant_block_list,
     )
     resolved, has_outside, lm_head_name, tied = apply_layer_config_special_cases(
         resolved,
@@ -493,6 +543,8 @@ def resolve_layer_config(
         quant_lm_head,
         gguf_name,
         export_to_awq="awq" in (format or ""),
+        is_mllm=is_mllm,
+        quant_nontext_module=quant_nontext_module,
     )
     if gguf_name:
         from auto_round.export.formats.gguf.format import apply_gguf_layer_defaults
