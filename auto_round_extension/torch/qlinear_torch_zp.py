@@ -30,6 +30,41 @@ from auto_round_extension.torch.qlinear_torch import (
 
 logger = getLogger(__name__)
 
+_SHIFTS_3BIT = (
+    0,
+    3,
+    6,
+    9,
+    12,
+    15,
+    18,
+    21,
+    24,
+    27,
+    30,
+    1,
+    4,
+    7,
+    10,
+    13,
+    16,
+    19,
+    22,
+    25,
+    28,
+    31,
+    2,
+    5,
+    8,
+    11,
+    14,
+    17,
+    20,
+    23,
+    26,
+    29,
+)
+
 
 class QuantLinear(GenericBitPackingMixin, nn.Module):
     """
@@ -110,6 +145,76 @@ class QuantLinear(GenericBitPackingMixin, nn.Module):
     def post_init(self):
         pass
 
+    def _to_intweight(self, linear, scales, zeros, device):
+        """Quantize ``linear.weight`` onto the clamped ``[0, maxq]`` int32 grid."""
+        W = linear.weight.data.to(device)
+        if type(linear) == nn.Conv2d:
+            W = W.flatten(1)
+        if type(linear) == transformers.pytorch_utils.Conv1D:
+            W = W.t()
+
+        # clamp into [0, maxq]: the searched (scale, zp) grid may leave
+        # round(W/s + zp) outside the level range (the search evaluates
+        # the clamped loss); an unclamped value shifts bits into the
+        # neighboring packed nibble and silently corrupts it.
+        if W.shape[1] % self.group_size == 0:
+            n_groups = W.shape[1] // self.group_size
+            W_grouped = W.reshape(W.shape[0], n_groups, self.group_size)
+            scales_g = scales.to(device)[:, :n_groups].unsqueeze(-1)
+            intweight = W_grouped / scales_g
+            if isinstance(zeros, torch.Tensor):
+                zeros_g = zeros.to(device)[:, :n_groups].unsqueeze(-1)
+                if torch.result_type(intweight, zeros_g) == intweight.dtype:
+                    intweight.add_(zeros_g)
+                else:
+                    intweight = intweight + zeros_g
+            else:
+                if torch.result_type(intweight, zeros) == intweight.dtype:
+                    intweight.add_(zeros)
+                else:
+                    intweight = intweight + zeros
+            return intweight.round_().clamp_(0, self.maxq).to(torch.int32).reshape(W.shape)
+
+        repeat_scales = scales.to(device).repeat_interleave(self.group_size, 1)[:, : W.shape[1]]
+        intweight = W / repeat_scales
+        del repeat_scales
+        if isinstance(zeros, torch.Tensor):
+            repeat_zeros = zeros.to(device).repeat_interleave(self.group_size, 1)[:, : W.shape[1]]
+            if torch.result_type(intweight, repeat_zeros) == intweight.dtype:
+                intweight.add_(repeat_zeros)
+            else:
+                intweight = intweight + repeat_zeros
+            del repeat_zeros
+        else:
+            if torch.result_type(intweight, zeros) == intweight.dtype:
+                intweight.add_(zeros)
+            else:
+                intweight = intweight + zeros
+        return intweight.round_().clamp_(0, self.maxq).to(torch.int32)
+
+    def _pack_248_bits_tensor(self, values: torch.Tensor) -> torch.Tensor:
+        """Pack a 2D int32 tensor of 2/4/8-bit values along dim=1 (mutates ``values``)."""
+        pack_factor = 32 // self.bits
+        num_words = values.shape[1] // 32 * self.bits
+        blocks = values[:, : num_words * pack_factor].reshape(values.shape[0], num_words, pack_factor)
+        shifts = torch.arange(0, 32, self.bits, device=blocks.device, dtype=torch.int32)
+        blocks.bitwise_left_shift_(shifts)
+        return blocks.sum(dim=-1, dtype=torch.int32)
+
+    @staticmethod
+    def _pack_3bits_tensor(values: torch.Tensor) -> torch.Tensor:
+        """Pack a 2D int32 tensor of 3-bit values along dim=1 (mutates ``values``)."""
+        num_blocks = values.shape[1] // 32
+        blocks = values[:, : num_blocks * 32].reshape(values.shape[0], num_blocks, 32)
+        carry1 = (blocks[:, :, 10] >> 2) & 1
+        carry2 = (blocks[:, :, 21] >> 1) & 0x3
+        shifts = torch.tensor(_SHIFTS_3BIT, dtype=torch.int32, device=blocks.device)
+        blocks.bitwise_left_shift_(shifts)
+        w0 = blocks[:, :, :11].sum(dim=-1, dtype=torch.int32)
+        w1 = blocks[:, :, 11:22].sum(dim=-1, dtype=torch.int32).bitwise_or_(carry1)
+        w2 = blocks[:, :, 22:].sum(dim=-1, dtype=torch.int32).bitwise_or_(carry2)
+        return torch.stack((w0, w1, w2), dim=-1).reshape(values.shape[0], num_blocks * 3)
+
     # @torch.compile()
     def pack_248_bits(self, linear, scales, zeros, g_idx=None, device=None):
         device = get_packing_device(device)
@@ -118,36 +223,9 @@ class QuantLinear(GenericBitPackingMixin, nn.Module):
             self.bias = linear.bias.clone().half()
         self.scales = scales_t.clone().to(self.scales.dtype)
 
-        W = linear.weight.data.to(device).clone()
-        if type(linear) == nn.Conv2d:
-            W = W.flatten(1)
-        if type(linear) == transformers.pytorch_utils.Conv1D:
-            W = W.t()
-
-        repeat_scales = scales.to(device).repeat_interleave(self.group_size, 1)
-        if isinstance(zeros, torch.Tensor):
-            repeat_zeros = zeros.to(device).repeat_interleave(self.group_size, 1)
-            # clamp into [0, maxq]: the searched (scale, zp) grid may leave
-            # round(W/s + zp) outside the level range (the search evaluates
-            # the clamped loss); an unclamped value shifts bits into the
-            # neighboring packed nibble and silently corrupts it.
-            intweight = torch.round(W.to(device) / repeat_scales[:, : W.shape[1]] + repeat_zeros[:, : W.shape[1]])
-            intweight = intweight.clamp_(0, self.maxq).to(torch.int32)
-        else:
-            repeat_zeros = zeros
-            intweight = torch.round(W.to(device) / repeat_scales[:, : W.shape[1]] + repeat_zeros)
-            intweight = intweight.clamp_(0, self.maxq).to(torch.int32)
-
-        del repeat_scales
-
-        intweight = intweight.reshape(-1, intweight.shape[1] // 32 * self.bits, 32 // self.bits)
-        order_map = torch.arange(0, 32 // self.bits, device=device) * self.bits
-        intweight = intweight.to(torch.int32)
-        intweight = intweight << order_map
-        intweight = torch.sum(intweight, dim=-1)
-
-        intweight = intweight.t().contiguous().to(torch.int32)
-        self.qweight = intweight.to("cpu")
+        intweight = self._to_intweight(linear, scales, zeros, device)
+        self.qweight = self._pack_248_bits_tensor(intweight).t().contiguous().to("cpu")
+        del intweight
 
         if isinstance(zeros, torch.Tensor):
             zeros = zeros.t().contiguous().to(device)
@@ -155,19 +233,8 @@ class QuantLinear(GenericBitPackingMixin, nn.Module):
             # into a negative word and corrupts every nibble sharing it.
             # Clamp the stored value so only that one zero-point degrades
             # (decodes as +1) instead of the whole packed word.
-            zeros = (zeros - 1).clamp_(0, self.maxq)
-            # zeros = zeros.numpy().astype(np.uint32)
-            qzeros = torch.zeros((zeros.shape[0], zeros.shape[1] // 32 * self.bits), device=device, dtype=torch.int32)
-            i = 0
-            col = 0
-            shifts = torch.arange(0, (32 // self.bits), device=zeros.device) * self.bits
-            while col < qzeros.shape[1]:
-                packed_zeros = (zeros[:, i : i + (32 // self.bits)]).clone().to(dtype=torch.int32)
-                shifted = packed_zeros << shifts
-                qzeros[:, col] |= shifted.sum(dim=-1)
-                i += 32 // self.bits
-                col += 1
-            self.qzeros = qzeros.cpu()
+            zeros = (zeros - 1).clamp_(0, self.maxq).to(torch.int32)
+            self.qzeros = self._pack_248_bits_tensor(zeros).cpu()
         else:
             # classic (zp-1) packing cannot represent zp=0 (see the tensor
             # branch above): clamp the scalar the same way so a zp of 0
@@ -189,94 +256,15 @@ class QuantLinear(GenericBitPackingMixin, nn.Module):
             self.bias = linear.bias.clone().half()
         self.scales = scales_t.clone().to(self.scales.dtype)
 
-        W = linear.weight.data.to(device).clone()
-        if type(linear) == nn.Conv2d:
-            W = W.flatten(1)
-        if type(linear) == transformers.pytorch_utils.Conv1D:
-            W = W.t()
-
-        repeat_scales = scales.to(device).repeat_interleave(self.group_size, 1)
-        if isinstance(zeros, torch.Tensor):
-            repeat_zeros = zeros.to(device).repeat_interleave(self.group_size, 1)
-            # clamp into [0, maxq] -- see pack_248_bits for why unclamped
-            # levels corrupt the neighboring packed nibble
-            intweight = torch.round(W.to(device) / repeat_scales[:, : W.shape[1]] + repeat_zeros[:, : W.shape[1]])
-            intweight = intweight.clamp_(0, self.maxq).to(torch.int32)
-        else:
-            repeat_zeros = zeros
-            intweight = torch.round(W.to(device) / repeat_scales[:, : W.shape[1]] + repeat_zeros)
-            intweight = intweight.clamp_(0, self.maxq).to(torch.int32)
-
-        del repeat_scales
-
-        intweight = intweight.t().contiguous().to(torch.int32)
-        i = 0
-        row = 0
-        qweight = torch.zeros(
-            (intweight.shape[0] // 32 * self.bits, intweight.shape[1]), dtype=torch.int32, device=device
-        )
-        while row < qweight.shape[0]:
-            packed_weight = (intweight[i : i + 10]).to(dtype=torch.int32).t()
-            shifts = torch.arange(0, 10).to(device) * self.bits
-            shifted = packed_weight << shifts
-            qweight[row] |= shifted.sum(dim=-1)
-            i += 10
-            qweight[row] |= intweight[i] << 30
-            row += 1
-            qweight[row] |= (intweight[i] >> 2) & 1
-            i += 1
-            packed_weight = (intweight[i : i + 10]).to(dtype=torch.int32).t()
-            shifts = torch.arange(0, 10).to(device) * self.bits + 1
-            shifted = packed_weight << shifts
-            qweight[row] |= shifted.sum(dim=-1)
-            i += 10
-            qweight[row] |= intweight[i] << 31
-            row += 1
-            qweight[row] |= (intweight[i] >> 1) & 0x3
-            i += 1
-            packed_weight = (intweight[i : i + 10]).to(dtype=torch.int32).t()
-            shifts = torch.arange(0, 10).to(device) * self.bits + 2
-            shifted = packed_weight << shifts
-            qweight[row] |= shifted.sum(dim=-1)
-
-            i += 10
-            row += 1
-
-        self.qweight = qweight.cpu()
+        intweight = self._to_intweight(linear, scales, zeros, device)
+        self.qweight = self._pack_3bits_tensor(intweight).t().contiguous().to("cpu")
+        del intweight
 
         if isinstance(zeros, torch.Tensor):
             zeros = zeros.t().contiguous().to(torch.int32).to(device)
             # classic (zp-1) packing cannot represent zp=0 (see pack_248_bits)
             zeros = (zeros - 1).clamp_(0, self.maxq)
-            qzeros = torch.zeros((zeros.shape[0], zeros.shape[1] // 32 * self.bits), device=device, dtype=torch.int32)
-            i = 0
-            col = 0
-            while col < qzeros.shape[1]:
-                packed_zeros = torch.tensor(zeros[:, i : i + 10]).to(dtype=torch.int32)
-                shifts = torch.arange(0, 10).to(device) * self.bits
-                shifted = packed_zeros << shifts
-                qzeros[:, col] = shifted.sum(dim=-1)
-                i += 10
-                qzeros[:, col] |= zeros[:, i] << 30
-                col += 1
-                qzeros[:, col] |= (zeros[:, i] >> 2) & 1
-                i += 1
-                packed_zeros = torch.tensor(zeros[:, i : i + 10]).to(dtype=torch.int32)
-                shifts = torch.arange(0, 10).to(device) * self.bits + 1
-                shifted = packed_zeros << shifts
-                qzeros[:, col] |= shifted.sum(dim=-1)
-                i += 10
-                qzeros[:, col] |= zeros[:, i] << 31
-                col += 1
-                qzeros[:, col] |= (zeros[:, i] >> 1) & 0x3
-                i += 1
-                packed_zeros = torch.tensor(zeros[:, i : i + 10]).to(dtype=torch.int32)
-                shifts = torch.arange(0, 10).to(device) * self.bits + 2
-                shifted = packed_zeros << shifts
-                qzeros[:, col] |= shifted.sum(dim=-1)
-                i += 10
-                col += 1
-            self.qzeros = qzeros.cpu()
+            self.qzeros = self._pack_3bits_tensor(zeros).cpu()
         else:
             # classic (zp-1) packing cannot represent zp=0 (see pack_248_bits);
             # clamp both ends like the tensor branch so zp=0 degrades to a
