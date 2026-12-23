@@ -138,6 +138,8 @@ class HadamardRotation(BaseRotation, SerializerMixin):
             model, _hooks = _inplace_apply(
                 model,
                 group_size=group_size,
+                # "input" is the load path: the checkpoint already holds the rotated weights.
+                transform_weights=location != "input",
                 allow_online_rotation=cfg.allow_online_rotation,
                 rotation_matrix=cfg.hadamard_type,
                 fuse_online_to_weight=fuse_online_to_weight,
