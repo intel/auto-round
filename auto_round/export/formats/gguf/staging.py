@@ -21,7 +21,7 @@ import json
 import os
 import shutil
 import tempfile
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import torch
@@ -101,6 +101,7 @@ class GGUFStagingWriter:
         self._discovered = False
         self._resume_bound = False
         self._run_signature: str | None = None
+        self._created_at: str | None = None
         self._active_module: str | None = None
         model._gguf_staging_writer = self
 
@@ -164,6 +165,7 @@ class GGUFStagingWriter:
             if os.path.isdir(sdir):
                 shutil.rmtree(sdir, ignore_errors=True)
             self._staged_modules.clear()
+            self._created_at = None
             self._offloader = None
             self._ensure_offloader()
             return set()
@@ -184,6 +186,10 @@ class GGUFStagingWriter:
                 sdir,
             )
             return _reset_clean()
+
+        existing_created_at = data.get("created_at")
+        if isinstance(existing_created_at, str) and existing_created_at:
+            self._created_at = existing_created_at
 
         offloader = self._ensure_offloader()
         offloader._ensure_dir()
@@ -234,12 +240,14 @@ class GGUFStagingWriter:
         return set(self._staged_modules)
 
     def _persist_index(self) -> None:
+        if self._created_at is None:
+            self._created_at = datetime.now(UTC).isoformat()
         _atomic_write_json(
             self._index_path,
             {
                 "run_signature": self._run_signature,
                 "modules": sorted(self._staged_modules),
-                "created_at": datetime.now(UTC).isoformat(),
+                "created_at": self._created_at,
                 "pid": os.getpid(),
                 "model_id": getattr(self.model, "name_or_path", None),
                 "resumable": self._resume_bound,
@@ -247,18 +255,31 @@ class GGUFStagingWriter:
         )
 
     def has_resume_manifest(self) -> bool:
-        """Return True if AR_RESUME_DIR is set and contains at least one resume manifest."""
+        """Return True if AR_RESUME_DIR contains a resume manifest matching this run with completed blocks."""
         resume_dir = envs.AR_RESUME_DIR
-        if not resume_dir or not os.path.isdir(resume_dir):
+        if not resume_dir or not os.path.isdir(resume_dir) or not self._run_signature:
             return False
-        if os.path.isfile(os.path.join(resume_dir, _RESUME_MANIFEST_FILENAME)):
-            return True
+        valid_sigs = set(self._run_signature.split("|"))
+        manifest_paths: list[str] = []
+        root_manifest = os.path.join(resume_dir, _RESUME_MANIFEST_FILENAME)
+        if os.path.isfile(root_manifest):
+            manifest_paths.append(root_manifest)
         try:
             for entry in os.scandir(resume_dir):
-                if entry.is_dir() and os.path.isfile(os.path.join(entry.path, _RESUME_MANIFEST_FILENAME)):
-                    return True
+                if entry.is_dir():
+                    candidate = os.path.join(entry.path, _RESUME_MANIFEST_FILENAME)
+                    if os.path.isfile(candidate):
+                        manifest_paths.append(candidate)
         except OSError:
             return False
+        for mpath in manifest_paths:
+            try:
+                with open(mpath, encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                continue
+            if data.get("signature") in valid_sigs and bool(data.get("completed_blocks")):
+                return True
         return False
 
     def should_retain_on_failure(self) -> bool:
@@ -298,6 +319,8 @@ class GGUFStagingWriter:
 
     def check_disk_space_budget(self) -> None:
         """Fail fast before tuning starts if the output filesystem cannot hold staging + spool + final GGUF."""
+        if not self._resume_bound and not envs.AR_RESUME_DIR and os.path.isdir(self.staging_dir):
+            shutil.rmtree(self.staging_dir, ignore_errors=True)
         staging_bytes, gguf_bytes, required_bytes = self.estimate_required_disk_bytes()
         if required_bytes <= 0:
             return
@@ -405,8 +428,8 @@ class GGUFStagingWriter:
         offloader.reload(self.model, owner)
         mod = get_module(self.model, owner)
         if mod is not None:
-            real_params = [p for p in mod.parameters() if p is not None and p.device.type != "meta"]
-            if real_params and all(p.numel() == 0 for p in real_params):
+            params = [p for p in mod.parameters() if p is not None]
+            if params and (any(p.device.type == "meta" for p in params) or all(p.numel() == 0 for p in params)):
                 raise RuntimeError(f"GGUFStagingWriter: failed to materialize staged weights for '{owner}'.")
 
     def ensure_active_for_hf_names(self, hf_names: tuple[str, ...] | list[str]) -> None:
@@ -450,5 +473,6 @@ class GGUFStagingWriter:
         if sdir and os.path.isdir(sdir):
             shutil.rmtree(sdir, ignore_errors=True)
         self._staged_modules.clear()
+        self._created_at = None
         if getattr(self.model, "_gguf_staging_writer", None) is self:
             delattr(self.model, "_gguf_staging_writer")

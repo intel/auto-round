@@ -675,12 +675,15 @@ class TestGGUFPositiveGroup:
 def test_save_gguf_cleans_staging_and_truncated_file_on_failure_without_resume(tmp_path):
     export_module = import_module("auto_round.export.formats.gguf.writer")
     truncated = tmp_path / "broken-Q4_K_M.gguf"
-    truncated.write_bytes(b"partial-gguf-data")
+
+    def write_then_fail():
+        truncated.write_bytes(b"partial-gguf-data")
+        raise RuntimeError("writer failed")
 
     gguf_model = SimpleNamespace(
         model_arch=object(),
         fname_out=truncated,
-        write=MagicMock(side_effect=RuntimeError("writer failed")),
+        write=MagicMock(side_effect=write_then_fail),
     )
     export_module.gguf_model_instance_global = [gguf_model]
     staging = SimpleNamespace(cleanup=MagicMock(), should_retain_on_failure=MagicMock(return_value=False))
@@ -698,12 +701,15 @@ def test_save_gguf_cleans_staging_and_truncated_file_on_failure_without_resume(t
 def test_save_gguf_keeps_staging_but_removes_truncated_file_when_resumable(tmp_path):
     export_module = import_module("auto_round.export.formats.gguf.writer")
     truncated = tmp_path / "broken-Q4_K_M.gguf"
-    truncated.write_bytes(b"partial-gguf-data")
+
+    def write_then_fail():
+        truncated.write_bytes(b"partial-gguf-data")
+        raise RuntimeError("writer failed")
 
     gguf_model = SimpleNamespace(
         model_arch=object(),
         fname_out=truncated,
-        write=MagicMock(side_effect=RuntimeError("writer failed")),
+        write=MagicMock(side_effect=write_then_fail),
     )
     export_module.gguf_model_instance_global = [gguf_model]
     staging = SimpleNamespace(cleanup=MagicMock(), should_retain_on_failure=MagicMock(return_value=True))
@@ -716,6 +722,100 @@ def test_save_gguf_keeps_staging_but_removes_truncated_file_when_resumable(tmp_p
         assert not truncated.exists(), "truncated .gguf file must still be removed even when staging is retained"
     finally:
         export_module._clear_gguf_model_instances()
+
+
+def test_save_gguf_preserves_preexisting_untouched_gguf_on_failure(tmp_path):
+    export_module = import_module("auto_round.export.formats.gguf.writer")
+    existing = tmp_path / "valid-Q4_K_M.gguf"
+    existing.write_bytes(b"valid-previous-artifact")
+
+    gguf_model = SimpleNamespace(
+        model_arch=object(),
+        fname_out=existing,
+        write=MagicMock(side_effect=RuntimeError("failed before opening output")),
+    )
+    export_module.gguf_model_instance_global = [gguf_model]
+    staging = SimpleNamespace(cleanup=MagicMock(), should_retain_on_failure=MagicMock(return_value=False))
+    model = SimpleNamespace(_gguf_staging_writer=staging)
+
+    try:
+        with pytest.raises(RuntimeError, match="failed before opening output"):
+            export_module.save_quantized(str(tmp_path), model=model)
+        assert existing.is_file(), "pre-existing untouched .gguf artifact must not be deleted"
+        assert existing.read_bytes() == b"valid-previous-artifact"
+    finally:
+        export_module._clear_gguf_model_instances()
+
+
+def test_gguf_staging_reload_rejects_meta_parameters(tmp_path):
+    from auto_round.export.formats.gguf.staging import GGUFStagingWriter
+
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4, device="meta"))
+    writer = GGUFStagingWriter(model)
+    fake_file = tmp_path / "0.safetensors"
+    fake_file.write_bytes(b"not-a-valid-safetensors")
+    fake_offloader = SimpleNamespace(_saved={"0": {"save_path": str(fake_file)}}, reload=MagicMock())
+    writer._offloader = fake_offloader
+    writer._ensure_offloader = MagicMock(return_value=fake_offloader)
+
+    with pytest.raises(RuntimeError, match="failed to materialize staged weights"):
+        writer._reload_owner("0")
+
+
+def test_gguf_staging_has_resume_manifest_checks_signature_and_completed_blocks(monkeypatch, tmp_path):
+    import json
+
+    from auto_round.export.formats.gguf.staging import GGUFStagingWriter
+
+    resume_dir = tmp_path / "resume"
+    group_dir = resume_dir / "group_0"
+    group_dir.mkdir(parents=True)
+    manifest = group_dir / "resume_manifest.json"
+    monkeypatch.setenv("AR_RESUME_DIR", str(resume_dir))
+
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4))
+    writer = GGUFStagingWriter(model)
+    writer._resume_bound = True
+    writer._run_signature = "sig_current"
+
+    # Unrelated manifest signature must NOT retain staging.
+    manifest.write_text(json.dumps({"signature": "sig_other", "completed_blocks": ["0"]}), encoding="utf-8")
+    assert writer.should_retain_on_failure() is False
+
+    # Matching signature with zero completed blocks must NOT retain staging.
+    manifest.write_text(json.dumps({"signature": "sig_current", "completed_blocks": []}), encoding="utf-8")
+    assert writer.should_retain_on_failure() is False
+
+    # Matching signature with at least one completed block MUST retain staging.
+    manifest.write_text(json.dumps({"signature": "sig_current", "completed_blocks": ["0"]}), encoding="utf-8")
+    assert writer.should_retain_on_failure() is True
+
+
+def test_gguf_staging_preserves_created_at_and_cleans_stale_dir_before_budget_check(monkeypatch, tmp_path):
+    import json
+
+    from auto_round.export.formats.gguf.staging import GGUFStagingWriter
+
+    monkeypatch.delenv("AR_RESUME_DIR", raising=False)
+    staging_dir = tmp_path / "out" / ".gguf_staging"
+    staging_dir.mkdir(parents=True)
+    (staging_dir / "stale.safetensors").write_bytes(b"stale")
+
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4))
+    writer = GGUFStagingWriter(model)
+    monkeypatch.setattr(GGUFStagingWriter, "staging_dir", property(lambda self: str(staging_dir)))
+
+    writer.check_disk_space_budget()
+    assert not staging_dir.exists(), "stale non-resumable staging dir must be removed before budget check"
+
+    writer._staged_modules.add("0")
+    writer._persist_index()
+    first = json.loads(writer._index_path.read_text(encoding="utf-8"))["created_at"]
+
+    writer._staged_modules.add("1")
+    writer._persist_index()
+    second = json.loads(writer._index_path.read_text(encoding="utf-8"))["created_at"]
+    assert first == second, "created_at must remain stable across index updates"
 
 
 def test_save_gguf_cleans_staging_on_create_model_class_failure(monkeypatch, tmp_path):
