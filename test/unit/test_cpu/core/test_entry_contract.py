@@ -20,6 +20,25 @@ from auto_round.algorithms.config_resolver import _split_entry_kwargs
 from auto_round.compressors.builder import _resolve_rtn_config
 
 
+def test_fp8_block_export_format_policy(monkeypatch, caplog):
+    from types import SimpleNamespace
+
+    from auto_round.compressors.base import BaseOrchestrator
+
+    compressor = BaseOrchestrator.__new__(BaseOrchestrator)
+    compressor.formats = [SimpleNamespace(output_format="fp8"), SimpleNamespace(output_format="llm_compressor")]
+    monkeypatch.setattr("auto_round.compressors.base.scheme_to_preset_name", lambda _: "FP8_BLOCK")
+    monkeypatch.setattr("auto_round.envs.AR_ALLOW_W8_ASYM", True)
+
+    compressor._assert_export_format_supported()
+
+    compressor.formats = [SimpleNamespace(output_format="auto_round")]
+    with pytest.raises(ValueError, match="FP8_BLOCK only supports 'fp8' and 'llm_compressor'"):
+        compressor._assert_export_format_supported()
+
+    assert "Quantization aborted before starting" in caplog.text
+
+
 def test_alg_configs_annotation_covers_supported_inputs():
     from typing import get_type_hints
 

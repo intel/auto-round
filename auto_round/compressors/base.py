@@ -2284,6 +2284,17 @@ class BaseOrchestrator:
         if not formats:
             return
 
+        if scheme_to_preset_name(self.scheme_context) == "FP8_BLOCK":
+            allowed_formats = {"fp8", "llm_compressor"}
+            unsupported_formats = [fmt.output_format for fmt in formats if fmt.output_format not in allowed_formats]
+            if unsupported_formats:
+                error_message = (
+                    "FP8_BLOCK only supports 'fp8' and 'llm_compressor' export formats, "
+                    f"but got {', '.join(unsupported_formats)}."
+                )
+                logger.error("%s Quantization aborted before starting.", error_message)
+                raise ValueError(error_message)
+
         if not (envs.AR_ALLOW_W8_ASYM or format_allows_w8_asym(self._formats_policy_string())):
             if getattr(self, "data_type", None) == "int" and getattr(self, "bits", None) == 8:
                 if getattr(self, "sym", None) is False:
