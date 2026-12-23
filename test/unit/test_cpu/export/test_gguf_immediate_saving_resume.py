@@ -316,3 +316,159 @@ class TestGGUFImmediateSavingAndResume:
         tensors = _read_gguf_tensors(folder)
         for name in eager_q2k_reference_tensors:
             assert tensors[name] == eager_q2k_reference_tensors[name], f"Mismatch after export-crash resume on {name}"
+
+    def test_gguf_export_failure_without_resume_cleans_staging_and_truncated_gguf(
+        self, tiny_gguf_qwen2_dir, fixed_calib_loader, tmp_path
+    ):
+        import errno
+
+        out_dir = str(tmp_path / "out_export_fail")
+
+        def failing_write_tensors(self, *args, **kwargs):
+            if hasattr(self, "fout") and self.fout:
+                self.fout[0].write(b"\x00" * 1024)
+                self.fout[0].flush()
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        ar = AutoRound(
+            model=tiny_gguf_qwen2_dir,
+            scheme="gguf:q2_k_s",
+            iters=0,
+            nsamples=6,
+            batch_size=2,
+            seqlen=10,
+            dataset=fixed_calib_loader,
+            seed=42,
+        )
+        with (
+            mock.patch.object(gguf.GGUFWriter, "write_tensors_to_file", failing_write_tensors),
+            pytest.raises(OSError) as exc_info,
+        ):
+            ar.quantize_and_save(output_dir=out_dir, format="gguf:q2_k_s")
+
+        assert exc_info.value.errno == errno.ENOSPC
+        assert not list(tmp_path.glob("out_export_fail/**/.gguf_staging"))
+        assert not list(tmp_path.glob("out_export_fail/**/*.gguf"))
+
+    def test_gguf_mid_tuning_failure_without_resume_cleans_staging(
+        self, tiny_gguf_qwen2_dir, fixed_calib_loader, tmp_path
+    ):
+        from auto_round.export.formats.gguf.staging import GGUFStagingWriter
+
+        out_dir = str(tmp_path / "out_mid_fail")
+        orig_stage = GGUFStagingWriter._stage_module
+        calls = {"n": 0}
+
+        def fail_second_stage(self, mod_name):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise RuntimeError("mid-tuning crash")
+            return orig_stage(self, mod_name)
+
+        ar = AutoRound(
+            model=tiny_gguf_qwen2_dir,
+            scheme="gguf:q2_k_s",
+            iters=0,
+            nsamples=6,
+            batch_size=2,
+            seqlen=10,
+            dataset=fixed_calib_loader,
+            seed=42,
+        )
+        with (
+            mock.patch.object(GGUFStagingWriter, "_stage_module", fail_second_stage),
+            pytest.raises(RuntimeError, match="mid-tuning crash"),
+        ):
+            ar.quantize_and_save(output_dir=out_dir, format="gguf:q2_k_s")
+
+        assert not list(tmp_path.glob("out_mid_fail/**/.gguf_staging"))
+
+    def test_gguf_mid_run_disk_depletion_still_produces_complete_gguf(
+        self, tiny_gguf_qwen2_dir, fixed_calib_loader, eager_q2k_reference_tensors, tmp_path
+    ):
+        from auto_round.utils.offload import OffloadManager
+
+        out_dir = str(tmp_path / "out_disk_deplete")
+        calls = {"n": 0}
+
+        def check_once_then_false(self, model, names):
+            calls["n"] += 1
+            return calls["n"] <= 1
+
+        ar = AutoRound(
+            model=tiny_gguf_qwen2_dir,
+            scheme="gguf:q2_k_s",
+            iters=3,
+            nsamples=6,
+            batch_size=2,
+            seqlen=10,
+            dataset=fixed_calib_loader,
+            seed=42,
+        )
+        with mock.patch.object(OffloadManager, "_check_disk_space", check_once_then_false):
+            _, folder = ar.quantize_and_save(output_dir=out_dir, format="gguf:q2_k_s")
+
+        tensors = _read_gguf_tensors(folder)
+        assert set(tensors.keys()) == set(eager_q2k_reference_tensors.keys())
+        for name in eager_q2k_reference_tensors:
+            assert tensors[name] == eager_q2k_reference_tensors[name], f"Corrupted tensor after disk depletion: {name}"
+
+    def test_gguf_upfront_disk_space_budget_fails_before_tuning(
+        self, tiny_gguf_qwen2_dir, fixed_calib_loader, tmp_path
+    ):
+        import errno
+        import shutil
+        from collections import namedtuple
+
+        Usage = namedtuple("usage", ["total", "used", "free"])
+        out_dir = str(tmp_path / "out_tiny_disk")
+        ar = AutoRound(
+            model=tiny_gguf_qwen2_dir,
+            scheme="gguf:q2_k_s",
+            iters=0,
+            nsamples=6,
+            batch_size=2,
+            seqlen=10,
+            dataset=fixed_calib_loader,
+            seed=42,
+        )
+        with (
+            mock.patch.object(shutil, "disk_usage", return_value=Usage(1024, 1000, 24)),
+            mock.patch.object(ar, "quantize", side_effect=AssertionError("quantize must not start when disk is full")),
+            pytest.raises(OSError, match="Insufficient disk space") as exc_info,
+        ):
+            ar.quantize_and_save(output_dir=out_dir, format="gguf:q2_k_s")
+
+        assert exc_info.value.errno == errno.ENOSPC
+
+    def test_gguf_staging_index_records_lifecycle_metadata(self, tiny_gguf_qwen2_dir, fixed_calib_loader, tmp_path):
+        import json
+
+        from auto_round.export.formats.gguf.staging import GGUFStagingWriter
+
+        out_dir = str(tmp_path / "out_meta")
+        seen_index = {}
+        orig_persist = GGUFStagingWriter._persist_index
+
+        def capture_index(self):
+            orig_persist(self)
+            seen_index.update(json.loads(self._index_path.read_text(encoding="utf-8")))
+
+        ar = AutoRound(
+            model=tiny_gguf_qwen2_dir,
+            scheme="gguf:q2_k_s",
+            iters=0,
+            nsamples=6,
+            batch_size=2,
+            seqlen=10,
+            dataset=fixed_calib_loader,
+            seed=42,
+        )
+        with mock.patch.object(GGUFStagingWriter, "_persist_index", capture_index):
+            ar.quantize_and_save(output_dir=out_dir, format="gguf:q2_k_s")
+
+        assert seen_index.get("created_at")
+        assert seen_index["pid"] == os.getpid()
+        assert seen_index["model_id"] == tiny_gguf_qwen2_dir
+        assert seen_index["resumable"] is False
+        assert "model.layers.0" in seen_index["modules"]

@@ -669,6 +669,63 @@ class TestCleanModeWrappedLayerClear:
         assert manager._needs_loading(model.layers[0]) is False
 
 
+class TestOffloadFailureAndReloadSafety:
+    """Regression tests for issue #2811 offload failure and reload paths."""
+
+    def test_reload_still_restores_saved_modules_after_disk_depletion_disables_offload(self, tmp_path):
+        from auto_round.utils.offload import OffloadManager
+
+        model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4))
+        orig_w0 = model[0].weight.detach().clone()
+        orig_w1 = model[1].weight.detach().clone()
+
+        mgr = OffloadManager(enabled=True, mode="offload", offload_dir=str(tmp_path / "staging"))
+        mgr.offload(model, "0")
+        assert model[0].weight.numel() == 0
+
+        # Simulate disk space dropping below threshold on the second block.
+        with patch.object(OffloadManager, "_check_disk_space", return_value=False):
+            mgr.offload(model, "1")
+
+        assert mgr.enabled is False
+        assert model[1].weight.numel() == orig_w1.numel()
+
+        # Already-offloaded block 0 must still be reloadable even though enabled is now False.
+        mgr.reload(model, "0")
+        torch.testing.assert_close(model[0].weight, orig_w0)
+        torch.testing.assert_close(model[1].weight, orig_w1)
+        mgr.cleanup(_skip_reload=True)
+
+    def test_save_to_disk_raises_oserror_instead_of_sys_exit(self, tmp_path):
+        import errno
+
+        from auto_round.utils.offload import OffloadManager
+
+        model = nn.Sequential(nn.Linear(4, 4))
+        mgr = OffloadManager(enabled=True, mode="offload", offload_dir=str(tmp_path / "staging"))
+        with (
+            patch("safetensors.torch.save_file", side_effect=OSError(errno.ENOSPC, "No space left on device")),
+            pytest.raises(OSError) as exc_info,
+        ):
+            mgr.offload(model, "0")
+
+        assert exc_info.value.errno == errno.ENOSPC
+        mgr.cleanup(_skip_reload=True)
+
+    def test_explicit_offload_dir_cleanup_preserves_empty_parent_dir(self, tmp_path):
+        from auto_round.utils.offload import OffloadManager
+
+        out_dir = tmp_path / "user_output_dir"
+        staging_dir = out_dir / ".gguf_staging"
+        mgr = OffloadManager(enabled=True, mode="offload", offload_dir=str(staging_dir))
+        mgr._ensure_dir()
+        assert staging_dir.is_dir()
+
+        mgr.cleanup(_skip_reload=True)
+        assert not staging_dir.exists()
+        assert out_dir.is_dir(), "cleanup must not delete the caller's empty output directory"
+
+
 class TestOffloadQuantExtraAttrsAndCustomDir:
     def test_offload_and_reload_preserves_extra_quant_tensor_attrs(self, tmp_path):
         from auto_round.utils.offload import OffloadManager

@@ -695,7 +695,8 @@ class OffloadManager:
                 to reload all tracked modules.
         """
         if not self.enabled:
-            return
+            if self.mode != "offload" or (not self._saved and not self._allowed_resume_names):
+                return
         if names is None:
             if self.mode == "offload":
                 names = list(self._saved.keys())
@@ -1168,9 +1169,10 @@ class OffloadManager:
                     pass
             # Keeping the module resident in memory after a failed save (e.g. disk
             # quota exceeded) silently increases memory pressure and can lead to a
-            # confusing OOM later on, so fail fast instead.
-            logger.error(f"OffloadManager: failed to save {name}: {e}. Exiting to avoid silent memory growth.")
-            sys.exit(1)
+            # confusing OOM later on, so fail fast by propagating the error instead
+            # of terminating the host process with sys.exit().
+            logger.error(f"OffloadManager: failed to save {name}: {e}")
+            raise
 
     def _load_from_disk(self, name: str, module: torch.nn.Module) -> None:
         metadata = self._saved.get(name)
@@ -1215,8 +1217,10 @@ class OffloadManager:
                 shutil.rmtree(self._tempdir)
             except Exception as e:
                 logger.warning(f"OffloadManager: cleanup failed for {self._tempdir}: {e}")
-            # Remove the parent offload/ directory if it is now empty
-            if parent and os.path.isdir(parent):
+            # Remove the parent offload/ directory if it is now empty (only for
+            # auto-managed workspace offload dirs, never for explicit caller dirs
+            # such as <output_dir>/.gguf_staging).
+            if self._explicit_offload_dir is None and parent and os.path.isdir(parent):
                 try:
                     os.rmdir(parent)
                 except OSError:

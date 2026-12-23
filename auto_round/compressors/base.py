@@ -2378,35 +2378,46 @@ class BaseOrchestrator:
         output_dir = self._get_export_dir(output_dir, _fmt_str)
         self.output_dir = output_dir
         self.compress_context.output_dir = output_dir
-        if self.static_attention_dtype is not None:
-            from auto_round.experimental.attention import attention_quant_ctx
+        if hasattr(self.shard_writer, "check_disk_space_budget"):
+            self.shard_writer.check_disk_space_budget()
+        try:
+            if self.static_attention_dtype is not None:
+                from auto_round.experimental.attention import attention_quant_ctx
 
-            with attention_quant_ctx(
-                self.model_context.model,
-                static_attention_dtype=self.static_attention_dtype,
-                static_attention_granularity=self.static_attention_granularity,
-            ):
+                with attention_quant_ctx(
+                    self.model_context.model,
+                    static_attention_dtype=self.static_attention_dtype,
+                    static_attention_granularity=self.static_attention_granularity,
+                ):
+                    self.quantize()
+                    self.model_context.quantized = True
+            elif self.static_kv_dtype is not None:
+                from auto_round.experimental.kv_cache import kvcache_quant_context
+
+                with kvcache_quant_context(
+                    self.model_context.model,
+                    static_kv_dtype=self.static_kv_dtype,
+                    static_kv_granularity=self.static_kv_granularity,
+                ):
+                    self.quantize()
+                    self.model_context.quantized = True
+            else:
                 self.quantize()
                 self.model_context.quantized = True
-        elif self.static_kv_dtype is not None:
-            from auto_round.experimental.kv_cache import kvcache_quant_context
 
-            with kvcache_quant_context(
-                self.model_context.model,
-                static_kv_dtype=self.static_kv_dtype,
-                static_kv_granularity=self.static_kv_granularity,
-            ):
-                self.quantize()
-                self.model_context.quantized = True
-        else:
-            self.quantize()
-            self.model_context.quantized = True
+            # Ensure ShardWriter is ready before saving (deferred from post_init).
+            self._ensure_shard_writer()
 
-        # Ensure ShardWriter is ready before saving (deferred from post_init).
-        self._ensure_shard_writer()
-
-        # Save the quantized model in the specified format_list
-        model, folders = self.save_quantized(output_dir, inplace=inplace, return_folders=True, **kwargs)
+            # Save the quantized model in the specified format_list
+            model, folders = self.save_quantized(output_dir, inplace=inplace, return_folders=True, **kwargs)
+        except BaseException:
+            staging_writer = getattr(self.model_context.model, "_gguf_staging_writer", None)
+            if staging_writer is not None and not staging_writer.should_retain_on_failure():
+                try:
+                    staging_writer.cleanup()
+                except Exception as exc:
+                    logger.warning("Failed to clean up GGUF staging directory after error: %s", exc)
+            raise
         device_manager.log_memory_summary()
 
         # Only now -- after the full export (packing pass, config/tokenizer

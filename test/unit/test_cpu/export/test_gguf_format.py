@@ -670,3 +670,85 @@ class TestGGUFPositiveGroup:
         packed = ggml_quant(tensor.clone(), qtype, device="cpu")
         dequantized = gguf_quants.dequantize(packed, GGMLQuantizationType[qtype.upper()])
         torch.testing.assert_close(torch.from_numpy(dequantized).reshape(tensor.shape), qdq, atol=1e-2, rtol=0)
+
+
+def test_save_gguf_cleans_staging_and_truncated_file_on_failure_without_resume(tmp_path):
+    export_module = import_module("auto_round.export.formats.gguf.writer")
+    truncated = tmp_path / "broken-Q4_K_M.gguf"
+    truncated.write_bytes(b"partial-gguf-data")
+
+    gguf_model = SimpleNamespace(
+        model_arch=object(),
+        fname_out=truncated,
+        write=MagicMock(side_effect=RuntimeError("writer failed")),
+    )
+    export_module.gguf_model_instance_global = [gguf_model]
+    staging = SimpleNamespace(cleanup=MagicMock(), should_retain_on_failure=MagicMock(return_value=False))
+    model = SimpleNamespace(_gguf_staging_writer=staging)
+
+    try:
+        with pytest.raises(RuntimeError, match="writer failed"):
+            export_module.save_quantized(str(tmp_path), model=model)
+        staging.cleanup.assert_called_once()
+        assert not truncated.exists(), "truncated .gguf file must be removed on failed export"
+    finally:
+        export_module._clear_gguf_model_instances()
+
+
+def test_save_gguf_keeps_staging_but_removes_truncated_file_when_resumable(tmp_path):
+    export_module = import_module("auto_round.export.formats.gguf.writer")
+    truncated = tmp_path / "broken-Q4_K_M.gguf"
+    truncated.write_bytes(b"partial-gguf-data")
+
+    gguf_model = SimpleNamespace(
+        model_arch=object(),
+        fname_out=truncated,
+        write=MagicMock(side_effect=RuntimeError("writer failed")),
+    )
+    export_module.gguf_model_instance_global = [gguf_model]
+    staging = SimpleNamespace(cleanup=MagicMock(), should_retain_on_failure=MagicMock(return_value=True))
+    model = SimpleNamespace(_gguf_staging_writer=staging)
+
+    try:
+        with pytest.raises(RuntimeError, match="writer failed"):
+            export_module.save_quantized(str(tmp_path), model=model)
+        staging.cleanup.assert_not_called()
+        assert not truncated.exists(), "truncated .gguf file must still be removed even when staging is retained"
+    finally:
+        export_module._clear_gguf_model_instances()
+
+
+def test_save_gguf_cleans_staging_on_create_model_class_failure(monkeypatch, tmp_path):
+    export_module = import_module("auto_round.export.formats.gguf.writer")
+    export_module._clear_gguf_model_instances()
+    monkeypatch.setattr(
+        export_module, "create_model_class", MagicMock(side_effect=RuntimeError("create_model_class failed"))
+    )
+    staging = SimpleNamespace(cleanup=MagicMock(), should_retain_on_failure=MagicMock(return_value=False))
+    model = SimpleNamespace(_gguf_staging_writer=staging)
+
+    with pytest.raises(RuntimeError, match="create_model_class failed"):
+        export_module.save_quantized(str(tmp_path), model=model)
+    staging.cleanup.assert_called_once()
+
+
+def test_save_gguf_does_not_mask_original_error_when_cleanup_fails(tmp_path):
+    export_module = import_module("auto_round.export.formats.gguf.writer")
+    gguf_model = SimpleNamespace(
+        model_arch=object(),
+        fname_out=tmp_path,
+        write=MagicMock(side_effect=RuntimeError("original export error")),
+    )
+    export_module.gguf_model_instance_global = [gguf_model]
+    staging = SimpleNamespace(
+        cleanup=MagicMock(side_effect=OSError("cleanup failed")),
+        should_retain_on_failure=MagicMock(return_value=False),
+    )
+    model = SimpleNamespace(_gguf_staging_writer=staging)
+
+    try:
+        with pytest.raises(RuntimeError, match="original export error"):
+            export_module.save_quantized(str(tmp_path), model=model)
+        staging.cleanup.assert_called_once()
+    finally:
+        export_module._clear_gguf_model_instances()

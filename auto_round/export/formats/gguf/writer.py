@@ -14,7 +14,6 @@
 
 import os
 import shutil
-import sys
 import tempfile
 import time
 from functools import wraps
@@ -45,10 +44,51 @@ TMP_DIR_NAME = "tmp_dir"
 gguf = LazyImport("gguf")
 
 
-def _clear_gguf_model_instances():
+def _remove_incomplete_gguf_outputs(inst) -> None:
+    """Close any open output handles and delete truncated target GGUF files."""
+    candidate_paths: list[str] = []
+    for target in (inst, getattr(inst, "impl", None)):
+        if target is None:
+            continue
+        writer = getattr(target, "gguf_writer", None)
+        if writer is not None:
+            fout_list = getattr(writer, "fout", None)
+            if isinstance(fout_list, (list, tuple)):
+                for fh in fout_list:
+                    path = getattr(fh, "name", None)
+                    if isinstance(path, (str, os.PathLike)):
+                        candidate_paths.append(os.fspath(path))
+                    try:
+                        fh.close()
+                    except Exception:
+                        pass
+            elif fout_list is not None:
+                path = getattr(fout_list, "name", None)
+                if isinstance(path, (str, os.PathLike)):
+                    candidate_paths.append(os.fspath(path))
+                try:
+                    fout_list.close()
+                except Exception:
+                    pass
+        fname_out = getattr(target, "fname_out", None)
+        if isinstance(fname_out, (str, os.PathLike)):
+            candidate_paths.append(os.fspath(fname_out))
+
+    for path in dict.fromkeys(candidate_paths):
+        if os.path.isfile(path):
+            try:
+                os.remove(path)
+            except OSError as exc:
+                logger.warning("Failed to remove incomplete GGUF output %s: %s", path, exc)
+
+
+def _clear_gguf_model_instances(
+    *, remove_incomplete_outputs: bool = False, completed_instances: set[int] | None = None
+) -> None:
     instances = globals().pop("gguf_model_instance_global", None)
     if not instances:
         return
+    completed = completed_instances or set()
     for inst in instances:
         for target in (inst, getattr(inst, "impl", None)):
             writer = getattr(target, "gguf_writer", None)
@@ -58,6 +98,8 @@ def _clear_gguf_model_instances():
                     temp_file.close()
                 except Exception:
                     pass
+        if remove_incomplete_outputs and id(inst) not in completed:
+            _remove_incomplete_gguf_outputs(inst)
 
 
 def _clear_gguf_model_instances_on_error(func):
@@ -66,7 +108,7 @@ def _clear_gguf_model_instances_on_error(func):
         try:
             return func(*args, **kwargs)
         except Exception:
-            _clear_gguf_model_instances()
+            _clear_gguf_model_instances(remove_incomplete_outputs=True)
             raise
 
     return wrapper
@@ -127,9 +169,9 @@ def create_model_class(
         model_architecture = conversion.get_model_architecture(hparams, conversion.model_type(model_type))
         try:
             model_class = conversion.get_model_class(model_architecture, model_type=model_type)
-        except NotImplementedError:
+        except NotImplementedError as exc:
             logger.error(f"Model {model_architecture} is not supported to export gguf format.")
-            sys.exit(1)
+            raise NotImplementedError(f"Model {model_architecture} is not supported to export gguf format.") from exc
         model_name = model.name_or_path.split("/")
         if len(model_name[-1]) == 0:
             model_name = model_name[-2]
@@ -299,48 +341,60 @@ def save_quantized(
     st = time.time()
     global gguf_model_instance_global
 
-    if "gguf_model_instance_global" not in globals():
-        gguf_model_instance_global = [
-            create_model_class(
-                output_dir,
-                model,
-                layer_config,
-                backend,
-                model_type=ModelType.TEXT,
-                device=device,
-                quant_nontext_module=quant_nontext_module,
-                is_auto_scheme=is_auto_scheme,
-            )
-        ]
-        if mllm:
-            gguf_model_instance_global.append(
+    succeeded = False
+    completed_instances: set[int] = set()
+    try:
+        if "gguf_model_instance_global" not in globals():
+            gguf_model_instance_global = [
                 create_model_class(
                     output_dir,
                     model,
                     layer_config,
                     backend,
-                    model_type=ModelType.MMPROJ,
+                    model_type=ModelType.TEXT,
                     device=device,
                     quant_nontext_module=quant_nontext_module,
                     is_auto_scheme=is_auto_scheme,
                 )
-            )
+            ]
+            if mllm:
+                gguf_model_instance_global.append(
+                    create_model_class(
+                        output_dir,
+                        model,
+                        layer_config,
+                        backend,
+                        model_type=ModelType.MMPROJ,
+                        device=device,
+                        quant_nontext_module=quant_nontext_module,
+                        is_auto_scheme=is_auto_scheme,
+                    )
+                )
 
-    succeeded = False
-    try:
         for gguf_model in gguf_model_instance_global:
             model_kind = "mmproj" if gguf_model.model_arch == gguf.MODEL_ARCH.MMPROJ else "text"
             logger.info("Start writing %s GGUF model to %s", model_kind, gguf_model.fname_out)
             gguf_model.write()
+            completed_instances.add(id(gguf_model))
             rt = time.time() - st
             logger.info(f"Model successfully exported to {gguf_model.fname_out}, running time={rt}")
         succeeded = True
     finally:
-        _clear_gguf_model_instances()
-
-    if succeeded:
+        _clear_gguf_model_instances(
+            remove_incomplete_outputs=not succeeded,
+            completed_instances=completed_instances,
+        )
         staging_writer = getattr(model, "_gguf_staging_writer", None)
         if staging_writer is not None:
-            staging_writer.cleanup()
+            should_retain = not succeeded and (
+                staging_writer.should_retain_on_failure()
+                if hasattr(staging_writer, "should_retain_on_failure")
+                else bool(getattr(staging_writer, "_resume_bound", False))
+            )
+            if not should_retain:
+                try:
+                    staging_writer.cleanup()
+                except Exception as exc:
+                    logger.warning("Failed to clean up GGUF staging directory: %s", exc)
 
     return model

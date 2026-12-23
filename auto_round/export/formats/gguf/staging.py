@@ -16,14 +16,17 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
 import tempfile
+from datetime import UTC, datetime, timezone
 from pathlib import Path
 
 import torch
 
+from auto_round import envs
 from auto_round.compressors.utils import _get_save_folder_name
 from auto_round.context.compress import CompressContext
 from auto_round.logger import logger
@@ -31,6 +34,38 @@ from auto_round.utils import get_module
 from auto_round.utils.offload import OffloadManager
 
 _INDEX_FILENAME = "_staging_index.json"
+_RESUME_MANIFEST_FILENAME = "resume_manifest.json"
+
+# Conservative average bytes-per-parameter estimates for target GGUF files.
+_GGUF_BYTES_PER_PARAM_PREFIX: tuple[tuple[str, float], ...] = (
+    ("f32", 4.0),
+    ("f16", 2.0),
+    ("bf16", 2.0),
+    ("q8", 1.07),
+    ("q6", 0.83),
+    ("q5", 0.70),
+    ("q4", 0.58),
+    ("q3", 0.46),
+    ("q2", 0.36),
+)
+
+
+def _estimate_gguf_bytes_per_param(format_name: str) -> float:
+    qtype = format_name.split(":")[-1].lower()
+    for prefix, bpp in _GGUF_BYTES_PER_PARAM_PREFIX:
+        if qtype.startswith(prefix):
+            return bpp
+    return 0.65
+
+
+def _nearest_existing_dir(path: str) -> str:
+    cur = os.path.abspath(path)
+    while cur and not os.path.exists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return cur or os.getcwd()
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
@@ -201,8 +236,83 @@ class GGUFStagingWriter:
     def _persist_index(self) -> None:
         _atomic_write_json(
             self._index_path,
-            {"run_signature": self._run_signature, "modules": sorted(self._staged_modules)},
+            {
+                "run_signature": self._run_signature,
+                "modules": sorted(self._staged_modules),
+                "created_at": datetime.now(UTC).isoformat(),
+                "pid": os.getpid(),
+                "model_id": getattr(self.model, "name_or_path", None),
+                "resumable": self._resume_bound,
+            },
         )
+
+    def has_resume_manifest(self) -> bool:
+        """Return True if AR_RESUME_DIR is set and contains at least one resume manifest."""
+        resume_dir = envs.AR_RESUME_DIR
+        if not resume_dir or not os.path.isdir(resume_dir):
+            return False
+        if os.path.isfile(os.path.join(resume_dir, _RESUME_MANIFEST_FILENAME)):
+            return True
+        try:
+            for entry in os.scandir(resume_dir):
+                if entry.is_dir() and os.path.isfile(os.path.join(entry.path, _RESUME_MANIFEST_FILENAME)):
+                    return True
+        except OSError:
+            return False
+        return False
+
+    def should_retain_on_failure(self) -> bool:
+        """Retain staging on failure only when this run can actually be resumed from disk."""
+        return bool(self._resume_bound and self.has_resume_manifest())
+
+    def estimate_required_disk_bytes(self) -> tuple[int, int, int]:
+        """Estimate (staging_bytes, target_gguf_bytes, total_peak_bytes) for immediate-saving GGUF export.
+
+        Peak disk usage is roughly:
+        ``staging (1x model weights) + spool (1x target GGUF) + final (1x target GGUF)``.
+        """
+        seen_ptrs: set[int] = set()
+        total_params = 0
+        staging_bytes = 0
+        for param in self.model.parameters():
+            if param is None or param.numel() == 0:
+                continue
+            if param.device.type != "meta":
+                ptr = param.untyped_storage().data_ptr() + param.storage_offset() * param.element_size()
+                if ptr in seen_ptrs:
+                    continue
+                seen_ptrs.add(ptr)
+            total_params += param.numel()
+            staging_bytes += param.numel() * param.element_size()
+
+        format_name = "gguf:auto"
+        try:
+            compress_context = CompressContext.get_context()
+            if compress_context.formats:
+                format_name = str(compress_context.formats[0])
+        except Exception:
+            pass
+        gguf_bytes = int(total_params * _estimate_gguf_bytes_per_param(format_name))
+        total_peak_bytes = staging_bytes + 2 * gguf_bytes
+        return staging_bytes, gguf_bytes, total_peak_bytes
+
+    def check_disk_space_budget(self) -> None:
+        """Fail fast before tuning starts if the output filesystem cannot hold staging + spool + final GGUF."""
+        staging_bytes, gguf_bytes, required_bytes = self.estimate_required_disk_bytes()
+        if required_bytes <= 0:
+            return
+        base_dir = os.path.dirname(self.staging_dir)
+        check_dir = _nearest_existing_dir(base_dir)
+        free_bytes = shutil.disk_usage(check_dir).free
+        if free_bytes < required_bytes:
+            gib = 1024**3
+            raise OSError(
+                errno.ENOSPC,
+                f"Insufficient disk space in {base_dir} for GGUF export: "
+                f"need ~{required_bytes / gib:.2f} GB "
+                f"(staging ~{staging_bytes / gib:.2f} GB + spool & final GGUF ~{2 * gguf_bytes / gib:.2f} GB), "
+                f"but only {free_bytes / gib:.2f} GB available.",
+            )
 
     def _is_tied_or_nested(self, mod_name: str) -> bool:
         if any(
@@ -287,15 +397,26 @@ class GGUFStagingWriter:
                 return mod_name
         return None
 
+    def _reload_owner(self, owner: str) -> None:
+        offloader = self._ensure_offloader()
+        meta = offloader._saved.get(owner)
+        if not meta or not os.path.isfile(meta.get("save_path", "")):
+            raise RuntimeError(f"GGUFStagingWriter: staged weights for '{owner}' are missing on disk.")
+        offloader.reload(self.model, owner)
+        mod = get_module(self.model, owner)
+        if mod is not None:
+            real_params = [p for p in mod.parameters() if p is not None and p.device.type != "meta"]
+            if real_params and all(p.numel() == 0 for p in real_params):
+                raise RuntimeError(f"GGUFStagingWriter: failed to materialize staged weights for '{owner}'.")
+
     def ensure_active_for_hf_names(self, hf_names: tuple[str, ...] | list[str]) -> None:
         owners = {owner for name in hf_names if (owner := self.owner_for_key(name)) is not None}
         target_owner = next(iter(owners), None) if len(owners) == 1 else None
         if len(owners) > 1:
             # Rare cross-module view: materialize all needed owners after evicting stale active
             self.deactivate()
-            offloader = self._ensure_offloader()
             for owner in sorted(owners):
-                offloader.reload(self.model, owner)
+                self._reload_owner(owner)
             self._active_module = ",".join(sorted(owners))
             return
 
@@ -303,8 +424,7 @@ class GGUFStagingWriter:
             return
         self.deactivate()
         if target_owner is not None:
-            offloader = self._ensure_offloader()
-            offloader.reload(self.model, target_owner)
+            self._reload_owner(target_owner)
             self._active_module = target_owner
 
     def deactivate(self) -> None:
