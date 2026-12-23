@@ -33,9 +33,7 @@ _VOCAB = ["model", "layers", "0", "1", "10", "mlp", "gate", "gate_proj", "up_pro
 
 layer_names = st.lists(st.sampled_from(_VOCAB), min_size=1, max_size=6).map(".".join)
 literal_patterns = st.text(st.sampled_from(list("abgmelp01._-/ ")), min_size=1, max_size=12)
-_regexish = st.text(st.sampled_from(list("ab.*+?{}^$|()[]\\0123,-")), max_size=16)
-# Repeat counts >= 2**32 hit an OverflowError path that is covered by its own xfail below.
-regexish_patterns = _regexish.filter(lambda p: not re.search(r"\d{10,}", p))
+regexish_patterns = st.text(st.sampled_from(list("ab.*+?{}^$|()[]\\0123,-")), max_size=16)
 
 # (user pattern, equivalent python regex) tokens; a bare "." is a literal dot, quantified dots stay regex.
 _TOKENS = [
@@ -101,7 +99,7 @@ def _reference_matches_any(name: str, patterns) -> bool:
         try:
             if re.search(raw, name):
                 return True
-        except re.error:
+        except (re.error, OverflowError):
             continue
     return False
 
@@ -115,11 +113,6 @@ def test_matches_any_regex_follows_reference_and_never_raises(patterns, name):
     assert matches_any_regex(name, config) == _reference_matches_any(name, config)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="fuzz-found: repeat counts >= 2**32 make re.compile raise OverflowError, which escapes both "
-    "to_standard_regex (documented to raise ValueError) and matches_any_regex (documented to skip invalid regexes)",
-)
 @given(count=st.integers(2**32, 10**15), func=st.sampled_from(["to_standard_regex", "matches_any_regex"]))
 def test_huge_repeat_counts_are_reported_as_invalid_patterns(count, func):
     pattern = f"layers.{{{count}}}"
@@ -198,11 +191,6 @@ def test_pattern_matcher_ignore_patterns_honour_component_boundaries(layers, dat
         assert matcher.should_ignore(f"{layer}.weight") == _expected_ignored(layer, ignore, layer_config)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="fuzz-found: _PatternMatcher falls back to plain substring matching on 're.error', but "
-    "to_standard_regex raises ValueError for invalid regexes, so the fallback is dead and construction fails",
-)
 @given(layer=layer_names, broken=st.sampled_from(["[", "(", "**", "{2,1}", ")"]))
 def test_pattern_matcher_falls_back_to_substring_for_invalid_regex_keys(layer, broken):
     key = layer + broken

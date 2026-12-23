@@ -128,6 +128,7 @@ class TuneParallelContext:
         hook_pass: bool = False,
         eager: bool = False,
         merge_stats=ENGINE_CALIBRATION_STATS,
+        fresh_replicas: bool = False,
     ):
         """Collection forward: sharded across DDP mirrors when eligible.
 
@@ -153,6 +154,11 @@ class TuneParallelContext:
         statistics (``act_max``, imatrix, ...) would otherwise be lost.  This
         is deliberately independent of ``hook_pass`` because the shard cap is a
         performance knob, while eager execution is a correctness requirement.
+
+        ``fresh_replicas=True`` shards over one-pass copies of the block and
+        leaves the block's mirror pool alone: for passes that run BEFORE a
+        preprocessor transforms the block (the pool built there would carry
+        the untransformed weights into the later passes).
         """
         if self.devices is None or not allow_shard:
             if eager:
@@ -174,7 +180,7 @@ class TuneParallelContext:
         cap = int(self.collect_forward_cap or 0)
         n = len(inputs) if isinstance(inputs, (list, tuple)) else 0
         pool = None
-        if world >= 2 and isinstance(block, torch.nn.Module):
+        if world >= 2 and isinstance(block, torch.nn.Module) and not fresh_replicas:
             # ceil/floor split: any n >= world shards (a remainder lands on
             # an earlier replica); n < world runs below the pool's width and
             # stays serial
@@ -207,6 +213,34 @@ class TuneParallelContext:
             self.devices,
             **kwargs,
         )
+
+    def hook_pass_devices(self, inputs) -> list[torch.device] | None:
+        """Devices a hook-carrying :meth:`collect_forward` pass over ``inputs`` shards to.
+
+        The width ``sharded_nograd_forward`` applies to such a pass: the
+        collection devices capped by ``collect_forward_cap`` (a hook pass,
+        ``hook_pass=True``), then at most one device per sample of a list pool
+        (any other pool runs serially). ``None`` when the pass runs serially
+        on the home block -- callers that stage per-device state for a
+        sharded pass must then keep the serial path.
+        """
+        if not self.devices or not isinstance(inputs, list):
+            return None
+        devices = list(self.devices)
+        cap = int(self.collect_forward_cap or 0)
+        if 0 < cap < len(devices):
+            devices = devices[:cap]
+        devices = devices[: len(inputs)]
+        return devices if len(devices) >= 2 else None
+
+    def search_seam(self):
+        """Search seam over the collection devices for the preprocessors'
+        no-grad searches (``pre_quantize_block``); ``None`` keeps them serial."""
+        if not self.devices or len(self.devices) < 2:
+            return None
+        from auto_round.parallel.dp.search_shard import SearchShardSeam
+
+        return SearchShardSeam(self.devices)
 
     def ensure_pool(self, block) -> None:
         """Build the per-block mirror pool if absent (block-wide, not tied to
