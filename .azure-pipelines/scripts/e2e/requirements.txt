@@ -1,0 +1,16 @@
+# Extra dependencies for the weekly CPU/XPU e2e matrix (.azure-pipelines/scripts/e2e/test_e2e_matrix.py).
+# Cases whose checker module is missing are recorded as SKIP-deps instead of failing.
+pytest
+lm_eval>=0.4.10
+diffusers
+pillow
+safetensors
+# The bundled llama.cpp converter (auto_round/export/formats/gguf/LLAMA_CPP_CONVERSION_COMMIT) needs gguf-py from
+# the same commit; PyPI gguf 0.19.0 lacks e.g. MODEL_ARCH.DFLASH. Bump together with that file.
+gguf @ git+https://github.com/ggml-org/llama.cpp.git@b580dc116e822c85138c7dfcfc396ec60645cb23#subdirectory=gguf-py
+sentencepiece
+protobuf
+compressed-tensors>=0.15.0
+# torchvision is installed by template/e2e-template.yml from the matching torch index.
+# llama-cpp-python (gguf_llamacpp) and vLLM-XPU (engine_vllm) are installed per group by
+# .azure-pipelines/scripts/e2e/run_e2e.sh.

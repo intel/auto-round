@@ -37,11 +37,6 @@ from auto_round.export.formats.svdquant.w4a16 import (
 
 HALF_DTYPES = (torch.float16, torch.bfloat16)
 
-_W4A16_SUBNORMAL_SCALE_REASON = (
-    "fuzz-found: quantize_adanorm_w4a16_rtn rounds absmax / 7 to an FP16 subnormal scale, so for a group "
-    "whose absmax is a few multiples of 2**-24 the stored scale is too small and |w / scale| rounds past 7"
-)
-
 
 def _ceil_to(value: int, multiple: int) -> int:
     return -(-value // multiple) * multiple
@@ -232,7 +227,7 @@ def test_w4a16_rtn_matches_symmetric_absmax_reference(layout, weight_recipe):
     dtype = weight.dtype
     grouped = weight.float().reshape(out_features, -1, 64)
     absmax = grouped.abs().amax(dim=-1, keepdim=True)
-    # Groups whose absmax / 7 is subnormal in ``dtype`` are covered by the xfail test below.
+    # Groups whose absmax / 7 is subnormal in ``dtype`` are covered by the focused test below.
     subnormal = (absmax > 0) & (absmax / 7 < torch.finfo(dtype).smallest_normal)
     if bool(subnormal.any()):
         note(f"zeroing {int(subnormal.sum())} group(s) with subnormal scales")
@@ -253,7 +248,6 @@ def test_w4a16_rtn_matches_symmetric_absmax_reference(layout, weight_recipe):
 _FP16_SUBNORMAL_FAILING_STEPS = [m for m in range(4, 128) if (q := round(m / 7)) >= 1 and m / q > 7.5]
 
 
-@pytest.mark.xfail(reason=_W4A16_SUBNORMAL_SCALE_REASON, strict=True)
 @given(
     steps=st.sampled_from(_FP16_SUBNORMAL_FAILING_STEPS),
     negative=st.booleans(),

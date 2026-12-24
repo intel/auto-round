@@ -72,6 +72,7 @@ class TestAutoRound:
         ar = AutoRound(
             micro_qwen_moe_model_path,
             scheme="W4A16_MIXED",
+            group_size=32,
             nsamples=1,
             iters=0,
             seqlen=2,
