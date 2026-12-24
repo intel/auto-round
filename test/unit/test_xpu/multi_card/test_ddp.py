@@ -67,17 +67,17 @@ def _run(model_path, scheme, iters, monkeypatch, world):
 
     with monkeypatch.context() as scoped:
         scoped.setattr(spmd, "quantize_block_on_ranks", track_engagement)
-        model, layer_config = ar.quantize()
+        model, _ = ar.quantize()
     if world > 1 and iters > 0:
         assert engaged and all(engaged), "the two-XPU run must actually engage DP tuning"
 
-    sd = model.state_dict()
+    # Compare every floating tensor of the decoder blocks; untouched params match trivially.
     state = {
-        name: sd[name + ".weight"].detach().cpu().clone()
-        for name, cfg in layer_config.items()
-        if cfg.get("bits", 16) < 16 and name + ".weight" in sd
+        key: value.detach().cpu().clone()
+        for key, value in model.state_dict().items()
+        if ".layers." in key and value.is_floating_point()
     }
-    assert state, "no quantized layers found"
+    assert state, f"no decoder tensors found; keys: {list(model.state_dict())[:20]}"
     return state
 
 
@@ -87,9 +87,9 @@ def _run(model_path, scheme, iters, monkeypatch, world):
 def test_serial_vs_ddp_bitexact(scheme, iters, tiny_opt_model_path, monkeypatch):
     serial = _run(tiny_opt_model_path, scheme, iters, monkeypatch, world=1)
     ddp = _run(tiny_opt_model_path, scheme, iters, monkeypatch, world=2)
-    assert set(serial) == set(ddp), "quantized layer sets differ"
+    assert set(serial) == set(ddp), "decoder tensor sets differ"
     for name in serial:
         assert torch.equal(serial[name], ddp[name]), (
-            f"{scheme} layer {name}: serial vs DDP differ "
+            f"{scheme} {name}: serial vs DDP differ "
             f"(max abs diff {float((serial[name].float() - ddp[name].float()).abs().max())})"
         )

@@ -5,7 +5,6 @@ and FP8 SDPA (static attention) quantization.
 """
 
 import pytest
-import torch
 from transformers import AutoConfig, AutoTokenizer
 from transformers.models.opt.modeling_opt import OPTForCausalLM
 
@@ -23,6 +22,10 @@ STR_DEVICE_MAP = "0,1"
 DICT_DEVICE_MAP = {".*q_proj": "xpu:0", ".*k_proj": "xpu:1", ".*v_proj": 1, ".*fc1": "1"}
 DEVICE_MAPS = [pytest.param(STR_DEVICE_MAP, id="str"), pytest.param(DICT_DEVICE_MAP, id="dict")]
 # Plain RTN (iters=0 + disable_opt_rtn) would otherwise auto-route to model-free, hence disable_model_free.
+CALIB_DATA = [
+    "Multi XPU calibration sample with enough tokens for quantization",
+    "Another calibration sample with a different length padding the batch",
+]
 ALGORITHMS = {
     "tune": {"iters": 1},
     "opt_rtn": {"iters": 0, "disable_opt_rtn": False},
@@ -57,19 +60,29 @@ def _quantize(algorithm, scheme, static_kv_dtype, static_attention_dtype, device
         scheme=scheme,
         **ALGORITHMS[algorithm],
         disable_model_free=True,
+        dataset=list(CALIB_DATA),
         nsamples=2,
         seqlen=8,
         device_map=device_map,
         static_kv_dtype=static_kv_dtype,
         static_attention_dtype=static_attention_dtype,
     )
-    for idx in range(2):
-        torch.xpu.reset_peak_memory_stats(idx)
-    compressed_model, _ = autoround.quantize_and_save(output_dir=str(tmp_path), format="auto_round")
+    # Weights are offloaded after quantization, so record parameter placement while each block runs.
+    seen = set()
+
+    def record_devices(module, args):
+        seen.update(p.device.index for p in module.parameters() if p.device.type == "xpu")
+
+    hooks = [layer.register_forward_pre_hook(record_devices) for layer in model.model.decoder.layers]
+    try:
+        compressed_model, _ = autoround.quantize_and_save(output_dir=str(tmp_path), format="auto_round")
+    finally:
+        for hook in hooks:
+            hook.remove()
     _check_packed(compressed_model, scheme, static_kv_dtype, static_attention_dtype)
-    # Weights are offloaded after tuning, so check peak allocations to prove both cards held tensors.
-    for idx in range(2):
-        assert torch.xpu.max_memory_allocated(idx) > 0, f"xpu:{idx} was never used with device_map={device_map!r}"
+    # Plain weight-only RTN never runs a block forward, so there is no placement to observe.
+    if algorithm != "rtn" or static_kv_dtype or static_attention_dtype:
+        assert seen == {0, 1}, f"block params seen on xpu {sorted(seen)}, expected both cards for {device_map!r}"
 
 
 @multi_xpu
