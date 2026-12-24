@@ -440,3 +440,232 @@ def test_adamround_on_two_cpu_ranks_matches_serial(tiny_opt_model_path, monkeypa
     assert engaged and all(e and name == "AdamRoundQuantizer" for e, name in engaged), engaged
     diff = [k for k in serial if not torch.equal(serial[k], ranks[k])]
     assert not diff, f"rank run diverged from serial: {diff[:8]}"
+
+
+@pytest.mark.enable_torch_compile
+class TestConcurrentTraces:
+    """A rank that (re)compiles must not break its peers' compiled calls.
+
+    torch<2.14 keeps "symbolic tracing in progress" in a process-wide flag;
+    the flag is simulated here (setting it is what a peer's dynamo/AOT trace
+    does) and compiled functions are called from engine threads. torch>=2.14
+    keeps the flag per thread: there is no race, and the guard is a no-op.
+    """
+
+    @staticmethod
+    def _compiled():
+        def f(x):
+            return x * 2 + 1
+
+        return torch.compile(f, backend="eager")
+
+    @staticmethod
+    def _tracing(monkeypatch):
+        import torch.fx._symbolic_trace as st
+
+        from auto_round.parallel.dp.engine import fx_tracing_flag_is_process_wide
+
+        if not fx_tracing_flag_is_process_wide():
+            pytest.skip("torch.fx keeps its tracing flag per thread here (torch>=2.14): no cross-thread race")
+        monkeypatch.setattr(st, "_is_fx_tracing_flag", True)
+
+    def test_compiled_call_raises_while_a_peer_traces(self, monkeypatch):
+        fn = self._compiled()
+        self._tracing(monkeypatch)
+        out = {}
+
+        def _peer():
+            try:
+                fn(torch.ones(2))
+            except RuntimeError as e:
+                out["err"] = str(e)
+
+        t = threading.Thread(target=_peer)
+        t.start()
+        t.join()
+        assert "symbolically trace" in out.get("err", "")
+
+    def test_guard_runs_the_call_eagerly_and_restores(self, monkeypatch):
+        import torch._dynamo.config as dynamo_config
+
+        from auto_round.parallel.dp.engine import tolerate_concurrent_traces
+
+        fn = self._compiled()
+        before = dynamo_config.error_on_nested_fx_trace
+        self._tracing(monkeypatch)
+        with tolerate_concurrent_traces():
+            with tolerate_concurrent_traces():  # re-entrant
+                assert torch.equal(fn(torch.ones(2)), torch.full((2,), 3.0))
+            assert dynamo_config.error_on_nested_fx_trace is False
+        assert dynamo_config.error_on_nested_fx_trace == before
+
+    def test_ranks_tolerate_a_tracing_peer(self, monkeypatch):
+        import torch._dynamo.config as dynamo_config
+
+        fn = self._compiled()
+        before = dynamo_config.error_on_nested_fx_trace
+        self._tracing(monkeypatch)
+        out = _run([lambda: fn(torch.ones(1)).item(), lambda: fn(torch.zeros(1)).item()])
+        assert out == [3.0, 1.0]
+        assert dynamo_config.error_on_nested_fx_trace == before  # rank 0 runs in this thread
+
+    def test_threaded_spawn_tolerates_a_tracing_peer(self, monkeypatch):
+        from auto_round.parallel.dp.engine import run_threaded_spawn
+
+        fn = self._compiled()
+        self._tracing(monkeypatch)
+        out = [None, None]
+
+        def _go(i):
+            out[i] = fn(torch.full((1,), float(i))).item()
+
+        run_threaded_spawn([lambda: _go(0), lambda: _go(1)])
+        assert out == [1.0, 3.0]
+
+    @pytest.mark.parametrize("entry", ["threaded_spawn", "run_ranks", "search_seam"])
+    def test_process_wide_config_is_held_until_all_threads_joined(self, monkeypatch, entry):
+        """torch<2.12 shares dynamo's config between threads: only the coordinator may save/restore it."""
+        import torch._dynamo
+
+        from auto_round.parallel.dp import engine
+        from auto_round.parallel.dp.search_shard import _run_on_devices
+
+        baseline = set(threading.enumerate())
+        racy_saves = []
+
+        class _SharedConfig:
+            value = True
+
+            @property
+            def error_on_nested_fx_trace(self):
+                # saving the original value once engine threads run means restoring it under a peer
+                if self.value and set(threading.enumerate()) - baseline:
+                    racy_saves.append(threading.current_thread().name)
+                return self.value
+
+            @error_on_nested_fx_trace.setter
+            def error_on_nested_fx_trace(self, value):
+                self.value = value
+
+        config = _SharedConfig()
+        monkeypatch.setattr(torch._dynamo, "config", config)
+        monkeypatch.setattr(engine, "fx_tracing_flag_is_process_wide", lambda: True)
+        barrier = threading.Barrier(2, timeout=30)
+        seen = []
+
+        def _fn():
+            barrier.wait()  # both threads are inside their scopes
+            seen.append(config.value)
+
+        if entry == "threaded_spawn":
+            engine.run_threaded_spawn([_fn, _fn])
+        elif entry == "run_ranks":
+            spmd.run_ranks([_fn, _fn], CPU2, spmd.RankGroup(CPU2, serial_first_phase=False))
+        else:
+            _run_on_devices([_fn, _fn], CPU2)
+        assert seen == [False, False]
+        assert racy_saves == []
+        assert config.value is True
+
+    def test_guard_is_a_noop_with_a_per_thread_flag(self, monkeypatch):
+        import torch._dynamo.config as dynamo_config
+        import torch.fx._symbolic_trace as st
+
+        from auto_round.parallel.dp.engine import tolerate_concurrent_traces
+
+        monkeypatch.setattr(st, "_is_fx_tracing_tls", threading.local(), raising=False)
+        before = dynamo_config.error_on_nested_fx_trace
+        with tolerate_concurrent_traces():
+            assert dynamo_config.error_on_nested_fx_trace == before
+
+    def test_a_per_thread_flag_hides_a_peer_trace(self):
+        import torch.fx._symbolic_trace as st
+
+        from auto_round.parallel.dp.engine import fx_tracing_flag_is_process_wide
+
+        if fx_tracing_flag_is_process_wide():
+            pytest.skip("torch.fx keeps its tracing flag process-wide here (torch<2.14)")
+        fn = self._compiled()
+        out = {}
+
+        def _peer():
+            try:
+                out["y"] = fn(torch.ones(2))
+            except RuntimeError as e:  # pragma: no cover - the race this test rules out
+                out["err"] = str(e)
+
+        with st._is_fx_tracing_context(True):  # this thread "traces"
+            t = threading.Thread(target=_peer)
+            t.start()
+            t.join()
+        assert "err" not in out
+        assert torch.equal(out["y"], torch.full((2,), 3.0))
+
+
+class TestTritonAutotuneSerialization:
+    """Engine threads launching the same Triton autotuned kernel at once.
+
+    ``triton.runtime.autotuner.Autotuner.run`` keeps a launch's arguments in
+    ``self.nargs`` and clears them when it returns; on a cold autotune cache it
+    benchmarks every config from that attribute in the meantime. A stand-in
+    autotuner with the same shared-attribute pattern (and a pause where the
+    benchmark would run) checks that every launch sees its own arguments.
+    """
+
+    @staticmethod
+    def _fake_triton(monkeypatch):
+        import sys
+        import time
+        import types
+
+        class Autotuner:
+            def run(self, *args, **kwargs):
+                self.nargs = args
+                time.sleep(0.005)  # a cold-key benchmark: peers get the GIL meanwhile
+                seen = self.nargs
+                self.nargs = None
+                return seen
+
+        triton = types.ModuleType("triton")
+        runtime = types.ModuleType("triton.runtime")
+        autotuner = types.ModuleType("triton.runtime.autotuner")
+        autotuner.Autotuner = Autotuner
+        triton.runtime = runtime
+        runtime.autotuner = autotuner
+        monkeypatch.setitem(sys.modules, "triton", triton)
+        monkeypatch.setitem(sys.modules, "triton.runtime", runtime)
+        monkeypatch.setitem(sys.modules, "triton.runtime.autotuner", autotuner)
+        return Autotuner
+
+    def test_concurrent_launches_keep_their_own_arguments(self, monkeypatch):
+        from auto_round.parallel.dp.engine import run_threaded_spawn
+
+        tuner = self._fake_triton(monkeypatch)()
+        seen = {}
+        run_threaded_spawn([lambda i=i: seen.__setitem__(i, tuner.run(i)) for i in range(4)])
+        assert seen == {i: (i,) for i in range(4)}
+
+    def test_installs_once(self, monkeypatch):
+        from auto_round.parallel.dp.engine import serialize_triton_autotuning
+
+        autotuner = self._fake_triton(monkeypatch)
+        original = autotuner.run
+        serialize_triton_autotuning()
+        wrapped = autotuner.run
+        serialize_triton_autotuning()
+        assert autotuner.run is wrapped and wrapped is not original
+        assert wrapped.__wrapped__ is original
+
+    @pytest.mark.parametrize("entry", ["threaded_spawn", "run_ranks", "search_seam"])
+    def test_every_engine_entry_point_installs_it(self, monkeypatch, entry):
+        from auto_round.parallel.dp.engine import run_threaded_spawn
+        from auto_round.parallel.dp.search_shard import SearchShardSeam
+
+        autotuner = self._fake_triton(monkeypatch)
+        if entry == "threaded_spawn":
+            run_threaded_spawn([lambda: None])
+        elif entry == "run_ranks":
+            _run([lambda: None, lambda: None])
+        else:
+            SearchShardSeam(CPU2).map(lambda dev, xs: xs, [0, 1])
+        assert getattr(autotuner.run, "_ar_serialized", False)

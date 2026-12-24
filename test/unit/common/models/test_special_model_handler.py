@@ -1179,6 +1179,15 @@ class TestGetPredefinedFixedAttr:
         assert attrs is not None
         assert "has_variable_block_shape" in attrs
 
+    @pytest.mark.parametrize("model_type", ["gemma4_unified_text", "gemma4_text"])
+    def test_gemma4_text_only_returns_attrs(self, model_type):
+        from auto_round.special_model_handler import get_predefined_fixed_attr
+
+        mock_model = MagicMock()
+        mock_model.config.model_type = model_type
+        attrs = get_predefined_fixed_attr(mock_model)
+        assert attrs == {"has_variable_block_shape": True}
+
     def test_unknown_model_type_returns_none(self):
         from auto_round.special_model_handler import get_predefined_fixed_attr
 
@@ -1202,6 +1211,41 @@ class TestGetPredefinedFixedAttr:
         mock_model.config.model_type = None
         attrs = get_predefined_fixed_attr(mock_model)
         assert attrs is None
+
+
+class TestHandleSpecialModelGemma4TextOnly:
+    """Test that text-only Gemma4 configs get the replay attachments."""
+
+    def _model(self, model_type):
+        model = MagicMock()
+        model.config.architectures = None
+        model.config.model_type = model_type
+        return model
+
+    def test_gemma4_text_attaches_rotary_emb(self, monkeypatch):
+        import transformers
+
+        from auto_round.special_model_handler import core, gemma4
+
+        calls = []
+        monkeypatch.setattr(transformers, "__version__", "5.7.0")
+        monkeypatch.setattr(gemma4, "_attach_gemma4_rotary_emb", lambda m: calls.append("attach"))
+        monkeypatch.setattr(gemma4, "_patch_gemma4_model", lambda m: calls.append("patch"))
+        model = self._model("gemma4_text")
+
+        assert core._handle_special_model(model) is model
+        assert calls == ["attach"]
+
+    def test_gemma4_unified_text_attaches_unified_rotary_emb(self, monkeypatch):
+        from auto_round.special_model_handler import core, gemma4
+
+        calls = []
+        monkeypatch.setattr(gemma4, "_attach_gemma4_unified_rotary_emb", lambda m: calls.append("unified"))
+        monkeypatch.setattr(gemma4, "_attach_gemma4_rotary_emb", lambda m: calls.append("base"))
+        model = self._model("gemma4_unified_text")
+
+        assert core._handle_special_model(model) is model
+        assert calls == ["unified"]
 
 
 class TestUpdateModule:

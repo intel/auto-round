@@ -223,8 +223,8 @@ def _build_mixed_fp_quantization_config(
 
     Creates multiple config groups with per-group format strings using compressed_tensors
     QuantizationScheme objects. Override groups (non-default schemes with specific layer
-    targets) come first, and the default group (matching global bits/data_type with
-    targets=["Linear"]) comes last. Top-level format is set to "mixed-precision".
+    targets) that aren't the configured global scheme follow it. The largest group still
+    uses targets=["Linear"] as a catch-all. Top-level format is set to "mixed-precision".
 
     Args:
         scheme_groups: dict mapping (bits, data_type, act_bits) -> list of layer names
@@ -242,15 +242,20 @@ def _build_mixed_fp_quantization_config(
         scheme_groups, ["Linear"] if fallback_key is not None else None, fallback_key
     )
 
-    # Override groups first, fallback group last
+    # Keep the configured global scheme at group_0 without changing which group is the fallback.
     override_groups = []
-    default_group = None
+    fallback_group = None
     for key, layer_names in scheme_groups.items():
         if key == fallback_key:
-            default_group = (key, layer_names)
+            fallback_group = (key, layer_names)
         else:
             override_groups.append((key, layer_names))
-    ordered = override_groups + ([default_group] if default_group else [])
+    global_group = (global_key, scheme_groups[global_key]) if global_key in scheme_groups else None
+    ordered = (
+        ([global_group] if global_group else [])
+        + [group for group in override_groups if group[0] != global_key]
+        + ([fallback_group] if fallback_group and fallback_key != global_key else [])
+    )
 
     config_groups = {}
     group_formats = {}

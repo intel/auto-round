@@ -68,6 +68,7 @@ def _make_mock_model(cls, hparams=None):
         ):
             obj.rope_parameters["original_max_position_embeddings"] = original_max_position_embeddings
     obj.fuse_gate_up_exps = False
+    obj.fuse_qkv = False
     obj.hparams_vision = hparams.get("hparams_vision")
     obj.global_config = hparams.get("global_config", {})
     obj.preprocessor_config = hparams.get("preprocessor_config", {})
@@ -5535,11 +5536,20 @@ class TestHunyuanConversion:
         w.add_expert_shared_count.assert_called_once_with(1)
 
     def test_hunyuan_dense_get_eod_token_id(self):
-        """Test HunYuanModel._get_eod_token_id reads from hparams."""
+        """Test HunYuanModel.set_vocab applies eod_token_id from config."""
+        from auto_round.export.formats.gguf.conversion.base import ModelBase
         from auto_round.export.formats.gguf.conversion.hunyuan import HunYuanModel
 
-        obj = _make_mock_model(HunYuanModel, {"eod_token_id": 120000})
-        assert obj._get_eod_token_id() == 120000
+        obj = _make_mock_model(HunYuanModel, {})
+        (obj.dir_model / "tokenizer.json").write_text("{}", encoding="utf-8")
+        with (
+            patch.object(ModelBase, "load_hparams", return_value={"eod_token_id": 120000}),
+            patch.object(obj, "get_vocab_base", return_value=([], [], "default")),
+            patch("auto_round.export.formats.gguf.conversion.hunyuan.gguf.SpecialVocab"),
+        ):
+            obj.set_vocab()
+        assert obj.hparams["eod_token_id"] == 120000
+        obj.gguf_writer.add_eos_token_id.assert_called_once_with(120000)
 
     def test_hunyuan_vl_vision_set_gguf_parameters(self):
         """Test HunyuanVLVisionModel.set_gguf_parameters writes vision projector fields."""

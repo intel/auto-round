@@ -1462,6 +1462,7 @@ class BaseOrchestrator:
         self._resolve_formats()
         self._patch_model()
         self._build_layer_config()
+        self._assert_export_format_supported()
 
         # Reclaim temporaries from Phases 1-4 (scheme resolution, format
         # parsing, model patching, layer-config walk) before Phase 5
@@ -2124,6 +2125,7 @@ class BaseOrchestrator:
         if isinstance(self.formats, str):
             self.formats = self._resolve_format_string(self.formats)
             self.compress_context.formats = self.formats
+        self._assert_export_format_supported()
         for output_format in self.formats:
             save_folder = _get_save_folder_name(output_format)
             if self.act_bits <= 8 and output_format.is_fake():
@@ -2267,27 +2269,57 @@ class BaseOrchestrator:
         """Comma-joined format names for policy checks (8-bit asym scoping)."""
         return _formats_policy_string_of(self.formats)
 
-    def _assert_w8_asym_exportable(self) -> None:
-        """Re-check the 8-bit asym policy once the export format is final.
+    def _assert_export_format_supported(self) -> None:
+        """Validate that the resolved export format(s) support the quantization config.
 
-        Construction-time validation runs before ``quantize_and_save(format=...)``
-        may supply the format, so it is conservative (native semantics). Re-check
-        here with the actual format: llm_compressor exports keep W8 asym."""
+        Checks:
+        1. 8-bit asymmetric weight quantization policy once the export format is final
+           (llm_compressor / fake exports keep W8 asym; others refuse unless AR_ALLOW_W8_ASYM).
+        2. ``auto_gptq`` bit/asym combinations with loader support.
+        """
         from auto_round import envs
+        from auto_round.export.formats.gptq.format import AutoGPTQFormat
         from auto_round.schemes import format_allows_w8_asym
+        from auto_round.utils import check_to_quantized
 
-        if envs.AR_ALLOW_W8_ASYM or format_allows_w8_asym(self._formats_policy_string()):
+        formats = getattr(self, "formats", None) or ()
+        if not formats:
             return
-        if getattr(self, "data_type", None) == "int" and getattr(self, "bits", None) == 8:
-            if getattr(self, "sym", None) is False:
-                raise ValueError(
-                    "8-bit asymmetric weight quantization is not supported for format "
-                    f"'{self._formats_policy_string()}': vLLM serves W8 GPTQ-format weights "
-                    "symmetric-only and Marlin supports zero points at 4 bits only. Use a "
-                    "symmetric 8-bit scheme (drop --asym), an asymmetric width of 7 bits or "
-                    "fewer, format 'auto_round:llm_compressor' (compressed-tensors serves W8 "
-                    "asym), or set AR_ALLOW_W8_ASYM=1 to skip this check."
+
+        if self.scheme_context.is_block_wfp8():
+            allowed_formats = {"fp8", "llm_compressor"}
+            unsupported_formats = [fmt.output_format for fmt in formats if fmt.output_format not in allowed_formats]
+            if unsupported_formats:
+                error_message = (
+                    "FP8_BLOCK only supports 'fp8' and 'llm_compressor' export formats, "
+                    f"but got {', '.join(unsupported_formats)}. Please switch to 'fp8' or 'llm_compressor'."
                 )
+                logger.error("%s Export aborted.", error_message)
+                raise ValueError(error_message)
+
+        if not (envs.AR_ALLOW_W8_ASYM or format_allows_w8_asym(self._formats_policy_string())):
+            if getattr(self, "data_type", None) == "int" and getattr(self, "bits", None) == 8:
+                if getattr(self, "sym", None) is False:
+                    raise ValueError(
+                        "8-bit asymmetric weight quantization is not supported for format "
+                        f"'{self._formats_policy_string()}': vLLM serves W8 GPTQ-format weights "
+                        "symmetric-only and Marlin supports zero points at 4 bits only. Use a "
+                        "symmetric 8-bit scheme (drop --asym), an asymmetric width of 7 bits or "
+                        "fewer, format 'auto_round:llm_compressor' (compressed-tensors serves W8 "
+                        "asym), or set AR_ALLOW_W8_ASYM=1 to skip this check."
+                    )
+
+        gptq_formats = [
+            fmt for fmt in formats if isinstance(fmt, AutoGPTQFormat) and not fmt.output_format.startswith("auto_round")
+        ]
+        if not gptq_formats or not self.layer_config:
+            return
+        for fmt in gptq_formats:
+            for layer_name, cfg in self.layer_config.items():
+                if check_to_quantized(cfg):
+                    AutoGPTQFormat.validate_supported_config(
+                        cfg, output_format=fmt.output_format, layer_name=layer_name
+                    )
 
     def quantize_and_save(
         self,
@@ -2353,41 +2385,52 @@ class BaseOrchestrator:
         if isinstance(self.formats, str):
             self.formats = self._resolve_format_string(self.formats)
             self.compress_context.formats = self.formats
-        self._assert_w8_asym_exportable()
+        self._assert_export_format_supported()
         # Derive descriptive export dir after post_init so scheme-resolved attrs are available.
         _fmt_str = format or (self.formats if isinstance(self.formats, str) else "")
         output_dir = self._get_export_dir(output_dir, _fmt_str)
         self.output_dir = output_dir
         self.compress_context.output_dir = output_dir
-        if self.static_attention_dtype is not None:
-            from auto_round.experimental.attention import attention_quant_ctx
+        if hasattr(self.shard_writer, "check_disk_space_budget"):
+            self.shard_writer.check_disk_space_budget()
+        try:
+            if self.static_attention_dtype is not None:
+                from auto_round.experimental.attention import attention_quant_ctx
 
-            with attention_quant_ctx(
-                self.model_context.model,
-                static_attention_dtype=self.static_attention_dtype,
-                static_attention_granularity=self.static_attention_granularity,
-            ):
+                with attention_quant_ctx(
+                    self.model_context.model,
+                    static_attention_dtype=self.static_attention_dtype,
+                    static_attention_granularity=self.static_attention_granularity,
+                ):
+                    self.quantize()
+                    self.model_context.quantized = True
+            elif self.static_kv_dtype is not None:
+                from auto_round.experimental.kv_cache import kvcache_quant_context
+
+                with kvcache_quant_context(
+                    self.model_context.model,
+                    static_kv_dtype=self.static_kv_dtype,
+                    static_kv_granularity=self.static_kv_granularity,
+                ):
+                    self.quantize()
+                    self.model_context.quantized = True
+            else:
                 self.quantize()
                 self.model_context.quantized = True
-        elif self.static_kv_dtype is not None:
-            from auto_round.experimental.kv_cache import kvcache_quant_context
 
-            with kvcache_quant_context(
-                self.model_context.model,
-                static_kv_dtype=self.static_kv_dtype,
-                static_kv_granularity=self.static_kv_granularity,
-            ):
-                self.quantize()
-                self.model_context.quantized = True
-        else:
-            self.quantize()
-            self.model_context.quantized = True
+            # Ensure ShardWriter is ready before saving (deferred from post_init).
+            self._ensure_shard_writer()
 
-        # Ensure ShardWriter is ready before saving (deferred from post_init).
-        self._ensure_shard_writer()
-
-        # Save the quantized model in the specified format_list
-        model, folders = self.save_quantized(output_dir, inplace=inplace, return_folders=True, **kwargs)
+            # Save the quantized model in the specified format_list
+            model, folders = self.save_quantized(output_dir, inplace=inplace, return_folders=True, **kwargs)
+        except BaseException:
+            staging_writer = getattr(self.model_context.model, "_gguf_staging_writer", None)
+            if staging_writer is not None and not staging_writer.should_retain_on_failure():
+                try:
+                    staging_writer.cleanup()
+                except Exception as exc:
+                    logger.warning("Failed to clean up GGUF staging directory after error: %s", exc)
+            raise
         device_manager.log_memory_summary()
 
         # Only now -- after the full export (packing pass, config/tokenizer

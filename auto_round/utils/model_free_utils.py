@@ -529,7 +529,7 @@ class _PatternMatcher:
         for pattern, config in layer_config.items():
             try:
                 self._compiled_lc.append((re.compile(to_standard_regex(pattern)), None, config))
-            except re.error:
+            except (ValueError, re.error):
                 self._compiled_lc.append((None, pattern, config))
 
         self._ignore_cache: dict[str, bool] = {}
@@ -3325,8 +3325,8 @@ def _build_mxfp_quantization_config(
         return qconfig
 
     # Mixed precision: build one config_group per distinct (bits, data_type).
-    # Explicit groups come first and the catch-all group last, ordered by
-    # descending bit-width so that the higher-precision group gets the lower index.
+    # The configured default comes first; remaining explicit groups retain their
+    # descending bit-width order, with a different catch-all group last.
     default_key = (bits, default_data_type)
     fallback_key = None
     if default_key in scheme_groups:
@@ -3340,7 +3340,12 @@ def _build_mxfp_quantization_config(
         reverse=True,
     )
     fallback_item = (fallback_key, scheme_groups[fallback_key]) if fallback_key is not None else None
-    ordered = override_items + ([fallback_item] if fallback_item else [])
+    default_item = (default_key, scheme_groups[default_key]) if default_key in scheme_groups else None
+    ordered = (
+        ([default_item] if default_item else [])
+        + [item for item in override_items if item[0] != default_key]
+        + ([fallback_item] if fallback_item and fallback_key != default_key else [])
+    )
 
     config_groups: dict = {}
     group_formats: dict[str, str] = {}

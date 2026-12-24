@@ -1090,6 +1090,8 @@ def parse_layer_config_arg(s: str) -> dict:
         return "".join(escaped)
 
     s = strip_matching_quotes(s)
+    if not s.lstrip().startswith("{"):
+        raise ValueError("--layer_config must parse to a dictionary")
 
     # 1. Prefer strict JSON.
     try:
@@ -1148,10 +1150,7 @@ def parse_layer_config_arg(s: str) -> dict:
 
         return result
 
-    result = parse_dict()
-    if not isinstance(result, dict):
-        raise ValueError("--layer_config must parse to a dictionary")
-    return result
+    return parse_dict()
 
 
 def compress_layer_names(names: list) -> str:
@@ -1572,7 +1571,15 @@ def apply_checkpoint_conversion_mapping(name: str, key_mapping: dict[str, str]) 
         if isinstance(target_patterns, str):
             target_patterns = [target_patterns]
         for target_pattern in target_patterns:
-            name, n_replace = re.subn(source_pattern, target_pattern, name)
+            try:
+                name, n_replace = re.subn(source_pattern, target_pattern, name)
+            except re.error:
+                logger.debug(
+                    "Skipping invalid checkpoint conversion regex '%s' -> '%s'.",
+                    source_pattern,
+                    target_pattern,
+                )
+                continue
             if n_replace > 0:
                 break
     return name
