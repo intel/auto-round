@@ -163,7 +163,8 @@ class MXQuantLinearBase(QModuleBase):
 
         qdq_weight = self.dequant_weight_online()
         qdq_weight = qdq_weight.to(input.dtype)
-        out = torch.nn.functional.linear(input, qdq_weight, self.bias)
+        bias = self.bias.to(input.dtype) if self.bias is not None else None
+        out = torch.nn.functional.linear(input, qdq_weight, bias)
         return out
 
     @classmethod

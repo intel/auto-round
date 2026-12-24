@@ -28,6 +28,7 @@ import torch
 from auto_round.data_type.mxfp import quant_element, quant_mx_rceil
 
 _E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+_E2M1_CODEBOOK = (*_E2M1_MAGNITUDES, *(-value for value in _E2M1_MAGNITUDES))
 _SUPPORTED_DECODE_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 _SUPPORTED_PACKED_DTYPES = (torch.float16, torch.bfloat16)
 
@@ -259,13 +260,8 @@ class NunchakuMXFP4Packer:
         return dequantized[:n, :k].contiguous()
 
 
-def _broadcast_scales(scales: torch.Tensor, shape: torch.Size, *, device: torch.device) -> torch.Tensor:
-    """Apply the codec scale layout contract.
-
-    A scalar scale is global. A scale tensor with one fewer dimension than the
-    values is group-aligned by appending a trailing singleton. A scale tensor
-    with equal rank uses ordinary PyTorch broadcasting. Other ranks are invalid.
-    """
+def _align_scales(scales: torch.Tensor, shape: torch.Size, *, device: torch.device) -> torch.Tensor:
+    """Validate and rank-align ``scales`` for broadcasting to ``shape`` without materializing."""
 
     if not isinstance(scales, torch.Tensor):
         raise ValueError("scales must be a torch.Tensor")
@@ -291,11 +287,27 @@ def _broadcast_scales(scales: torch.Tensor, shape: torch.Size, *, device: torch.
             f"rank {tensor_ndim - 1} for group alignment, or rank {tensor_ndim} for ordinary broadcasting"
         )
     try:
-        return torch.broadcast_to(aligned_scales, shape)
+        broadcast_shape = torch.broadcast_shapes(aligned_scales.shape, shape)
     except RuntimeError as exc:
         raise ValueError(
             f"scales shape {tuple(scales.shape)} with {layout} layout cannot broadcast to tensor shape {tuple(shape)}"
         ) from exc
+    if broadcast_shape != tuple(shape):
+        raise ValueError(
+            f"scales shape {tuple(scales.shape)} with {layout} layout cannot broadcast to tensor shape {tuple(shape)}"
+        )
+    return aligned_scales
+
+
+def _broadcast_scales(scales: torch.Tensor, shape: torch.Size, *, device: torch.device) -> torch.Tensor:
+    """Apply the codec scale layout contract.
+
+    A scalar scale is global. A scale tensor with one fewer dimension than the
+    values is group-aligned by appending a trailing singleton. A scale tensor
+    with equal rank uses ordinary PyTorch broadcasting. Other ranks are invalid.
+    """
+
+    return torch.broadcast_to(_align_scales(scales, shape, device=device), shape)
 
 
 def _validate_codes(codes: torch.Tensor, *, maximum: int) -> None:
@@ -335,13 +347,17 @@ def decode_e2m1(codes: torch.Tensor, scales: torch.Tensor, dtype: torch.dtype = 
     _validate_codes(codes, maximum=15)
     if dtype not in _SUPPORTED_DECODE_DTYPES:
         raise ValueError("dtype must be one of torch.float16, torch.bfloat16, torch.float32, or torch.float64")
-    expanded_scales = _broadcast_scales(scales, codes.shape, device=codes.device)
-    codebook = torch.tensor(
-        (*_E2M1_MAGNITUDES, *(-value for value in _E2M1_MAGNITUDES)),
-        dtype=dtype,
-        device=codes.device,
-    )
-    return codebook[codes.to(torch.long)] * expanded_scales.to(dtype)
+    aligned_scales = _align_scales(scales, codes.shape, device=codes.device)
+    compute_dtype = torch.promote_types(torch.float32, torch.promote_types(dtype, aligned_scales.dtype))
+    if aligned_scales.dtype != compute_dtype:
+        aligned_scales = aligned_scales.to(compute_dtype)
+    codebook = torch.tensor(_E2M1_CODEBOOK, dtype=compute_dtype, device=codes.device)
+    decoded = codebook.index_select(0, codes.reshape(-1).to(torch.long)).reshape(codes.shape)
+    if compute_dtype == dtype:
+        return decoded.mul_(aligned_scales)
+    out = torch.empty(codes.shape, dtype=dtype, device=codes.device)
+    torch.mul(decoded, aligned_scales, out=out)
+    return out
 
 
 def encode_ue8m0(scales: torch.Tensor) -> torch.Tensor:

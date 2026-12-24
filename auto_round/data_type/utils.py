@@ -415,6 +415,15 @@ def compute_optimized_init_scale(
     return search_fn(weight_reshape, bits, imatrix)
 
 
+def divide_for_int_quantization(tensor: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Keep FP16 codes finite before rounding and clamping."""
+    if tensor.dtype == scale.dtype == torch.float16:
+        # Preserve FP16 rounding for representable quotients.
+        limit = torch.finfo(torch.float16).max
+        return (tensor / scale.float()).clamp(-limit, limit).to(torch.float16)
+    return tensor / scale
+
+
 def round_ste(x: torch.Tensor):
     """Straight-Through Estimator for rounding.
 

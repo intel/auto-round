@@ -326,6 +326,52 @@ def test_whole_model_freezes_base_and_clears_placement(tmp_path, use_teacher, tu
     assert all(2 in ids for ids, _ in model.calls)
 
 
+@pytest.mark.parametrize("use_teacher", [False, True])
+@pytest.mark.parametrize("optimizer", ["signround", "adamw"])
+def test_qad_gradient_accumulation_matches_full_batch(tmp_path, use_teacher, optimizer):
+    base_model = _TinyLM()
+    input_ids = torch.tensor([[1, 3, 4, 5], [1, 4, 0, 0], [1, 5, 6, 0], [1, 0, 0, 0], [1, 6, 7, 0]])
+    samples = _calibrator()._model_input_samples(input_ids, input_ids.ne(0).long())
+
+    def run(batch_size):
+        model = copy.deepcopy(base_model)
+        quantizer = _quantizer(
+            tmp_path / str(batch_size),
+            qad_kd_weight=int(use_teacher),
+            qad_ce_weight=1,
+            optimizer=optimizer,
+            gradient_accumulate_steps=(len(samples) + batch_size - 1) // batch_size,
+        )
+        quantizer.iters = 1
+        quantizer.calibration_context.batch_size = batch_size
+        quantizer.calibration_context.nsamples = len(samples)
+        losses, gradients = [], []
+        original_backward = quantizer._scale_loss_and_backward
+        original_step = quantizer._step
+
+        def backward(scaler, loss):
+            losses.append(loss.detach())
+            return original_backward(scaler, loss)
+
+        def step(scaler, optimizer, lr_schedule):
+            gradients.append(model.proj.value.grad.detach().clone())
+            return original_step(scaler, optimizer, lr_schedule)
+
+        quantizer._scale_loss_and_backward = backward
+        quantizer._step = step
+        composer = object.__new__(AlgorithmComposer)
+        composer._run_tuning(model, lambda: quantizer.quantize_model(model, samples, device="cpu"))
+        assert len(gradients) == 1
+        return torch.stack(losses).sum(), gradients[0]
+
+    full_loss, full_gradient = run(len(samples))
+    assert torch.count_nonzero(full_gradient)
+    for batch_size in (1, 3):
+        split_loss, split_gradient = run(batch_size)
+        torch.testing.assert_close(split_loss, full_loss)
+        torch.testing.assert_close(split_gradient, full_gradient, atol=1e-5, rtol=1e-4)
+
+
 @pytest.mark.parametrize("config_cls", [SignRoundConfig, SignRoundV2Config, AdamRoundConfig])
 def test_enable_qad_routes_to_whole_model(config_cls):
     composer = AlgorithmComposer([config_cls(enable_qad=True, iters=2, nblocks=1, lfq_top_k=5)])
