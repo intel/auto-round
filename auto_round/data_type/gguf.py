@@ -16,7 +16,12 @@ from collections.abc import Callable
 import torch
 
 from auto_round.data_type.register import register_dtype
-from auto_round.data_type.utils import reshape_pad_tensor_by_group_size, revert_tensor_by_pad, round_ste
+from auto_round.data_type.utils import (
+    divide_for_int_quantization,
+    reshape_pad_tensor_by_group_size,
+    revert_tensor_by_pad,
+    round_ste,
+)
 from auto_round.export.formats.gguf.config import GGML_QUANT_SIZES, QK_K
 from auto_round.export.formats.gguf.packing import (
     _LARGE_TENSOR_BYTES_THRESHOLD,
@@ -149,7 +154,7 @@ def quant_tensor_asym_float_zp(
     # so the zero point has to be added *before* rounding. Rounding ``tensor / scale``
     # first and adding the fractional ``zp`` afterwards puts the values on the grid
     # ``k * scale``, which q4_1/q5_1 cannot store, so the export rounds them again.
-    q = torch.clamp(round_ste(tensor / scale + zp + v), 0, maxq)
+    q = torch.clamp(round_ste(divide_for_int_quantization(tensor, scale).float() + zp.float() + v), 0, maxq)
     qdq_result = (scale * (q - zp)).to(tensor.dtype)
     qdq_result = revert_tensor_by_pad(qdq_result, orig_shape=orig_shape, pad_len=pad_len)
     return qdq_result, scale, zp
@@ -204,10 +209,9 @@ def quant_tensor_asym_float_zp_rtn(
     scale = scale.unsqueeze(-1)
     zp = zp.unsqueeze(-1)
 
-    # Cast to float32 for stable inplace math, then back to original dtype
-    if tensor.dtype != torch.float32:
-        tensor = tensor.float()
-    inverse_scale = get_reciprocal(scale)
+    # Use a private float32 buffer and compute the FP16 scale's reciprocal in float32.
+    tensor = tensor.to(torch.float32, copy=True)
+    inverse_scale = get_reciprocal(scale.float() if scale.dtype == torch.float16 else scale)
     # Add the floating zero point before rounding so ``q`` is the integer GGUF stores
     # (see ``quant_tensor_asym_float_zp``).
     tensor.mul_(inverse_scale).add_(zp).round_().clamp_(0, maxq).sub_(zp).mul_(scale)
@@ -997,7 +1001,7 @@ def quant_tensor_gguf_sym_dq(
     inverse_scale = get_reciprocal(scale)
     # int_w = round_ste(tensor * inverse_scale).clip(-maxq, maxq - 1) + maxq
     # qdq_result = (scale * (int_w - zp)).to(orig_dtype)
-    tensor = round_ste(tensor.mul_(inverse_scale) + v).clamp_(-maxq, maxq - 1)
+    tensor = round_ste(tensor * inverse_scale + v).clamp_(-maxq, maxq - 1)
     tensor = tensor.mul_(scale).to(orig_dtype)
     tensor = revert_tensor_by_pad(tensor, orig_shape=orig_shape, pad_len=pad_len)
 
