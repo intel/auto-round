@@ -149,7 +149,9 @@ class QuantLinear(nn.Module):
     def pack(self, linear, scales, zeros=None, g_idx=None, global_scale=None, input_global_scale=None, device=None):
         device = get_packing_device(device)
         if getattr(linear, "bias", None) is not None:
-            self.bias = linear.bias.detach().to(torch.float16)
+            # Keep the model's bias dtype (e.g. BF16) instead of forcing FP16,
+            # which breaks inference with a BF16 input.
+            self.bias = linear.bias.detach()
 
         W = linear.weight.data.detach().to(device)
         if type(linear) == nn.Conv2d:
