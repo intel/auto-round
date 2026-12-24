@@ -32,6 +32,7 @@ def test_fp8_block_export_format_policy(monkeypatch, caplog, group_size):
     compressor.scheme_context.group_size = group_size
     compressor.formats = [SimpleNamespace(output_format="fp8"), SimpleNamespace(output_format="llm_compressor")]
     monkeypatch.setattr("auto_round.envs.AR_ALLOW_W8_ASYM", True)
+    monkeypatch.setattr("auto_round.compressors.base.logger.propagate", True)
 
     compressor._assert_export_format_supported()
 
