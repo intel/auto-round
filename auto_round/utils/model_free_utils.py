@@ -40,7 +40,6 @@ from auto_round.export.formats.compressed_tensors.utils import (
     ignore_fused_experts_for_vllm as _ignore_fused_experts_for_vllm,
 )
 from auto_round.export.formats.compressed_tensors.utils import normalize_expert_groups as _normalize_expert_groups
-from auto_round.export.formats.compressed_tensors.utils import select_fallback_group
 from auto_round.logger import logger
 from auto_round.schemes import PRESET_SCHEMES, QuantizationScheme, preset_name_to_scheme
 from auto_round.utils.common import _normalize_tensor_name_for_warning, to_standard_regex
@@ -3229,7 +3228,6 @@ def _build_mxfp_quantization_config(
     quantized_layers: list[str],
     ignored_layers: list[str],
     layer_config: dict | None = None,
-    largest_group_fallback: bool = True,
 ) -> dict:
     """Build a compressed-tensors / llm-compressor style quantization_config
     dict for MXFP4 / MXFP8 model-free output, including mixed-precision cases.
@@ -3238,10 +3236,11 @@ def _build_mxfp_quantization_config(
     data_type (e.g. some layers are MXFP8 while the default is MXFP4, or
     some layers use NVFP4_E5M3 while the default is MXFP8), the function
     creates one ``config_group`` per distinct ``(bits, data_type)`` pair.
-    When a default group exists, the largest group (or the default group when
-    ``largest_group_fallback`` is False) uses ``targets=["Linear"]`` as a
-    catch-all and the others list their layers explicitly.  The top-level
-    ``"format"`` is set to ``"mixed-precision"`` when more than one group is produced.
+    When a default group exists, it owns the ``["Linear"]`` catch-all and keeps
+    its explicit layer targets as well, so renamed/fused modules or LinearBase
+    subclasses whose class name lacks ``Linear`` still match their scheme; the
+    other groups list their layers explicitly.  The top-level ``"format"`` is
+    set to ``"mixed-precision"`` when more than one group is produced.
 
     Mirrors the per-group format produced by
     :mod:`auto_round.export.formats.compressed_tensors.float`.
@@ -3328,12 +3327,16 @@ def _build_mxfp_quantization_config(
     # Explicit groups come first and the catch-all group last, ordered by
     # descending bit-width so that the higher-precision group gets the lower index.
     default_key = (bits, default_data_type)
-    fallback_key = None
-    if default_key in scheme_groups:
-        fallback_key = select_fallback_group(scheme_groups, default_key) if largest_group_fallback else default_key
+    fallback_key = default_key if default_key in scheme_groups else None
     group_targets = assign_config_group_targets(
         scheme_groups, ["Linear"] if fallback_key is not None else None, fallback_key
     )
+    if fallback_key is not None:
+        # Keep explicit targets next to the class catch-all: renamed/fused modules
+        # or LinearBase subclasses whose class name lacks "Linear" only match exact names.
+        group_targets[fallback_key] = list(
+            dict.fromkeys(group_targets[fallback_key] + list(scheme_groups[fallback_key]))
+        )
     override_items = sorted(
         [(key, layers) for key, layers in scheme_groups.items() if key != fallback_key],
         key=lambda x: x[0][0],
@@ -3714,8 +3717,6 @@ def _build_quantization_config(
             quantized_layers=quantized_layers,
             ignored_layers=ignored_layers,
             layer_config=layer_config,
-            # Source conversion treats the catch-all group as the default MXFP scheme.
-            largest_group_fallback=source_quant_config is None,
         )
         source_ct = _source_config_to_ct(source_quant_config)
         if source_ct:
