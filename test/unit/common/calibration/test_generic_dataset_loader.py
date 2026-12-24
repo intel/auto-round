@@ -756,3 +756,25 @@ class TestUltraDataAgentDataset:
 
         assert calls == ["cfg1", "cfg2"]
         assert len(ds) == 2
+
+    @pytest.mark.parametrize("num_option", ["", ":num=16"])
+    def test_multi_config_plus_syntax_samples_every_config(self, tokenizer, monkeypatch, num_option):
+        # Each config alone can fill nsamples, so an unmixed concatenation would only use the first one.
+        texts = {"cfg1": "abcd", "cfg2": "efgh"}
+
+        def _mock_load_dataset(dataset_name, **kwargs):
+            return Dataset.from_dict({"text": [texts[kwargs["name"]]] * 100}).to_iterable_dataset()
+
+        monkeypatch.setattr(cd, "load_dataset", _mock_load_dataset)
+        monkeypatch.setenv("AR_DISABLE_DATASET_SUBPROCESS", "1")
+        monkeypatch.setenv("AR_CALIB_DATA_MULTIPLIER", "1")
+
+        ds = cd.get_dataset(
+            tokenizer,
+            seqlen=4,
+            dataset_name=f"custom/repo:config=cfg1+cfg2{num_option}:fields=text",
+            nsamples=16,
+        )
+
+        assert len(ds) == 16
+        assert {int(row["input_ids"][0]) for row in ds} == {ord("a"), ord("e")}
