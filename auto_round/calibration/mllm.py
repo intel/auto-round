@@ -53,6 +53,7 @@ class MLLMCalibrator(LLMCalibrator):
         from transformers import PreTrainedModel
 
         from auto_round.compressors.mllm.dataset import get_mllm_dataloader
+        from auto_round.compressors.mllm.processor import LlavaProcessor
         from auto_round.compressors.mllm.template import get_template
         from auto_round.special_model_handler import MISTRAL_3_2_MODELS, NOT_SUPPORT_ONLY_TEXT_MODELS
         from auto_round.utils.model import resolve_model_type
@@ -111,6 +112,9 @@ class MLLMCalibrator(LLMCalibrator):
             if dataset is None:
                 dataset = template_obj.default_dataset
 
+        missing_llava_image_processor = (
+            template_obj is not None and isinstance(template_obj.processor, LlavaProcessor) and image_processor is None
+        )
         if isinstance(dataset, str):
             dataset = strip_dataset_spec_whitespace(dataset)
             # Switch text-only dataset to MLLM dataset when quant_nontext_module=True,
@@ -156,6 +160,8 @@ class MLLMCalibrator(LLMCalibrator):
                     tokenizer, self.seqlen, dataset, self.seed, bs, nsamples, trust_remote_code=self.trust_remote_code
                 )
             else:
+                if missing_llava_image_processor:
+                    raise ValueError("LLaVA multimodal calibration requires a loaded image processor.")
                 orig_bs = self.batch_size
                 (
                     self.dataloader,
@@ -191,6 +197,14 @@ class MLLMCalibrator(LLMCalibrator):
                     "Raw calibration records require a loaded multimodal processor. "
                     "Use a text dataset name or supply tokenized batches."
                 )
+
+            if (
+                missing_llava_image_processor
+                and isinstance(data, dict)
+                and "text" in data
+                and data.get("image") is not None
+            ):
+                raise ValueError("LLaVA image calibration records require a loaded image processor.")
 
             try:
                 if isinstance(data, str):

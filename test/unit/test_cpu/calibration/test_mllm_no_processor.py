@@ -98,3 +98,27 @@ def test_existing_template_without_hf_processor(calibrator, monkeypatch):
 
     get_mllm_dataloader.assert_called_once()
     calibrator.model.assert_called_once()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("dataset", "quant_nontext", "message"),
+    [
+        ("NeelNanda/pile-10k", True, "multimodal calibration"),
+        ("liuhaotian/llava_conv_58k", False, "multimodal calibration"),
+        ([{"text": "describe", "image": "image.png"}], False, "image calibration records"),
+    ],
+)
+def test_llava_image_calibration_requires_image_processor(calibrator, monkeypatch, dataset, quant_nontext, message):
+    from auto_round.compressors.mllm.processor import LlavaProcessor
+
+    # Avoid loading the optional LLaVA package while selecting its real template.
+    monkeypatch.setattr(LlavaProcessor, "post_init", Mock())
+    calibrator.template = "llava"
+    calibrator.dataset = dataset
+    calibrator.quant_nontext_module = quant_nontext
+
+    with pytest.raises(ValueError, match=message + " require[s]? a loaded image processor"):
+        calibrator.calib(nsamples=1, bs=1)
+
+    calibrator.model.assert_not_called()
