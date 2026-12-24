@@ -20,14 +20,17 @@ from auto_round.algorithms.config_resolver import _split_entry_kwargs
 from auto_round.compressors.builder import _resolve_rtn_config
 
 
-def test_fp8_block_export_format_policy(monkeypatch, caplog):
+@pytest.mark.parametrize("group_size", [(128, 128), (64, 128)])
+def test_fp8_block_export_format_policy(monkeypatch, caplog, group_size):
     from types import SimpleNamespace
 
     from auto_round.compressors.base import BaseOrchestrator
+    from auto_round.schemes import preset_name_to_scheme
 
     compressor = BaseOrchestrator.__new__(BaseOrchestrator)
+    compressor.scheme_context = preset_name_to_scheme("FP8_BLOCK")
+    compressor.scheme_context.group_size = group_size
     compressor.formats = [SimpleNamespace(output_format="fp8"), SimpleNamespace(output_format="llm_compressor")]
-    monkeypatch.setattr("auto_round.compressors.base.scheme_to_preset_name", lambda _: "FP8_BLOCK")
     monkeypatch.setattr("auto_round.envs.AR_ALLOW_W8_ASYM", True)
 
     compressor._assert_export_format_supported()
@@ -36,7 +39,27 @@ def test_fp8_block_export_format_policy(monkeypatch, caplog):
     with pytest.raises(ValueError, match="FP8_BLOCK only supports 'fp8' and 'llm_compressor'"):
         compressor._assert_export_format_supported()
 
-    assert "Quantization aborted before starting" in caplog.text
+    assert "Export aborted" in caplog.text
+
+
+def test_fp8_block_two_step_save_rejects_unsupported_format(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from auto_round.compressors.base import BaseOrchestrator
+    from auto_round.schemes import preset_name_to_scheme
+
+    compressor = BaseOrchestrator.__new__(BaseOrchestrator)
+    compressor.model_context = SimpleNamespace(model=SimpleNamespace(parameters=list), quantized=True)
+    compressor.compress_context = SimpleNamespace(output_dir=None, formats=None)
+    compressor.scheme_context = preset_name_to_scheme("FP8_BLOCK")
+    monkeypatch.setattr(
+        compressor,
+        "_resolve_format_string",
+        lambda format_string: [SimpleNamespace(output_format=format_string)],
+    )
+
+    with pytest.raises(ValueError, match="Please switch to 'fp8' or 'llm_compressor'"):
+        compressor.save_quantized(output_dir=str(tmp_path), format="auto_round")
 
 
 def test_alg_configs_annotation_covers_supported_inputs():

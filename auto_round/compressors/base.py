@@ -2124,6 +2124,7 @@ class BaseOrchestrator:
         if isinstance(self.formats, str):
             self.formats = self._resolve_format_string(self.formats)
             self.compress_context.formats = self.formats
+        self._assert_export_format_supported()
         for output_format in self.formats:
             save_folder = _get_save_folder_name(output_format)
             if self.act_bits <= 8 and output_format.is_fake():
@@ -2284,15 +2285,15 @@ class BaseOrchestrator:
         if not formats:
             return
 
-        if scheme_to_preset_name(self.scheme_context) == "FP8_BLOCK":
+        if self.scheme_context.is_block_wfp8():
             allowed_formats = {"fp8", "llm_compressor"}
             unsupported_formats = [fmt.output_format for fmt in formats if fmt.output_format not in allowed_formats]
             if unsupported_formats:
                 error_message = (
                     "FP8_BLOCK only supports 'fp8' and 'llm_compressor' export formats, "
-                    f"but got {', '.join(unsupported_formats)}."
+                    f"but got {', '.join(unsupported_formats)}. Please switch to 'fp8' or 'llm_compressor'."
                 )
-                logger.error("%s Quantization aborted before starting.", error_message)
+                logger.error("%s Export aborted.", error_message)
                 raise ValueError(error_message)
 
         if not (envs.AR_ALLOW_W8_ASYM or format_allows_w8_asym(self._formats_policy_string())):
