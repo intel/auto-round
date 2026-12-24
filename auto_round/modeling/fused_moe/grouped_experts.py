@@ -356,7 +356,12 @@ def _forward_is_standard(module: nn.Module, expected: Callable[..., Any]) -> boo
     )
 
 
-def _projection_is_supported(layer: nn.Module) -> bool:
+def _projection_is_supported(layer: nn.Module, *, row_independent_act: bool = True) -> bool:
+    """Whether a projection's forward is the standard Linear / WrapperLinear one with no hooks beyond
+    accelerate's alignment ones. With ``row_independent_act`` (the grouped path), its activation
+    quantisation must also give each expert's rows the scale they would get alone; the per-expert loop's
+    recompute in backward (``_expert_replay_safe``) runs each expert on its own rows and passes False.
+    """
     if type(layer) is nn.Linear:
         if not _forward_is_standard(layer, nn.Linear.forward):
             return False  # an instance-level forward override must not be bypassed
@@ -400,7 +405,9 @@ def _projection_is_supported(layer: nn.Module) -> bool:
         getattr(layer._qdq_act, "__func__", None) is not _WRAPPER_LINEAR_CLS._qdq_act
     ):
         return False
-    return not (getattr(layer, "enable_act_quant", False) and not _act_quant_is_row_independent(layer))
+    return not (
+        row_independent_act and getattr(layer, "enable_act_quant", False) and not _act_quant_is_row_independent(layer)
+    )
 
 
 def _compute_device(layer: nn.Module) -> torch.device:

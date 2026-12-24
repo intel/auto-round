@@ -1,4 +1,4 @@
-# Nightly CUDA pipeline: runs the slower CUDA integration + e2e suites
+# Nightly CUDA pipeline: runs the slower CUDA integration suites
 # (sglang, llmc, vllm) that are excluded from the fast PR unit-test pipeline
 # (unit-test-cuda.yml). Scheduled daily only; can also be triggered manually
 # from the Azure DevOps UI.
