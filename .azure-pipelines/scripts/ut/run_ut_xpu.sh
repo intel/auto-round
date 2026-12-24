@@ -116,8 +116,8 @@ function run_unit_test_multicard() {
     local xpu_count
     xpu_count=$(python -c "import torch; print(torch.xpu.device_count())")
     if [ "${xpu_count}" -lt 2 ]; then
-        echo "##[error]multicard part needs >= 2 XPU cards, got ${xpu_count} (ZE_AFFINITY_MASK=${ZE_AFFINITY_MASK})"
-        exit 1
+        echo "##[warning]Skip multicard part: needs >= 2 XPU cards, got ${xpu_count} (ZE_AFFINITY_MASK=${ZE_AFFINITY_MASK})"
+        return 0
     fi
     run_if_retry && return 0
 

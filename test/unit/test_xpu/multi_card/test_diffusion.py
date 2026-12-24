@@ -1,3 +1,16 @@
+# Copyright (c) 2026 Intel Corporation
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """Diffusion (FLUX) tuning spread over two XPU cards."""
 
 import re
@@ -7,6 +20,7 @@ import pytest
 from auto_round import AutoRound
 
 from ...envs import multi_xpu
+from .utils import assert_both_xpus_used, track_xpu_devices
 
 SCHEMES = ["MXFP4", "MXFP8", "NVFP4", "NVFP4_E5M3", "INT4"]
 
@@ -41,4 +55,6 @@ def test_diffusion_tune_on_multi_xpu(scheme, tiny_flux_model_path, tmp_path):
         dataset="coco2014",
         device_map="0,1",
     )
-    autoround.quantize_and_save(str(tmp_path))
+    with track_xpu_devices() as seen:
+        autoround.quantize_and_save(str(tmp_path))
+    assert_both_xpus_used(seen, f"diffusion {scheme} with device_map='0,1'")
