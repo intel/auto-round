@@ -57,7 +57,8 @@ def apply_layer_config_special_cases(
     from auto_round.utils.model import get_lm_head_name
 
     skip_nontext = is_mllm and not quant_nontext_module
-    layers_in_block = set(get_layer_names_in_block(model, supported_types, quant_block_list, inner_supported_types))
+    ordered_layers_in_block = get_layer_names_in_block(model, supported_types, quant_block_list, inner_supported_types)
+    layers_in_block = set(ordered_layers_in_block)
 
     lm_head_name = get_lm_head_name(model)
     tie_word_embeddings = bool(getattr(getattr(model, "config", None), "tie_word_embeddings", False))
@@ -109,7 +110,7 @@ def apply_layer_config_special_cases(
                 f"{compressed_skipped_layers}"
             )
 
-    for name in layers_in_block:
+    for name in ordered_layers_in_block:
         if name not in layer_config:
             layer_config[name] = copy.deepcopy(default_dict)
             layer_config[name]["fixed_by_user"] = False
