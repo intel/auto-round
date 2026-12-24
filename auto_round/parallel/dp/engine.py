@@ -27,7 +27,9 @@ World size 1 (default) executes none of this code.
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import functools
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -1178,26 +1180,135 @@ def sharded_nograd_forward(
     return pieces
 
 
+def fx_tracing_flag_is_process_wide() -> bool:
+    """Whether torch.fx's "tracing in progress" flag is shared by all threads.
+
+    torch<2.14 keeps it in a module global (``_is_fx_tracing_flag``);
+    torch>=2.14 keeps it per thread (``_is_fx_tracing_tls``), so a peer's
+    trace is invisible to the other threads.
+    """
+    try:
+        import torch.fx._symbolic_trace as fx_trace
+    except Exception:  # pragma: no cover - builds without torch.fx
+        return False
+    return not hasattr(fx_trace, "_is_fx_tracing_tls")
+
+
+@contextlib.contextmanager
+def tolerate_concurrent_traces():
+    """Let this thread's compiled calls run while another thread traces.
+
+    On torch<2.14 torch.fx keeps its "symbolic tracing in progress" flag in a
+    process-wide global. While one engine thread (re)compiles a ``torch.compile``'d
+    function -- a shape, device or grad mode first seen by that rank --
+    every other thread that enters a compiled function sees the flag and
+    dynamo raises "Detected that you are using FX to symbolically trace a
+    dynamo-optimized function". With ``error_on_nested_fx_trace`` off, dynamo
+    runs that one call eagerly instead (same result, no compile for that
+    call). The tracing thread is unaffected: the tracer's dispatch modes are
+    thread-local, so other threads' ops are not recorded into its graph.
+
+    Enter it twice: in the coordinating thread around start/join, and in every
+    engine thread that may call compiled code. Dynamo's config is process-wide
+    on torch<2.12, where the outer scope keeps the setting off until all
+    threads joined (the threads' own scopes then save and restore ``False``;
+    alone, the first thread to leave would re-enable the error under its
+    peers). On torch>=2.12 the config lives in context variables, which new
+    threads do not inherit, so each thread needs its own scope. Where the
+    tracing flag is per thread (torch>=2.14) no peer can see another thread's
+    trace and this scope changes nothing.
+    """
+    if not fx_tracing_flag_is_process_wide():
+        yield
+        return
+    try:
+        import torch._dynamo.config as dynamo_config
+    except Exception:  # pragma: no cover - builds without dynamo
+        dynamo_config = None
+    if dynamo_config is None or not hasattr(dynamo_config, "error_on_nested_fx_trace"):
+        yield
+        return
+    saved = dynamo_config.error_on_nested_fx_trace
+    dynamo_config.error_on_nested_fx_trace = False
+    try:
+        yield
+    finally:
+        dynamo_config.error_on_nested_fx_trace = saved
+
+
+# One lock for every Triton autotuner launch in the process (see
+# serialize_triton_autotuning); re-entrant so a launch nested in a launch
+# (a config hook that launches a kernel) cannot deadlock.
+_TRITON_AUTOTUNE_LOCK = threading.RLock()
+_TRITON_AUTOTUNE_INSTALL = threading.Lock()
+
+
+def serialize_triton_autotuning() -> None:
+    """Make Triton's autotuned kernels safe to launch from several engine threads.
+
+    ``triton.runtime.autotuner.Autotuner.run`` keeps the call's arguments in
+    an instance attribute (``nargs``) that it clears when the launch returns,
+    and on an autotune-cache miss it benchmarks every config from that
+    attribute. The engine threads launch the same kernels at once (e.g. the
+    flash-linear-attention kernels transformers uses for gated-delta-rule
+    linear attention): with a cold autotune cache the first concurrent
+    forward of a block fails with "TypeError: 'NoneType' object is not a
+    mapping" when one thread clears ``nargs`` under another's benchmark, and
+    even a warm launch can hand a config pre-hook a peer's arguments.
+
+    Installs once per process (idempotent; called by every entry point that
+    starts engine threads): ``Autotuner.run`` -- which subclasses such as
+    FLA's cache-aware autotuner reach through ``super().run`` -- runs under
+    one re-entrant lock. Only the Python-side launch and the one-off
+    benchmark of a cold key are serialized; the kernels themselves still run
+    concurrently on their devices. Without Triton this does nothing.
+    """
+    try:
+        from triton.runtime.autotuner import Autotuner
+    except Exception:  # pragma: no cover - builds without triton
+        return
+    if getattr(Autotuner.run, "_ar_serialized", False):
+        return
+    with _TRITON_AUTOTUNE_INSTALL:
+        run = Autotuner.run
+        if getattr(run, "_ar_serialized", False):
+            return
+
+        @functools.wraps(run)
+        def _serialized_run(self, *args, **kwargs):
+            with _TRITON_AUTOTUNE_LOCK:
+                return run(self, *args, **kwargs)
+
+        _serialized_run._ar_serialized = True
+        Autotuner.run = _serialized_run
+
+
 def run_threaded_spawn(fns: Sequence) -> None:
     """Run one callable per item in parallel SPAWNED threads (legacy path).
 
     Exceptions propagate: the first failure (by thread index) is re-raised
     in the joining thread -- a swallowed worker failure would otherwise
     leave missing shard losses/grads and corrupt the step silently.
+    Compiled calls stay legal while a peer thread compiles
+    (:func:`tolerate_concurrent_traces`), and Triton autotuned launches are
+    serialized (:func:`serialize_triton_autotuning`).
     """
+    serialize_triton_autotuning()
     errors: dict = {}
 
     def _guarded(idx, fn):
         try:
-            fn()
+            with tolerate_concurrent_traces():
+                fn()
         except BaseException as exc:  # noqa: BLE001 - re-raised below
             errors[idx] = exc
 
     threads = [threading.Thread(target=_guarded, args=(i, fn)) for i, fn in enumerate(fns)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    with tolerate_concurrent_traces():  # process-wide config on torch<2.12: hold it until all joined
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
     if errors:
         raise errors[min(errors)]
 

@@ -291,14 +291,22 @@ def quantize_adanorm_w4a16_rtn(
     rows_per_chunk = _effective_chunk_rows(chunk_rows, out_features)
     num_groups = in_features // group_size
     scales = torch.empty((out_features, num_groups), dtype=weight.dtype, device=weight.device)
-    smallest_scale, largest_scale = _rtn_scale_bounds(weight.dtype, weight.device)
+    _, largest_scale = _rtn_scale_bounds(weight.dtype, weight.device)
+    largest_scale_val = float(largest_scale.item())
+    finfo = torch.finfo(weight.dtype)
+    smallest_normal = finfo.smallest_normal
+    subnormal_step = finfo.smallest_normal * finfo.eps
+    one_f32 = torch.tensor(1.0, dtype=torch.float32, device=weight.device)
     for start in range(0, out_features, rows_per_chunk):
         end = min(start + rows_per_chunk, out_features)
-        grouped = weight[start:end].float().reshape(end - start, num_groups, group_size)
-        absmax = grouped.abs().amax(dim=-1)
-        chunk_scales = torch.where(absmax == 0, torch.ones_like(absmax), absmax / 7).to(weight.dtype)
-        chunk_scales = torch.where((absmax > 0) & (chunk_scales <= 0), smallest_scale, chunk_scales)
-        scales[start:end] = torch.minimum(chunk_scales, largest_scale)
+        absmax = weight[start:end].reshape(end - start, num_groups, group_size).abs().amax(dim=-1)
+        scale_f = torch.where(absmax == 0, one_f32, absmax.float().div_(7.0))
+        scale_f = torch.where(
+            scale_f < smallest_normal,
+            torch.ceil(scale_f / subnormal_step) * subnormal_step,
+            scale_f,
+        )
+        scales[start:end] = scale_f.to(weight.dtype).clamp_(max=largest_scale_val)
     try:
         return pack_adanorm_w4a16(
             weight,

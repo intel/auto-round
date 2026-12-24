@@ -110,6 +110,13 @@ An existing torchrun environment is reused without launching more workers.
   replica count and an evenly split global batch. Blocks that fail runtime
   sample/batch eligibility checks tune serially with a reason logged.
   `auto` selects an eligible replica count.
+- With DP and AWQ, the AWQ calibration forward (activation statistics and the cached
+  parent-module calls), the smoothing-ratio grid search and the weight-clip search are
+  sharded across the GPUs too. Captures are merged in sample order, so the quantized
+  model matches a serial run. Mappings whose parent module lies outside the block, and
+  rotation-aware (TEQ) mappings, are searched serially. The cached calls stay on their
+  GPUs until the block's searches finish (about 1-2 GB more per GPU on 27B-class blocks
+  than a serial run, which parks them in host memory).
 - With object-oriented TP APIs, all ranks must call quantization/saving methods;
   only rank zero writes files. Export reconstructs a complete CPU model, so the
   writer needs sufficient host RAM.
