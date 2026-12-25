@@ -164,6 +164,12 @@ def multi_card(test_case):
     )(test_case)
 
 
+def multi_xpu(test_case):
+    """Decorator marking a test that requires at least two XPU cards."""
+    available = hasattr(torch, "xpu") and torch.xpu.is_available() and torch.xpu.device_count() > 1
+    return unittest.skipUnless(available, "test requires multiple XPU cards.")(test_case)
+
+
 def require_old_version(test_case):
     """
     Decorator marking a test that requires old version of transformers and torch.

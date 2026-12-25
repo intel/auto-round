@@ -98,7 +98,7 @@ function run_unit_test() {
     run_if_retry && return 0
 
     local xpu_tests
-    xpu_tests=$(filter_changed_tests "test" "$(find ./unit/test_xpu -name "test*.py" | sort)")
+    xpu_tests=$(filter_changed_tests "test" "$(find ./unit/test_xpu -path ./unit/test_xpu/multi_card -prune -o -name "test*.py" -print | sort)")
     if [ -z "${xpu_tests}" ]; then
         echo "No changed XPU test file, skip."
         return 0
@@ -107,6 +107,30 @@ function run_unit_test() {
     for test_file in ${xpu_tests}; do
         local test_basename=$(basename ${test_file} .py)
         local ut_log_name="${LOG_DIR}/unittest_${test_basename}.log"
+        run_pytest "${test_file}" "${ut_log_name}"
+    done
+}
+
+function run_unit_test_multicard() {
+    cd /auto-round/test || exit 1
+    local xpu_count
+    xpu_count=$(python -c "import torch; print(torch.xpu.device_count())")
+    if [ "${xpu_count}" -lt 2 ]; then
+        echo "##[warning]Skip multicard part: needs >= 2 XPU cards, got ${xpu_count} (ZE_AFFINITY_MASK=${ZE_AFFINITY_MASK})"
+        return 0
+    fi
+    run_if_retry && return 0
+
+    local multicard_tests
+    multicard_tests=$(filter_changed_tests "test" "$(find ./unit/test_xpu/multi_card -name "test*.py" | sort)")
+    if [ -z "${multicard_tests}" ]; then
+        echo "No changed XPU multi-card test file, skip."
+        return 0
+    fi
+
+    for test_file in ${multicard_tests}; do
+        local test_basename=$(basename ${test_file} .py)
+        local ut_log_name="${LOG_DIR}/unittest_multicard_${test_basename}.log"
         run_pytest "${test_file}" "${ut_log_name}"
     done
 }
@@ -195,6 +219,8 @@ function main() {
         run_common_unit_test
     elif [[ "$test_part" == "base" ]]; then
         run_unit_test
+    elif [[ "$test_part" == "multicard" ]]; then
+        run_unit_test_multicard
     else
         echo "invalid name $test_part"
     fi
