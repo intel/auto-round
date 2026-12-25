@@ -165,14 +165,23 @@ def _load_preset_template():
 _load_preset_template()
 
 
-def get_template(template_or_path: str, model=None, tokenizer=None, processor=None, image_processor=None, quiet=False):
+def get_template(
+    template_or_path: str,
+    model=None,
+    tokenizer=None,
+    processor=None,
+    image_processor=None,
+    quiet=False,
+    skip_missing_processor=False,
+):
     """Get template by template name or from a json file.
 
     Args:
         template_or_path (str): Template name or a path of the template json file.
+        skip_missing_processor (bool): Return None if the template needs a processor and none was loaded.
 
     Returns:
-        The Template.
+        The initialized template, or None when initialization is skipped.
 
     """
     if os.path.isfile(template_or_path):
@@ -185,6 +194,9 @@ def get_template(template_or_path: str, model=None, tokenizer=None, processor=No
                 logger.warning_once(f"Unable to recognize {template_or_path}, using default template instead.")
             template = TEMPLATES["default"]
             template.model_type = template_or_path
+
+    if skip_missing_processor and processor is None and template.processor.requires_processor:
+        return None
 
     template.processor.post_init(model=model, tokenizer=tokenizer, processor=processor, image_processor=image_processor)
 
