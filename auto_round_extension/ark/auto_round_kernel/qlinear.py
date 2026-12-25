@@ -208,6 +208,7 @@ class QuantLinear(nn.Module):
             self.sdt = "fp32"
             self.cdt = "auto"
             self.torch_dt = torch.float32
+        self._tp_handle = -1  # NUMA-TP B-shard state, packed once in post_init
 
         self.wdt = BITS_DTYPE_MAPPING[self.bits]
         scales = self.scales.to(self.torch_dt).contiguous()
@@ -226,6 +227,33 @@ class QuantLinear(nn.Module):
             self.asym,
         )
 
+        # NUMA-TP int4 WOQ: pack the per-node B shards ONCE here (weight-load
+        # time) and keep the integer handle on this layer. ``set_tp()`` must be
+        # called before the model is loaded/post_init so the shard pool gets
+        # the right thread count. A failed/unavailable prepare leaves the
+        # handle at -1 and forward transparently uses the single-node path.
+        self._tp_handle = -1
+        if (
+            self.qweight.device.type == "cpu"
+            and getattr(ark, "tp_woq_supported", lambda: 0)() == 1
+            and self.bits == 4
+            and getattr(ark, "tp_woq_num_nodes", lambda: 1)() > 1
+        ):
+            try:
+                self._tp_handle = ark.tp_woq_prepare(
+                    intweight.contiguous(),
+                    scales,
+                    zeros.contiguous() if self.asym else None,
+                    self.outfeatures,
+                    self.infeatures,
+                    self.group_size,
+                    self.wdt,
+                    self.sdt,
+                    self.asym,
+                )
+            except Exception:
+                self._tp_handle = -1
+
         # free mem
         self.qzeros = torch.empty(0)
         self.scales = torch.empty(0)
@@ -234,22 +262,49 @@ class QuantLinear(nn.Module):
         else:
             self.bias = torch.empty(0)
 
+    def __del__(self):
+        # Release the per-layer NUMA shard state held by the C++ registry.
+        try:
+            handle = getattr(self, "_tp_handle", -1)
+            if handle is not None and handle >= 0:
+                ark.tp_woq_free(int(handle))
+                self._tp_handle = -1
+        except Exception:
+            pass
+
     def forward(self, x: torch.Tensor):
         raw_input_dtype = x.dtype
         x = x.to(self.torch_dt)
         out_shape = x.shape[:-1] + (self.outfeatures,)
         x = x.view(-1, x.shape[-1])
         self.bias = self.bias.to(self.torch_dt)
+        # TP (N-split) pays off only in the DRAM-bound decode GEMV regime
+        # (m <= MaxGemvM). For large-M prefill (compute-bound GEMM) the
+        # single-node path is faster (the committed bench measures N-split at
+        # ~0.8x there), so gate TP to small batch and keep prefill on the
+        # single-node kernel.
+        tp_handle = getattr(self, "_tp_handle", -1)
+        if tp_handle is not None and tp_handle >= 0 and x.shape[0] <= 4:
+            # Each node computes its own N-segment and writes it directly into
+            # one global [m, n] buffer — no gather step.
+            outputs = torch.empty(x.shape[0], self.outfeatures, dtype=x.dtype, device=x.device)
+            # tp_woq_run reports whether it actually wrote the buffer. On failure
+            # disable TP for this layer and fall through to the single-node path,
+            # rather than returning an all-zero result.
+            if ark.tp_woq_run(tp_handle, x, outputs, self.bias):
+                return outputs.to(raw_input_dtype).view(out_shape)
+            self._tp_handle = -1
+
         outputs = ark.woqgemm(
-            x,  # convert xd to 2d,
+            x,
             self.qweight,
             self.bias,
             self.outfeatures,
             self.infeatures,
             self.group_size,
-            self.cdt,  # compute_dtype
-            self.wdt,  # weight_dtype
-            self.sdt,  # scale_dtype
+            self.cdt,
+            self.wdt,
+            self.sdt,
             self.asym,
         )
         return outputs.to(raw_input_dtype).view(out_shape)

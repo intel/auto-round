@@ -433,7 +433,7 @@ class CpuDevice {
         for (size_t i = 0; i < num_total_threads_; i++) {
           thdset[i] = std::thread(
               [&](int tidx) {
-                core_bond(tidx);
+                core_bond_self(tidx);
                 Xbyak::util::Cpu cpu;
                 L1[tidx] = cpu.getDataCacheSize(0);
                 L2[tidx] = cpu.getDataCacheSize(1);
@@ -615,15 +615,28 @@ class CpuDevice {
     }
     return false;
   }
-  static void core_bond(int core) {
+  // Pins the CALLING thread only.
+  //
+  // Historical note: this used sched_setaffinity(0, ...). On Linux pid 0 means
+  // "the calling thread", but the same syscall with a pid refers to that
+  // process, and on some libpthread configurations the call ended up narrowing
+  // the whole process. That silently serialised every bestla worker pool plus
+  // all host-side work onto a single CPU, so TP/parallel benchmarks measured a
+  // single-core run and every reported speedup was meaningless. Always use the
+  // thread-scoped pthread_setaffinity_np form.
+  static void core_bond(int core) { core_bond_self(core); }
+
+  // Explicit thread-scoped pin. Kept as a separate name so existing call sites
+  // document their intent.
+  static void core_bond_self(int core) {
 #ifdef _WIN32
     SetThreadAffinityMask(GetCurrentThread(), 1LL << core);
 #else
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(core, &cpuset);
-    int s = sched_setaffinity(0, sizeof(cpu_set_t), &cpuset);
-    if (s != 0) printf("Bond Core ERROR:%d\n", core);
+    int s = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+    if (s != 0) printf("Bond Self Core ERROR:%d\n", core);
 #endif
   }
 
@@ -814,7 +827,7 @@ class CpuRange {
     for (size_t i = 0; i < thdset.size(); i++) {
       thdset[i] = std::thread(
           [&](int tidx) {
-            core_bond(cores_[tidx]);
+            core_bond_self(cores_[tidx]);
             Xbyak::util::Cpu cpu;
             core_infos_[tidx] = cpu;
             if (isEcore(cpu))
@@ -912,15 +925,19 @@ class CpuRange {
     return false;
   }
 
-  static void core_bond(int core) {
+  // Delegates to the thread-scoped pin; see the CpuDevice overload for why the
+  // old sched_setaffinity(0, ...) form is gone.
+  static void core_bond(int core) { core_bond_self(core); }
+
+  static void core_bond_self(int core) {
 #ifdef _WIN32
     SetThreadAffinityMask(GetCurrentThread(), 1LL << core);
 #else
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(core, &cpuset);
-    int s = sched_setaffinity(0, sizeof(cpu_set_t), &cpuset);
-    if (s != 0) printf("Bond Core ERROR:%d\n", core);
+    int s = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+    if (s != 0) printf("Bond Self Core ERROR:%d\n", core);
 #endif
   }
 

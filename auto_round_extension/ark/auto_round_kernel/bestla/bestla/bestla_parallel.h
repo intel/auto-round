@@ -322,7 +322,9 @@ class StdThreading : public IThreading {
     // Record the core each thread is bound to (thread tidx -> core_order[tidx])
     // so the scheduler can map threads to NUMA nodes.
     thread_cores_.assign(core_order.begin(), core_order.begin() + mThreadNum);
-    _cd->core_bond(core_order[0]);
+    // Master thread only: core_bond(pid 0) would narrow the WHOLE process to one
+    // CPU, collapsing the workers we are about to spawn and any host-side work.
+    _cd->core_bond_self(core_order[0]);
     if (cr->mHybrid) {
       thread_time.resize(mThreadNum);
       for (size_t i = 0; i < mThreadNum - 1; i++) {
@@ -586,7 +588,9 @@ class StdGroupThreading : public IGroupThreading {
     stop = false;
     iter_ = 0;
     thread_pool_.clear();
-    cpu_range_.core_bond(this_core_);
+    // Master thread only — see StdThreading::create_threads for why the pid-0
+    // form must not be used here.
+    cpu_range_.core_bond_self(this_core_);
     auto sub_thread_func = [&](int tidx, int core_id) {
       cpu_range_.core_bond(core_id);
       Timer_T tm;

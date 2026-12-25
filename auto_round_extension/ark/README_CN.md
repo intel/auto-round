@@ -318,6 +318,33 @@ AR_TPW_B_THREADS=66 AR_TPW_B_MLIST=1,2,4,8,16,32,64,128 AR_TPW_B_MARGIN=2.0 \
   python examples/example_tp_woq_batch.py
 ```
 
+#### 为什么 Python/QLinear 路径的 GB/s 低于 C++ bench（以及 prefill）
+
+`bench_gemv_dram_tp` 地板在 m=1（n=k=4096，单层 8 MB）为 **~415 GB/s**。
+`QuantLinear.forward` → `tp_woq_run` 同形状更低，是因为 bench 把每调用开销**移出了
+计时循环**：`bench_gemv_dram_tp.cpp` 预先 build 好 per-node `Param` 向量（`np[l]`，
+第 142 行）并只量化一次 A（第 146 行），而 `tp_woq_run` 每次层调用都做这两件。
+m=1 实测分解（同一新版 .so，DRAM 冷态，64 层，同一共享线程池）：
+
+| 阶段 | us/层 | GB/s | 说明 |
+|---|---:|---:|---|
+| C++ bench 地板（A 预量化、`np[l]` 预建） | 19.8 | 413 | 纯 kernel 屋顶线 |
+| + 每调用 A 量化（单线程）+ node-Param 构建 | 23.5 | 342 | 量化 3.8 us + Param ~2 us |
+| + pybind / `ark.tp_woq_run` 封装 | 28.7 | 310 | 封装 ~1.3 us |
+| + `QuantLinear.forward`（bias.to、torch.empty、view/.to） | 35.2 | 253 | torch 张量管道 ~6.5 us |
+
+所以差距**不是** Python 绑定（pybind ~1 us）—— 而是 C++ bench 构造上排除掉的固定
+每调用开销（A 量化 + node-Param 重建 + torch 张量操作）。它随层尺寸增大而被摊薄
+（DRAM 冷态拟合 `t(us) ≈ 19.6 + 1.04·MB`）：n=4096（8.4 MB/层）~316 GB/s；n=8192
+（16.8 MB/层）**~440 GB/s**，即 C++ bench 的 8 MB 层正是该开销的最差情形。真实的
+gate/up 投影（n=9728，~20 MB）处于大尺寸区间。
+
+**Prefill（m > MaxGemvM）的 A 量化不可忽略。** 生产非 TP 的 `GemmRunWithA` 路径中，
+A 量化占总时间比例随 m 大致持平（实测 DRAM 冷态 L=64，按「仅量化 / 完整路径」计：
+m=8 ~24%、m=32 ~22-28%、m=64 ~29-32%、m=128 ~24-27%）—— 激活 m×k 随 m 增长，不会
+像权重带宽那样被摊平。这就是 decode（m≤4）在调用线程单线程量化 A（A ≤16 KB；池派发
+~8 us vs 算术 1.7 us），而 prefill 保留池并行的 `GemmRunWithA` 与池 A 量化的原因。
+
 ---
 
 ## 安装

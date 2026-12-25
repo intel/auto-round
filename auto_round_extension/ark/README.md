@@ -355,6 +355,38 @@ AR_TPW_B_THREADS=66 AR_TPW_B_MLIST=1,2,4,8,16,32,64,128 AR_TPW_B_MARGIN=2.0 \
   python examples/example_tp_woq_batch.py
 ```
 
+#### Why the Python/QLinear path reads lower GB/s than the C++ bench (and prefill)
+
+The `bench_gemv_dram_tp` floor is **~415 GB/s** at m=1 (n=k=4096, one 8 MB layer).
+`QuantLinear.forward` -> `tp_woq_run` on the same shape is lower because the bench
+**hoists per-call work out of its timed loop**: `bench_gemv_dram_tp.cpp` pre-builds the
+per-node `Param` vector (`np[l]`, line 142) and quantizes A **once** before timing
+(line 146), whereas `tp_woq_run` does both on every layer call. Measured decomposition
+at m=1 (same new .so, DRAM-cold, 64 layers, one shared pool):
+
+| stage | us/layer | GB/s | note |
+|---|---:|---:|---|
+| C++ bench floor (pre-quantized A, cached `np[l]`) | 19.8 | 413 | kernel-only roofline |
+| + per-call A-quantize (sgl) + node-Param build | 23.5 | 342 | 3.8 us quantize + ~2 us params |
+| + pybind / `ark.tp_woq_run` wrapper | 28.7 | 310 | wrapper ~1.3 us |
+| + `QuantLinear.forward` (bias.to, torch.empty, view/.to) | 35.2 | 253 | ~6.5 us torch tensor plumbing |
+
+The gap is therefore **not** Python bindings (pybind ~1 us) — it is the fixed
+per-call overhead (A-quantize + node-Param rebuild + torch tensor ops) that the
+C++ bench excludes by construction. It is amortised as layer size grows (DRAM-cold
+fit `t(us) ≈ 19.6 + 1.04·MB`): n=4096 (8.4 MB/layer) ~316 GB/s; n=8192 (16.8 MB/layer)
+**~440 GB/s**, i.e. the C++ bench's 8 MB layer is the worst case for this overhead.
+Real gate/up projections (n=9728, ~20 MB) are in the large-size regime.
+
+**Prefill (m > MaxGemvM) A-quantize is not negligible.** In the production non-TP
+`GemmRunWithA` path the A-quantize share of total time stays roughly flat with m
+(~24-30% measured as quantize-only / full-path, DRAM-cold L=64): m=8 ~24%,
+m=32 ~22-28%, m=64 ~29-32%, m=128 ~24-27% — the activation m×k grows with m, so it
+does not amortise away the way weight-bandwidth does. That is why decode (m≤4)
+quantizes A single-threaded on the caller thread (A is ≤16 KB; pool dispatch
+~8 us vs 1.7 us arithmetic), while prefill keeps the pool-parallel
+`GemmRunWithA` and pool A-quantize.
+
 ---
 ## Installation
 

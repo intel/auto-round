@@ -151,6 +151,119 @@ static size_t packed_weight_size(torch_ptr stream, int n, int k, int blocksize, 
 #endif
 }
 
+// NUMA-TP int4 kblock WOQ bindings (CPU-only). tp_woq_supported() == 0 on
+// single-node hosts / when libnuma is missing: callers fall back to
+// woqgemm unchanged.
+static int tp_woq_supported() {
+#ifdef ARK_XPU
+  return 0;
+#else
+  return CpuWrapper::tp_woq_supported();
+#endif
+}
+
+static int tp_woq_num_nodes() {
+#ifdef ARK_XPU
+  return 1;
+#else
+  return CpuWrapper::tp_woq_num_nodes();
+#endif
+}
+
+// Handle registry for the prepared TpWoqState (per-NUMA weight-load). Python
+// gets an integer handle from tp_woq_prepare, passes it to tp_woq_run /
+// tp_woq_free; the registry owns the state and frees it on free/shutdown.
+static std::vector<CpuWrapper::TpWoqState*> g_tp_woq_states;
+static size_t g_tp_woq_state_free_list_head = 0;
+
+// Weight-load: build the pinned StdThreading pool, per-node StorageWeightNInt
+// B shards + NUMA-allocated backing buffers. Returns an integer handle (>=0)
+// on success, -1 when TP is not supported (single-node) or the NUMA alloc
+// fails — callers must fall back to plain woqgemm.
+static int tp_woq_prepare(torch_ptr w_s8, torch_ptr scales, torch_ptr zp, int n, int k, int blocksize,
+                          int weight_type, int scale_type, bool asym, int threads, int coreid) {
+#ifdef ARK_XPU
+  (void)w_s8;(void)scales;(void)zp;(void)n;(void)k;(void)blocksize;(void)weight_type;(void)scale_type;(void)asym;(void)threads;(void)coreid;
+  return -1;
+#else
+  if (CpuWrapper::tp_woq_supported() == 0) return -1;
+  auto* st = new (std::nothrow) CpuWrapper::TpWoqState();
+  if (!st) return -1;
+  auto rc = CpuWrapper::tp_woq_prepare(st, n, k, blocksize, (const int8_t*)w_s8,
+                                       scales ? (const float*)scales : nullptr,
+                                       zp ? (const int8_t*)zp : nullptr,
+                                       (BTLA_DTYPE)weight_type, (BTLA_DTYPE)scale_type, asym, threads,
+                                       (uint64_t)coreid);
+  if (rc != BTLA_CODE::Success) {
+    delete st;
+    return -1;
+  }
+  g_tp_woq_states.push_back(st);
+  return (int)(g_tp_woq_states.size() - 1);
+#endif
+}
+
+// Per-forward call: shared A + per-node B-shard + per-node C offset. Writes
+// into a single global [m, n] C / [n] bias; no Python-side gather.
+// Returns true on success. A false result means the kernel did NOT write C, so
+// the caller must fall back to the single-node path rather than use a buffer
+// that is still all zeros. Swallowing this was how a no-op run came to look
+// like a valid (and suspiciously fast) measurement.
+static bool tp_woq_run(int handle, int m, torch_ptr A, torch_ptr C, torch_ptr bias) {
+#ifdef ARK_XPU
+  (void)handle;(void)m;(void)A;(void)C;(void)bias;
+  return false;
+#else
+  if (handle < 0 || (size_t)handle >= g_tp_woq_states.size() || !g_tp_woq_states[handle]) return false;
+  return CpuWrapper::tp_woq_run(g_tp_woq_states[handle], m, (const float*)A, (float*)C,
+                                bias ? (const float*)bias : nullptr) == BTLA_CODE::Success;
+#endif
+}
+
+// Debug: dump a shard's unpacked weight into a caller-provided int8 buffer of
+// shape [k, seg_n].  Lets a Python host test compare global col = seg.offset + j
+// against the original unpacked intweight, isolating pack from run.
+static void tp_woq_dump_shard(int handle, int node, torch_ptr dst) {
+#ifdef ARK_XPU
+  (void)handle;(void)node;(void)dst;
+#else
+  if (handle < 0 || (size_t)handle >= g_tp_woq_states.size() || !g_tp_woq_states[handle]) return;
+  CpuWrapper::tp_woq_dump_shard(g_tp_woq_states[handle], node, (int8_t*)dst);
+#endif
+}
+
+// Same pinned pool and same prepared B-shards as tp_woq_run, but executed as
+// ONE full-N problem with no node_params: this is the apples-to-apple baseline
+// for "what does NUMA sharding itself buy?". Using it isolates the NUMA effect
+// from the thread-count / thread-pool-type effects, which is why the plain
+// woqgemm comparison was misleading (different pool, different per-call
+// weight deserialization).
+static bool tp_woq_solo(int handle, int m, torch_ptr A, torch_ptr C, torch_ptr bias) {
+#ifdef ARK_XPU
+  (void)handle;(void)m;(void)A;(void)C;(void)bias;
+  return false;
+#else
+  if (handle < 0 || (size_t)handle >= g_tp_woq_states.size() || !g_tp_woq_states[handle]) {
+    printf("[tp_woq_solo] bad handle %d (registry size %zu)\n", handle, g_tp_woq_states.size());
+    return false;
+  }
+  auto rc = CpuWrapper::tp_woq_solo(g_tp_woq_states[handle], m, (const float*)A, (float*)C,
+                                    bias ? (const float*)bias : nullptr);
+  if (rc != BTLA_CODE::Success) printf("[tp_woq_solo] rc=%d m=%d\n", (int)rc, m);
+  return rc == BTLA_CODE::Success;
+#endif
+}
+
+static void tp_woq_free(int handle) {
+#ifdef ARK_XPU
+  (void)handle;
+#else
+  if (handle < 0 || (size_t)handle >= g_tp_woq_states.size()) return;
+  CpuWrapper::tp_woq_free(g_tp_woq_states[handle]);
+  g_tp_woq_states[handle] = nullptr;
+#endif
+}
+
 #if ARK_XPU
 static size_t debug_xpu_device_context_key(torch_ptr stream) {
   return DeviceMemoryPool::Instance()->get_device_context_key(reinterpret_cast<sycl::queue*>(stream));
@@ -1699,6 +1812,15 @@ PYBIND11_MODULE(PY_NAME, m) {
   m.def("packed_weight_size", &ark::packed_weight_size);
   m.def("repack_quantized_weight", &ark::repack_quantized_weight);
   m.def("unpack_weight", &ark::unpack_weight);
+  // NUMA-TP int4 kblock WOQ (CPU-only). tp_woq_supported() == 0 => callers
+  // fall back to the single-node woqgemm path unchanged.
+  m.def("tp_woq_supported", &ark::tp_woq_supported);
+  m.def("tp_woq_num_nodes", &ark::tp_woq_num_nodes);
+  m.def("tp_woq_prepare", &ark::tp_woq_prepare);
+  m.def("tp_woq_run", &ark::tp_woq_run);
+  m.def("tp_woq_free", &ark::tp_woq_free);
+  m.def("tp_woq_solo", &ark::tp_woq_solo);
+  m.def("tp_woq_dump_shard", &ark::tp_woq_dump_shard);
 #if defined(ARK_XPU)
   pybind11::register_local_exception_translator([](std::exception_ptr error) {
     if (!error) return;
