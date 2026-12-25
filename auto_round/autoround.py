@@ -291,7 +291,8 @@ class AutoRound:
             default_shared_layers (bool | None): Whether to add the built-in vLLM
                 fusion groups (``q/k/v``, MLA ``q_a``/``kv_a``, ``gate/up``) to
                 ``shared_layers``. ``False`` lets AutoScheme pick per layer.
-                AutoScheme only; ``None`` (default) keeps the AutoScheme default.
+                AutoScheme only; ``None`` (default) keeps the AutoScheme default
+                (``False`` for GGUF schemes, ``True`` otherwise).
             ignore_scale_zp_bits (bool): Exclude scale/zero-point overhead from
                 adaptive average-bit accounting. AutoScheme only; default: ``False``.
             rotation_config (object | dict | str | None): Rotation configuration

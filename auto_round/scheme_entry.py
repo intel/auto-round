@@ -154,7 +154,12 @@ def resolve_entry_scheme(scheme, direct_kwargs):
         if direct_kwargs.get(key) is not None:
             auto_scheme_kwargs[key] = direct_kwargs.pop(key)
     if isinstance(scheme, AutoScheme):
-        resolved = replace(scheme, **auto_scheme_kwargs) if auto_scheme_kwargs else scheme
+        if auto_scheme_kwargs:
+            resolved = replace(scheme, **auto_scheme_kwargs)
+            if "default_shared_layers" not in auto_scheme_kwargs:
+                resolved._default_shared_layers_explicit = scheme._default_shared_layers_explicit
+        else:
+            resolved = scheme
     else:
         if not scheme:
             raise ValueError("`scheme` candidates must not be empty.")
