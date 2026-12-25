@@ -22,9 +22,11 @@ and the representative ``backend=auto`` selection policy separate.
 from pathlib import Path
 
 import pytest
+import torch
 
 import auto_round.inference.backend as backend_module
 from auto_round.inference.backend import BackendInfos, get_layer_backend
+from auto_round.inference.convert_model import _replace_by_quant_layers
 
 _AUTO_SELECTION_BACKENDS = (
     "auto_round:torch",
@@ -81,3 +83,53 @@ def test_generic_int_export_uses_torch_reload_backend():
     source = (Path(__file__).parents[2] / "test_cuda/export/test_autoround_int_export.py").read_text()
 
     assert 'AutoRoundConfig(backend="torch")' in source
+
+
+@pytest.mark.parametrize(
+    "device, packing_format, expected_backend, package",
+    [
+        ("cuda", "auto_round:auto_awq", "gptqmodel:awq", "gptqmodel"),
+        ("cuda", "auto_round:auto_gptq", "gptqmodel:", "gptqmodel"),
+        ("cpu", "auto_round:auto_awq", "auto_round_kernel_awq", "auto-round-lib"),
+        ("cpu", "auto_round:auto_gptq", "auto_round_kernel_zp", "auto-round-lib"),
+    ],
+)
+def test_asym_checkpoint_names_the_missing_package(monkeypatch, device, packing_format, expected_backend, package):
+    """An asym W4 checkpoint is loadable once a kernel package is installed, so the error must say which one."""
+
+    def nothing_installed(requirement, *args, **kwargs):
+        raise ImportError(requirement)
+
+    warnings = []
+    monkeypatch.setattr(backend_module, "require_version", nothing_installed)
+    # auto-round-lib is not offered on macOS.
+    monkeypatch.setattr(backend_module.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(backend_module.logger, "warning", lambda message, *args: warnings.append(message))
+    config = {"bits": 4, "group_size": 128, "sym": False, "data_type": "int"}
+    # ``auto_round:fake`` only requires auto-round itself, which is always installed.
+    monkeypatch.setattr(BackendInfos["auto_round:fake"], "requirements", None)
+
+    with pytest.raises(ValueError, match=f"'{expected_backend}.*requirements are not met"):
+        _replace_by_quant_layers(
+            torch.nn.Sequential(torch.nn.Linear(256, 128)), {"0": config}, "auto", device, packing_format
+        )
+
+    assert any("pip install" in message and package in message for message in warnings)
+
+
+@pytest.mark.parametrize("device, group_size", [("xpu", 128), ("cuda", 16)])
+def test_checkpoint_without_a_usable_kernel_is_reported_as_unsupported(monkeypatch, device, group_size):
+    """Nothing runs asym W4 GPTQ on XPU, and only AutoGPTQ takes group size 16 on CUDA, so suggest no package."""
+
+    def nothing_installed(requirement, *args, **kwargs):
+        raise ImportError(requirement)
+
+    # An installed AutoGPTQ would be selected for the CUDA case and nothing would raise.
+    monkeypatch.setattr(backend_module, "require_version", nothing_installed)
+    monkeypatch.setattr(BackendInfos["auto_round:fake"], "requirements", None)
+    config = {"bits": 4, "group_size": group_size, "sym": False, "data_type": "int"}
+
+    with pytest.raises(ValueError, match="not supported for loading"):
+        _replace_by_quant_layers(
+            torch.nn.Sequential(torch.nn.Linear(256, 128)), {"0": config}, "auto", device, "auto_round:auto_gptq"
+        )

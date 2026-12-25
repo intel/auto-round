@@ -92,6 +92,12 @@ class AutoGPTQFormat(OutputFormat):
 
     def check_and_reset_format(self, scheme: QuantizationScheme, ctx):
         self.validate_supported_config(scheme, output_format=self.output_format)
+        if scheme.bits in self.EXTENDED_BITS:
+            logger.warning_once(
+                "bits=%d is not supported by vLLM's GPTQ/GPTQ-Marlin kernels (4/8-bit only). vLLM (>=0.30) loads "
+                "5/6/7-bit AutoRound checkpoints only on CUDA, via its humming kernel; CPU/XPU serving is unsupported.",
+                scheme.bits,
+            )
         if not scheme.sym:
             logger.warning(
                 "the asymmetrical kernel of the GPTQ format may result in a noticeable accuracy drop,"
@@ -100,13 +106,24 @@ class AutoGPTQFormat(OutputFormat):
                 "the AutoRound format(2/3/4/5/6/7/8 bits)."
             )
         if self.backend is None:
-            ctx.layer_config = _check_divisible_by_32(scheme, ctx.model, ctx.layer_config)
+            ctx.layer_config = _check_divisible_by_32(
+                scheme,
+                ctx.model,
+                ctx.layer_config,
+                is_mllm=getattr(ctx, "mllm", False),
+                quant_nontext_module=getattr(ctx, "quant_nontext_module", False),
+                quant_block_list=getattr(ctx, "quant_block_list", None),
+            )
         return super().check_and_reset_format(scheme, ctx)
 
     @classmethod
     def check_scheme_args(cls, scheme: QuantizationScheme) -> bool:
         error_logs = []
-        if scheme.bits not in [2, 3, 4, 8, 16]:
+        # EXTENDED_BITS pass here: ``auto_round`` delegates symmetric int schemes to this
+        # class as ``auto_round:auto_gptq``, which packs 5/6/7 bits with the generic
+        # bit-stream layout. ``check_and_reset_format`` still rejects them for the plain
+        # ``auto_gptq``/``gptqmodel`` outputs, whose kernels cannot read that layout.
+        if scheme.bits not in [2, 3, 4, 8, 16, *cls.EXTENDED_BITS]:
             error_logs.append(f"bits={scheme.bits}")
         if not re.search("int", scheme.data_type):
             error_logs.append(f"data_type={scheme.data_type}")

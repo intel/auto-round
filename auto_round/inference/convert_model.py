@@ -26,6 +26,7 @@ from auto_round.export.formats import BackendDataType
 from auto_round.inference.backend import (
     BackendInfos,
     dynamic_import_inference_linear,
+    get_all_compatible_backend,
     get_highest_priority_backend,
     get_layer_backend,
     process_requirement,
@@ -472,10 +473,22 @@ def _replace_by_quant_layers(
             raise ValueError(f"No compatible backend found for layer {layer_name} with config {config}")
 
         if layer_backend == "auto_round:fake" and (config.get("act_bits") is None or config.get("act_bits") >= 16):
+            reason = "This quantized model configuration is not supported for loading."
+            if backend == "auto" and config.get("bits") == 4:
+                # A real backend may fit this layer and only lack its packages. Other widths are left out:
+                # 4-bit is the only asymmetric width the GPTQ format supports (see AutoGPTQFormat).
+                candidates = get_all_compatible_backend(
+                    target_device, packing_format, config, in_features, out_features
+                )
+                # AutoGPTQ is not suggested: its asymmetric kernels are known to lose accuracy.
+                candidates = [name for name in candidates if not name.startswith(("auto_round:fake", "auto_gptq:"))]
+                if candidates:
+                    best = max(candidates, key=lambda name: BackendInfos[name].priority)
+                    process_requirement(BackendInfos[best].requirements, target_device, "warning")
+                    reason = f"Backend '{best}' supports it, but its requirements are not met."
             raise ValueError(
                 f"No compatible non-fake backend found for layer {layer_name} with config {config} "
-                f"(packing_format='{packing_format}', device='{target_device}'). "
-                "This quantized model configuration is not supported for loading."
+                f"(packing_format='{packing_format}', device='{target_device}'). {reason}"
             )
 
         logger.debug(f"{layer_name}: {layer_backend} backend is used")

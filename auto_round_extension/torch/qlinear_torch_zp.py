@@ -18,10 +18,9 @@ from logging import getLogger
 import numpy as np
 import torch
 import torch.nn as nn
-import transformers
 
 from auto_round.utils import get_packing_device
-from auto_round.utils.bit_packing import requires_generic_bit_packing, unpack_bitstream
+from auto_round.utils.bit_packing import packed_dim_size, requires_generic_bit_packing, unpack_bitstream
 from auto_round_extension.torch.qlinear_torch import (
     SUPPORTED_BITS,
     GenericBitPackingMixin,
@@ -30,40 +29,7 @@ from auto_round_extension.torch.qlinear_torch import (
 
 logger = getLogger(__name__)
 
-_SHIFTS_3BIT = (
-    0,
-    3,
-    6,
-    9,
-    12,
-    15,
-    18,
-    21,
-    24,
-    27,
-    30,
-    1,
-    4,
-    7,
-    10,
-    13,
-    16,
-    19,
-    22,
-    25,
-    28,
-    31,
-    2,
-    5,
-    8,
-    11,
-    14,
-    17,
-    20,
-    23,
-    26,
-    29,
-)
+_SHIFTS_3BIT = tuple(3 * i % 32 for i in range(32))
 
 
 class QuantLinear(GenericBitPackingMixin, nn.Module):
@@ -145,53 +111,6 @@ class QuantLinear(GenericBitPackingMixin, nn.Module):
     def post_init(self):
         pass
 
-    def _to_intweight(self, linear, scales, zeros, device):
-        """Quantize ``linear.weight`` onto the clamped ``[0, maxq]`` int32 grid."""
-        W = linear.weight.data.to(device)
-        if type(linear) == nn.Conv2d:
-            W = W.flatten(1)
-        if type(linear) == transformers.pytorch_utils.Conv1D:
-            W = W.t()
-
-        # clamp into [0, maxq]: the searched (scale, zp) grid may leave
-        # round(W/s + zp) outside the level range (the search evaluates
-        # the clamped loss); an unclamped value shifts bits into the
-        # neighboring packed nibble and silently corrupts it.
-        if W.shape[1] % self.group_size == 0:
-            n_groups = W.shape[1] // self.group_size
-            W_grouped = W.reshape(W.shape[0], n_groups, self.group_size)
-            scales_g = scales.to(device)[:, :n_groups].unsqueeze(-1)
-            intweight = W_grouped / scales_g
-            if isinstance(zeros, torch.Tensor):
-                zeros_g = zeros.to(device)[:, :n_groups].unsqueeze(-1)
-                if torch.result_type(intweight, zeros_g) == intweight.dtype:
-                    intweight.add_(zeros_g)
-                else:
-                    intweight = intweight + zeros_g
-            else:
-                if torch.result_type(intweight, zeros) == intweight.dtype:
-                    intweight.add_(zeros)
-                else:
-                    intweight = intweight + zeros
-            return intweight.round_().clamp_(0, self.maxq).to(torch.int32).reshape(W.shape)
-
-        repeat_scales = scales.to(device).repeat_interleave(self.group_size, 1)[:, : W.shape[1]]
-        intweight = W / repeat_scales
-        del repeat_scales
-        if isinstance(zeros, torch.Tensor):
-            repeat_zeros = zeros.to(device).repeat_interleave(self.group_size, 1)[:, : W.shape[1]]
-            if torch.result_type(intweight, repeat_zeros) == intweight.dtype:
-                intweight.add_(repeat_zeros)
-            else:
-                intweight = intweight + repeat_zeros
-            del repeat_zeros
-        else:
-            if torch.result_type(intweight, zeros) == intweight.dtype:
-                intweight.add_(zeros)
-            else:
-                intweight = intweight + zeros
-        return intweight.round_().clamp_(0, self.maxq).to(torch.int32)
-
     def _pack_248_bits_tensor(self, values: torch.Tensor) -> torch.Tensor:
         """Pack a 2D int32 tensor of 2/4/8-bit values along dim=1 (mutates ``values``)."""
         pack_factor = 32 // self.bits
@@ -224,6 +143,7 @@ class QuantLinear(GenericBitPackingMixin, nn.Module):
         self.scales = scales_t.clone().to(self.scales.dtype)
 
         intweight = self._to_intweight(linear, scales, zeros, device)
+        packed_dim_size(intweight.shape[1], self.bits)  # raises unless it is a multiple of 32, like pack_bitstream
         self.qweight = self._pack_248_bits_tensor(intweight).t().contiguous().to("cpu")
         del intweight
 
@@ -257,6 +177,7 @@ class QuantLinear(GenericBitPackingMixin, nn.Module):
         self.scales = scales_t.clone().to(self.scales.dtype)
 
         intweight = self._to_intweight(linear, scales, zeros, device)
+        packed_dim_size(intweight.shape[1], self.bits)  # raises unless it is a multiple of 32, like pack_bitstream
         self.qweight = self._pack_3bits_tensor(intweight).t().contiguous().to("cpu")
         del intweight
 

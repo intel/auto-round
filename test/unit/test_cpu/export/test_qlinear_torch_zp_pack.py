@@ -100,12 +100,26 @@ def test_pack_mixed_dtype_promotion_and_module_types(bits):
     ).t()
     assert torch.equal(qlayer._dequantize(), expected_w)
 
-    # Conv2d, Conv1D (transposed non-contiguous weight), and non-contiguous Linear.
-    for mod in (
-        nn.Conv2d(16, out_f, kernel_size=2, bias=False),
-        transformers.pytorch_utils.Conv1D(nf=out_f, nx=in_f),
-    ):
+    # Conv2d, Conv1D and a non-contiguous Linear holding the same weight must pack to the same bytes.
+    weight = linear.weight.data
+    conv2d = nn.Conv2d(16, out_f, kernel_size=2, bias=False)
+    conv2d.weight.data = weight.reshape(out_f, 16, 2, 2)
+    conv1d = transformers.pytorch_utils.Conv1D(nf=out_f, nx=in_f)
+    conv1d.weight.data = weight.t().contiguous()
+    linear_nc = nn.Linear(in_f, out_f, bias=False)
+    linear_nc.weight.data = weight.t().contiguous().t()
+    assert not linear_nc.weight.data.is_contiguous()
+    for mod in (conv2d, conv1d, linear_nc):
         q = QuantLinear(bits, gs, in_f, out_f, bias=False)
         q.pack(mod, scales, zeros_fp32, None, device="cpu")
-        assert q.qweight.shape == (in_f // 32 * bits, out_f)
-        assert q.qzeros.shape == (in_f // gs, out_f // 32 * bits)
+        for name in ("qweight", "qzeros", "scales"):
+            assert torch.equal(getattr(q, name), getattr(qlayer, name)), f"{type(mod).__name__} {name}"
+
+
+@pytest.mark.parametrize("bits", [2, 3, 4, 8])
+@pytest.mark.parametrize("in_f", [48, 100])
+def test_pack_rejects_in_features_not_multiple_of_32(bits, in_f):
+    # Packing whole blocks of 32 would silently drop the trailing in_f % 32 columns.
+    qlayer = QuantLinear(bits, -1, in_f, 32, bias=False)
+    with pytest.raises(ValueError, match="multiple of 32"):
+        qlayer.pack(nn.Linear(in_f, 32, bias=False), torch.ones(32, 1), 1 << (bits - 1), None, device="cpu")
