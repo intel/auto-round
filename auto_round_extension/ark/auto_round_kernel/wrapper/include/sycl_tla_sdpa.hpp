@@ -61,6 +61,19 @@ namespace mha_kernel = cutlass::mha::kernel;
 using TileScheduler = mha_kernel::XeFHMAIndividualTileScheduler<>;
 using PersistentTileScheduler = mha_kernel::XeFHMAIndividualPersistentTileScheduler;
 
+inline cutlass::KernelHardwareInfo attention_hardware_info(const sycl::queue* queue) {
+  cutlass::KernelHardwareInfo hw_info;
+  if (queue) {
+    const auto device = queue->get_device();
+    namespace device_info = sycl::ext::intel::info::device;
+    hw_info.sm_count = static_cast<int>(device.get_info<device_info::gpu_slices>() *
+                                        device.get_info<device_info::gpu_subslices_per_slice>());
+  } else {
+    hw_info.sm_count = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(hw_info.device_id);
+  }
+  return hw_info;
+}
+
     template <typename StrideQ, typename StrideK, typename StrideV, typename StrideO>
     inline void set_tensor_strides_from_options(const Options& options, StrideQ& stride_Q, StrideK& stride_K,
                   StrideV& stride_V, StrideO& stride_O) {
@@ -394,10 +407,7 @@ struct FMHAConfig {
     // Run examples
     //
 
-    // The KernelHardwareInfo struct holds the number of EUs on the GPU with a given device ID. This
-    // information is used by the underlying kernel.
-    cutlass::KernelHardwareInfo hw_info;
-    hw_info.sm_count = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(hw_info.device_id);
+    const auto hw_info = attention_hardware_info(options.queue);
 
     using ProblemShapeType = mha_kernel::FMHAProblemShape<isVarLen>;
 
@@ -751,10 +761,7 @@ struct SageConfig {
     // Run examples
     //
 
-    // The KernelHardwareInfo struct holds the number of EUs on the GPU with a given device ID. This
-    // information is used by the underlying kernel.
-    cutlass::KernelHardwareInfo hw_info;
-    hw_info.sm_count = cutlass::KernelHardwareInfo::query_device_multiprocessor_count(hw_info.device_id);
+    const auto hw_info = attention_hardware_info(options.queue);
 
     using ProblemShapeType = cutlass::fmha::kernel::SageProblemShape<isVarLen>;
 
