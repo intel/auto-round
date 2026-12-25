@@ -35,12 +35,16 @@ import torch
 
 from auto_round.compressors.utils import is_mx_fp, is_nv_fp
 from auto_round.export.formats.compressed_tensors.utils import add_routed_experts_if_moe as _add_routed_experts_if_moe
-from auto_round.export.formats.compressed_tensors.utils import assign_config_group_targets
+from auto_round.export.formats.compressed_tensors.utils import (
+    assign_config_group_targets,
+)
 from auto_round.export.formats.compressed_tensors.utils import (
     ignore_fused_experts_for_vllm as _ignore_fused_experts_for_vllm,
 )
 from auto_round.export.formats.compressed_tensors.utils import normalize_expert_groups as _normalize_expert_groups
-from auto_round.export.formats.compressed_tensors.utils import select_fallback_group
+from auto_round.export.formats.compressed_tensors.utils import (
+    select_fallback_group,
+)
 from auto_round.logger import logger
 from auto_round.schemes import PRESET_SCHEMES, QuantizationScheme, preset_name_to_scheme
 from auto_round.utils.common import _normalize_tensor_name_for_warning, to_standard_regex
@@ -2465,6 +2469,7 @@ def _fused_nvfp4_global_scale_overrides(
     raw_tensors: dict[str, torch.Tensor],
     matcher: _PatternMatcher,
     external_overrides: dict[str, float | torch.Tensor] | None = None,
+    rotation=None,
 ) -> dict[str, torch.Tensor]:
     """Resolve shared GS values for complete same-shard groups and indexed external overrides."""
     from auto_round import envs
@@ -2496,7 +2501,11 @@ def _fused_nvfp4_global_scale_overrides(
     for (_, projection_group), members in groups.items():
         if any(projection not in members for projection in projection_group):
             continue
-        scales = [calculate_gparam_e5m3(tensor, group_size=16).reshape(1) for _, tensor in members.values()]
+        scales = []
+        for tensor_name, tensor in members.values():
+            if rotation is not None:
+                tensor = rotation.apply(tensor_name, tensor, True)
+            scales.append(calculate_gparam_e5m3(tensor, group_size=16).reshape(1))
         shared_scale = torch.stack(scales).amin().reshape(1)
         for tensor_name, _ in members.values():
             overrides[tensor_name] = shared_scale
@@ -2516,6 +2525,9 @@ def _compute_cross_shard_fused_global_scales(
     *,
     fp8_block_size: list | None = None,
     device: str = "cpu",
+    rotation_config: dict | None = None,
+    model_type: str | None = None,
+    rotation_plans: dict[str, dict] | None = None,
 ) -> dict[str, float]:
     """Return the shared NVFP4 E5M3 GS of fused groups whose members live in different local shards."""
     from safetensors import safe_open
@@ -2542,7 +2554,25 @@ def _compute_cross_shard_fused_global_scales(
             weight = tensors[f"{layer}.weight"]
             if not weight.is_floating_point() or weight.dtype == torch.float8_e4m3fn:
                 raise RuntimeError(f"Cannot calculate fused GS for '{layer}' from source dtype {weight.dtype}.")
+            if rotation_config:
+                from auto_round.algorithms.transforms.hadamard.model_free import ShardRotation
+
+                weight_name = f"{layer}.weight"
+                shard_name = weight_map[weight_name]
+                plan = (rotation_plans or {}).get(shard_name, {})
+                norm_sources = {weight_name: plan[weight_name]} if weight_name in plan else {}
+                rotation = ShardRotation(
+                    rotation_config,
+                    model_type,
+                    tensors,
+                    norm_sources,
+                    None,
+                    shard_dir,
+                    device,
+                )
+                weight = rotation.apply(weight_name, weight, True)
             scales.append(float(calculate_gparam_e5m3(weight, group_size=16).item()))
+            del weight, tensors
         overrides.update(dict.fromkeys(group, min(scales)))
     return overrides
 
@@ -2565,6 +2595,8 @@ def _process_shard(
     donor_shard_dir: str | None = None,
     donor_tensors_to_exclude: set[str] | None = None,
     fused_global_scale_overrides: dict[str, float | torch.Tensor] | None = None,
+    rotation_config: dict | None = None,
+    rotation_plan: dict | None = None,
 ) -> tuple[dict[str, torch.Tensor], list[str], list[str]]:
     """Quantize eligible weights in a single safetensors shard.
 
@@ -2753,12 +2785,42 @@ def _process_shard(
     # ``raw_tensors`` now owns these; drop the duplicate references.
     preserved_tensors.clear()
 
+    rotation = None
+    if rotation_config:
+        from auto_round.algorithms.transforms.hadamard.model_free import ShardRotation
+
+        if quantized_layers:
+            raise ValueError("Model-free Hadamard cannot rotate packed passthrough weights.")
+        rotation = ShardRotation(
+            rotation_config,
+            model_type,
+            raw_tensors,
+            rotation_plan or {},
+            shard_name,
+            donor_shard_dir or os.path.dirname(shard_path),
+            device,
+        )
+        source_fp32_names.update(
+            name for name in rotation.norms if name not in input_weight_layers and name == "lm_head.weight"
+        )
+
     global_scale_overrides = _fused_nvfp4_global_scale_overrides(
-        raw_tensors, matcher, external_overrides=fused_global_scale_overrides
+        raw_tensors,
+        matcher,
+        external_overrides=fused_global_scale_overrides,
+        rotation=rotation,
     )
 
     for tensor_name in list(raw_tensors.keys()):
         tensor = raw_tensors.pop(tensor_name)
+        if rotation:
+            eligible = (
+                _is_eligible_weight(tensor_name, tensor)
+                and not matcher.should_ignore(tensor_name)
+                and not matcher.should_skip(tensor_name)
+                and (matcher.resolve_scheme(tensor_name) or {}).get("bits", 16) < 16
+            )
+            tensor = rotation.apply(tensor_name, tensor, eligible)
         _layer_name, out_dict, q_layer, _ig_layer = _quantize_single_tensor(
             tensor_name,
             tensor,
@@ -2769,6 +2831,8 @@ def _process_shard(
             global_scale_override=global_scale_overrides.get(tensor_name),
             enable_torch_compile=enable_torch_compile,
         )
+        if rotation and eligible and not q_layer:
+            raise ValueError(f"Failed to quantize rotated layer {tensor_name}.")
         # Cross-shard hydrated FP8 scale_inv tensors are FP32 sources, not dequantized weights.
         if (
             tensor.dtype == torch.float32

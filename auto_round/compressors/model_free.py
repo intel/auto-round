@@ -398,6 +398,9 @@ def _process_single_shard_task(
     donor_tensors_to_exclude: list[str] | None = None,
     fused_gs_groups: list[tuple[str, ...]] | None = None,
     fused_gs_weight_map: dict[str, str] | None = None,
+    rotation_config: dict | None = None,
+    rotation_plan: dict | None = None,
+    rotation_plans: dict[str, dict] | None = None,
 ) -> tuple[int, str, str | None, str | None, list[str] | None, list[str] | None, list[str] | None]:
     """Process one local shard in an isolated subprocess task.
 
@@ -426,6 +429,9 @@ def _process_single_shard_task(
         donor_tensors_to_exclude=donor_tensors_to_exclude,
         fused_gs_groups=fused_gs_groups,
         fused_gs_weight_map=fused_gs_weight_map,
+        rotation_config=rotation_config,
+        rotation_plan=rotation_plan,
+        rotation_plans=rotation_plans,
     )
 
 
@@ -451,6 +457,9 @@ def _quantize_local_shard_task(
     fused_gs_groups: list[tuple[str, ...]] | None = None,
     fused_gs_weight_map: dict[str, str] | None = None,
     precomputed_fused_global_scale_overrides: dict[str, float] | None = None,
+    rotation_config: dict | None = None,
+    rotation_plan: dict | None = None,
+    rotation_plans: dict[str, dict] | None = None,
 ) -> tuple[int, str, str | None, str | None, list[str] | None, list[str] | None, list[str] | None]:
     """Quantize one already-downloaded shard and write the output shard.
 
@@ -474,6 +483,9 @@ def _quantize_local_shard_task(
                     donor_shard_dir or os.path.dirname(shard_path),
                     fp8_block_size=fp8_block_size,
                     device=device,
+                    rotation_config=rotation_config,
+                    model_type=model_type,
+                    rotation_plans=rotation_plans,
                 )
             )
 
@@ -493,6 +505,8 @@ def _quantize_local_shard_task(
         donor_shard_dir=donor_shard_dir,
         donor_tensors_to_exclude=set(donor_tensors_to_exclude) if donor_tensors_to_exclude else None,
         fused_global_scale_overrides=fused_global_scale_overrides,
+        rotation_config=rotation_config,
+        rotation_plan=rotation_plan,
     )
 
     out_shard_name = f"model-{shard_idx + 1:05d}-of-{total_shards:05d}.safetensors"
@@ -608,6 +622,7 @@ class _ModelFreeCompressorCore:
         quant_nontext_module: bool = False,
         enable_torch_compile: bool | None = None,
         disable_opt_rtn: bool = False,
+        rotation_config: Any = None,
     ) -> None:
         # --- raw inputs ---
         self.model_name_or_path = model_name_or_path
@@ -640,6 +655,9 @@ class _ModelFreeCompressorCore:
             self.enable_torch_compile = enable_torch_compile
             logger.info("`torch.compile` is %s", "enabled" if enable_torch_compile else "disabled")
         self.disable_opt_rtn = disable_opt_rtn
+        self.rotation_config_input = rotation_config
+        self.rotation_config: dict[str, Any] | None = None
+        self.rotation_plan = {}
 
         # --- derived state populated during run() ---
         self.scheme_obj: QuantizationScheme | None = None
@@ -702,6 +720,13 @@ class _ModelFreeCompressorCore:
         ds = asdict(self.scheme_obj)
         self.default_scheme = {k: v for k, v in ds.items() if v is not None}
         self.default_scheme["_output_format"] = self.format
+        raw_rotation = self.rotation_config_input
+        if raw_rotation is None:
+            raw_rotation = self.scheme_obj.rotation_config
+        if raw_rotation is not None:
+            from auto_round.algorithms.transforms.hadamard.model_free import resolve_rotation
+
+            self.rotation_config = resolve_rotation(raw_rotation, self.scheme_obj, self.format)
 
     def _detect_nvfp4_source_model(self) -> None:
         """With an MXFP4 scheme on an NVFP4 source, convert only the NVFP4 layers (plus layer_config matches)."""
@@ -938,6 +963,12 @@ class _ModelFreeCompressorCore:
             model_type=self.model_type,
             to_model_names=False,
         )
+        if self.rotation_config is not None:
+            from auto_round.algorithms.transforms.hadamard.model_free import resolve_rotation
+
+            self.rotation_config = resolve_rotation(
+                self.rotation_config, self.scheme_obj, self.format, model_type=self.model_type
+            )
 
     def _discover_shards(self) -> None:
         search_dir = self.work_dir if self.is_streaming else self.source_dir
@@ -955,6 +986,17 @@ class _ModelFreeCompressorCore:
                 self.shard_names = [name.removeprefix(prefix) for name in self.shard_names]
         if not self.shard_names:
             raise FileNotFoundError(f"No safetensors or PyTorch weight files found for {self.model_name_or_path}")
+
+    def _build_rotation_plan(self) -> None:
+        self.rotation_plan = {}
+        if self.rotation_config is None:
+            return
+        from auto_round.algorithms.transforms.hadamard.model_free import plan_fusion
+
+        if self.is_diffusion_model:
+            raise ValueError("Model-free Hadamard does not support diffusion checkpoints.")
+        if self.rotation_config["fuse_online_to_weight"]:
+            self.rotation_plan = plan_fusion(self.config, self.source_weight_map)
 
     def _load_source_weight_map(self) -> None:
         """Load the tensor-name -> shard map once so preflight checks never touch tensor data."""
@@ -1090,6 +1132,7 @@ class _ModelFreeCompressorCore:
             "disable_opt_rtn": self.disable_opt_rtn,
             "model_type": self.model_type,
             "source_quantization_config": self.source_quantization_config,
+            "rotation_config": self.rotation_config,
             "fused_global_scale_enabled": envs.AR_NVFP4_FUSED_LAYER_GLOBAL_SCALE,
             "fused_global_scale_policy": 1,
         }
@@ -1256,6 +1299,9 @@ class _ModelFreeCompressorCore:
                         donor_tensors_to_exclude=donor_tensors,
                         fused_gs_groups=self._fused_gs_groups_by_shard.get(shard_name),
                         fused_gs_weight_map=self._fused_gs_weight_map,
+                        rotation_config=self.rotation_config,
+                        rotation_plan=self.rotation_plan.get(shard_name),
+                        rotation_plans=self.rotation_plan,
                     )
                 )
 
@@ -1318,6 +1364,7 @@ class _ModelFreeCompressorCore:
             if name in self._resume_processed_shards:
                 continue
             needed = {name, *self.cross_shard_deps.get(name, {})}
+            needed.update(donor for _, donor in self.rotation_plan.get(name, {}).values())
             for group in self._fused_gs_groups_by_shard.get(name, ()):
                 needed.update(
                     self._fused_gs_weight_map[tensor_name]
@@ -1425,6 +1472,9 @@ class _ModelFreeCompressorCore:
                                 cache_dir,
                                 fp8_block_size=self.fp8_block_size,
                                 device=self.device,
+                                rotation_config=self.rotation_config,
+                                model_type=self.model_type,
+                                rotation_plans=self.rotation_plan,
                             )
                         )
                     cached_overrides = (
@@ -1459,6 +1509,9 @@ class _ModelFreeCompressorCore:
                         fused_gs_groups=self._fused_gs_groups_by_shard.get(name),
                         fused_gs_weight_map=self._fused_gs_weight_map,
                         precomputed_fused_global_scale_overrides=cached_overrides,
+                        rotation_config=self.rotation_config,
+                        rotation_plan=self.rotation_plan.get(name),
+                        rotation_plans=self.rotation_plan,
                     )
                     running[future] = name
 
@@ -1520,7 +1573,7 @@ class _ModelFreeCompressorCore:
                         ):
                             continue
                         donor_tensors = self.donor_shard_tensors.get(shard)
-                        if donor_tensors:
+                        if donor_tensors and not self.rotation_plan:
                             self._retain_donor_scale_tensors(local_paths[shard], donor_tensors)
         except KeyboardInterrupt:
             logger.warning("Interrupted by user; terminating model-free shard workers.")
@@ -1581,6 +1634,10 @@ class _ModelFreeCompressorCore:
             format=self.format,
             source_quant_config=source_quant_config,
         )
+        if self.rotation_config:
+            quantization_config["rotation_config"] = self.rotation_config
+            if self.format == "fake" and self.rotation_config["allow_online_rotation"]:
+                quantization_config["packing_format"] = "auto_round:fake"
         # Record AutoRound hyper-parameters for llm-compressor style configs (no-op otherwise).
         from auto_round.export.formats.compressed_tensors.utils import add_autoround_config
         from auto_round.version import __version__
@@ -1590,6 +1647,8 @@ class _ModelFreeCompressorCore:
         self._remove_stale_quantization_config_files()
         _remove_quantization_configs(self.config)
         if self.format == "fake" and quantization_config.get("packing_format") != "auto_round:fake":
+            if self.rotation_config:
+                self.config["rotation_config"] = self.rotation_config
             with open(
                 os.path.join(self._quant_output_dir, "config.json"),
                 "w",
@@ -1736,6 +1795,7 @@ class _ModelFreeCompressorCore:
 
         # ---- index/header-driven preflight (no tensor data is loaded) ----
         self._load_source_weight_map()
+        self._build_rotation_plan()
         self._detect_nvfp4_source_model()
         self._detect_fp8_source()
         self._build_cross_shard_deps()
@@ -1878,6 +1938,7 @@ class ModelFreeCompressor(_ModelFreeCompressorCore):
         low_cpu_mem_usage: bool = True,
         enable_torch_compile: bool | None = None,
         disable_opt_rtn: bool = False,
+        rotation_config: Any = None,
         **kwargs,
     ) -> None:
         fallback_kwargs = dict(kwargs)
@@ -1911,6 +1972,7 @@ class ModelFreeCompressor(_ModelFreeCompressorCore):
             quant_nontext_module=quant_nontext_module,
             enable_torch_compile=enable_torch_compile,
             disable_opt_rtn=disable_opt_rtn,
+            rotation_config=rotation_config,
         )
 
         # Compressor-role state (mirrors BaseCompressor attributes used by
@@ -1927,6 +1989,8 @@ class ModelFreeCompressor(_ModelFreeCompressorCore):
         # Start from the remaining user kwargs and explicitly set/override
         # known compressor init parameters for clarity.
         fallback_init = dict(fallback_kwargs)
+        if rotation_config is not None:
+            fallback_init["rotation_config"] = rotation_config
         # Route-control kwargs are only meaningful for the initial entry
         # selection. Strip them so fallback always re-enters the regular flow
         # with a single explicit disable_model_free=True override.

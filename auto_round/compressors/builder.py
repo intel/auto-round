@@ -458,6 +458,13 @@ class _CompressorBuilder:
             # Pass the fully resolved scheme onward so
             # model-free export does not silently fall back to preset defaults.
             model_free_scheme = scheme if hasattr(scheme, "options") and hasattr(scheme, "avg_bits") else route_scheme
+            from auto_round.algorithms.transforms.base import BaseRotationConfig
+
+            rotations = [config for config in configs_for_routing if isinstance(config, BaseRotationConfig)]
+            if len(rotations) > 1:
+                raise ValueError("Model-free quantization supports only one rotation_config.")
+            if rotations:
+                compressor_kwargs["rotation_config"] = rotations[0]
             return _build_model_free_compressor(
                 model,
                 model_free_scheme,
