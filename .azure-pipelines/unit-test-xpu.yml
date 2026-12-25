@@ -98,7 +98,7 @@ extends:
           BUILD_ARK_WHEEL: $[ stageDependencies.DetectArkChanges.Detect.outputs['SetArkWheelFlag.BUILD_ARK_WHEEL'] ]
         jobs:
           - job:
-            timeoutInMinutes: 90
+            timeoutInMinutes: 60
             variables:
               PART: multicard
             steps:
