@@ -35,16 +35,12 @@ import torch
 
 from auto_round.compressors.utils import is_mx_fp, is_nv_fp
 from auto_round.export.formats.compressed_tensors.utils import add_routed_experts_if_moe as _add_routed_experts_if_moe
-from auto_round.export.formats.compressed_tensors.utils import (
-    assign_config_group_targets,
-)
+from auto_round.export.formats.compressed_tensors.utils import assign_config_group_targets
 from auto_round.export.formats.compressed_tensors.utils import (
     ignore_fused_experts_for_vllm as _ignore_fused_experts_for_vllm,
 )
 from auto_round.export.formats.compressed_tensors.utils import normalize_expert_groups as _normalize_expert_groups
-from auto_round.export.formats.compressed_tensors.utils import (
-    select_fallback_group,
-)
+from auto_round.export.formats.compressed_tensors.utils import select_fallback_group
 from auto_round.logger import logger
 from auto_round.schemes import PRESET_SCHEMES, QuantizationScheme, preset_name_to_scheme
 from auto_round.utils.common import _normalize_tensor_name_for_warning, to_standard_regex
