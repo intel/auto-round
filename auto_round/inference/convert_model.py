@@ -976,7 +976,17 @@ def convert_hf_model(model: nn.Module, target_device: str = "cpu") -> tuple[nn.M
 
     # Replace layers with quantized versions
     layer_configs = get_layer_config(model, quantization_config)
-    used_backends = _replace_by_quant_layers(model, layer_configs, backend, target_device, packing_format)
+    model_free_rotation = getattr(quantization_config, "model_free", False) and getattr(
+        quantization_config, "rotation_config", None
+    )
+    if (
+        model_free_rotation
+        and packing_format == "auto_round:fake"
+        and getattr(quantization_config, "act_bits", 16) >= 16
+    ):
+        used_backends = []
+    else:
+        used_backends = _replace_by_quant_layers(model, layer_configs, backend, target_device, packing_format)
     logger.info(
         "Inference backend selection: requested=%s, packing_format=%s, selected=%s",
         backend,
@@ -988,13 +998,17 @@ def convert_hf_model(model: nn.Module, target_device: str = "cpu") -> tuple[nn.M
     _has_rotation = getattr(quantization_config, "rotation_config", None) or getattr(
         quantization_config, "spinquant_config", None
     )
-    if _has_rotation:
+    if model_free_rotation:
+        from auto_round.algorithms.transforms.hadamard.model_free import register_online_hooks
+
+        register_online_hooks(model, model_free_rotation, layer_configs)
+    elif _has_rotation:
         from auto_round.algorithms.transforms import apply_rotation_hooks_from_config
 
         model = apply_rotation_hooks_from_config(model, quantization_config)
 
     # Suggest a better backend if available
-    if backend == "auto":
+    if backend == "auto" and used_backends:
         best_backend = get_highest_priority_backend(
             quantization_config,
             target_device,
