@@ -24,6 +24,13 @@ def test_llmc_fp_export_scheme_supports_weight_only_integer_widths(bits):
     assert _get_scheme(bits, "int", act_bits=16) == f"W{bits}A16"
 
 
+def test_single_group_targets_do_not_claim_unselected_blocks():
+    model = torch.nn.ModuleList([torch.nn.Linear(8, 8), torch.nn.Linear(8, 8)])
+    layers = {"0": {"bits": 4}}
+    assert llmc_fp_export._single_group_targets(model, layers, ["0"], []) == ["0"]
+    assert llmc_fp_export._single_group_targets(model, layers, ["0"], ["1"]) is None
+
+
 def test_llmc_fp_export_scheme_requires_weight_only_activations():
     from auto_round.export.formats.compressed_tensors.float import _get_scheme
 
