@@ -715,6 +715,17 @@ class CpuWrapper {
     bestla::storage::gemm::StorageWeightNInt wfull;
     int8_t* wfull_buf = nullptr;
     size_t wfull_size = 0;
+
+    // Reusable per-call A-quant storage + backing buffer. createStorage() +
+    // avector alloc (which zero-initialises the whole slab via std::vector) is
+    // the dominant per-call cost at prefill m (probe: m=32 38 us -> 7 us,
+    // m=64 53 us -> 8 us when reused). quantize() rewrites every byte it
+    // reads, so reusing the buffer across calls with the same m is safe.
+    // Rebuilt only when m changes (the storage holds m-dependent offsets).
+    bestla::storage::gemm::StorageQuantActivation aq_cache;
+    int8_t* aq_buf = nullptr;
+    size_t aq_buf_size = 0;
+    int aq_m = -1;
   };
 
   // Build per-node StorageWeightNInt B shards allocated on their home NUMA
@@ -832,6 +843,30 @@ class CpuWrapper {
     }
   }
 
+  // Prepare a reusable A-quant storage+buffer for this m, then quantize A into
+  // it. Reuses st->aq_cache across calls with the same m (the buffer is
+  // overwritten by quantize; reusing it avoids per-call createStorage + the
+  // zero-initialising avector allocation, which dominates prefill A-quant
+  // time: m=32 38 us -> 7 us, m=64 53 us -> 8 us). Rebuilds when m changes.
+  // Returns a pointer to the ready StorageQuantActivation (owned by *st).
+  static bestla::storage::gemm::StorageQuantActivation* tp_woq_quant_a_cached(
+      TpWoqState* st, int m, const float* A) {
+    if (st->aq_m != m || st->aq_buf == nullptr) {
+      auto q = TpWoqLauncher::PrologueA::createStorage(m, st->k, st->bs, false);
+      if (q.mSize != st->aq_buf_size) {
+        free(st->aq_buf);
+        st->aq_buf = static_cast<int8_t*>(malloc(q.mSize));
+        if (!st->aq_buf) { st->aq_buf_size = 0; st->aq_m = -1; return nullptr; }
+        st->aq_buf_size = q.mSize;
+      }
+      q.assign(st->aq_buf);
+      st->aq_cache = q;
+      st->aq_m = m;
+    }
+    tp_woq_quantize_a(m, st->k, A, &st->aq_cache);
+    return &st->aq_cache;
+  }
+
   // Per-call run: quantize A (per-call, NOT per-node — the A clone is only a
   // few KB for m<=4), then GemmRun(split_m=false) with per-node C offset.
   static BTLA_CODE tp_woq_run(TpWoqState* st, int m, const float* A, float* C, const float* bias) {
@@ -866,10 +901,11 @@ class CpuWrapper {
     // QUANT_SGL 1.7us) — barrier/dispatch, not the int math. Bitwise-identical
     // results either way (same quantizer, same rows). tp_woq_solo uses the same
     // quantizer (single-thread decode / pool prefill), keeping the comparison fair.
-    AQuT aquan = Launcher::PrologueA::createStorage(m, st->k, st->bs, false);
-    utils::avector<int8_t> abuf(aquan.mSize);
-    aquan.assign(abuf.data());
-    tp_woq_quantize_a(m, st->k, A, &aquan);
+    // Reusable per-state A-quant storage (avoids per-call createStorage + the
+    // zero-initialising avector allocation; quantize overwrites every byte).
+    AQuT* aquan_ptr = tp_woq_quant_a_cached(st, m, A);
+    if (!aquan_ptr) return BTLA_CODE::RuntimeError;
+    AQuT& aquan = *aquan_ptr;
 
     std::vector<typename Launcher::Param> nodes;
     nodes.reserve(nn);
@@ -917,10 +953,9 @@ class CpuWrapper {
     }
 
     utils::GemmProblem gpf(1, m, st->n, st->k, st->bs);
-    AQuT aquan = Launcher::PrologueA::createStorage(m, st->k, st->bs, false);
-    utils::avector<int8_t> abuf(aquan.mSize);
-    aquan.assign(abuf.data());
-    tp_woq_quantize_a(m, st->k, A, &aquan);
+    AQuT* aquan_ptr = tp_woq_quant_a_cached(st, m, A);
+    if (!aquan_ptr) return BTLA_CODE::RuntimeError;
+    AQuT& aquan = *aquan_ptr;
 
     // node_params left null => SchedulerDispatcher keeps the base single-node
     // scheduler over the full [m, n] problem, reading the full-N packed weight.
@@ -980,6 +1015,10 @@ class CpuWrapper {
     if (st->wfull_buf) {
       free(st->wfull_buf);
       st->wfull_buf = nullptr;
+    }
+    if (st->aq_buf) {
+      free(st->aq_buf);
+      st->aq_buf = nullptr;
     }
     delete st;
   }

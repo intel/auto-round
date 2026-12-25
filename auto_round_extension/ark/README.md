@@ -378,6 +378,15 @@ fit `t(us) ≈ 19.6 + 1.04·MB`): n=4096 (8.4 MB/layer) ~316 GB/s; n=8192 (16.8 
 **~440 GB/s**, i.e. the C++ bench's 8 MB layer is the worst case for this overhead.
 Real gate/up projections (n=9728, ~20 MB) are in the large-size regime.
 
+**A-quant storage reuse.** Part of the per-call cost is `createStorage()` plus an
+`avector<int8_t>` allocation, which zero-initialises the whole slab (270 KB at
+m=64) on every call. `tp_woq_run`/`tp_woq_solo` now keep one reusable A-quant
+storage+buffer per `TpWoqState` (rebuilt only when `m` changes; the quantizer
+overwrites every byte it reads). Measured (same `.so` before/after, DRAM-cold
+L=64): prefill TP 1.2–1.6x faster (m=32 1.39→0.92 ms, m=64 2.20→1.39 ms, m=512
+12.6→7.7 ms), and decode TP m=1 285→400 GB/s — within ~5% of the C++ bench
+floor. All outputs bitwise identical.
+
 **Prefill (m > MaxGemvM) A-quantize is not negligible.** In the production non-TP
 `GemmRunWithA` path the A-quantize share of total time stays roughly flat with m
 (~24-30% measured as quantize-only / full-path, DRAM-cold L=64): m=8 ~24%,
