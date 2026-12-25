@@ -907,6 +907,7 @@ class TestBuildMxfpConfig:
         }
         mxfp4_group = next(g for g in cfg["config_groups"].values() if g["format"] == "mxfp4-pack-quantized")
         assert mxfp4_group["targets"] == ["Linear"]
+        assert cfg["config_groups"]["group_0"] == mxfp4_group
 
 
 # ===========================================================================

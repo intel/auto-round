@@ -2042,6 +2042,9 @@ def unsupported_meta_device(model):
         if param.device != target_device:
             if param.device.type == "meta" or target_device.type == "meta":
                 return True
+    if target_device is None:
+        # No parameters left, e.g. every Linear was replaced by its packed (buffer-only) form during immediate saving.
+        return False
     if target_device.type == "meta":
         return not hasattr(model, "path")
     return False

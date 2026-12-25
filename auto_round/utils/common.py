@@ -878,6 +878,32 @@ MM_MODULE_KEYS = [
 ]
 MM_KEYS = [*MM_MODULE_KEYS, "speech", "wav", "waveform"]
 
+# Non-text multimodal module markers (excludes "thinker" because Qwen-Omni hosts
+# its text decoder under thinker.model.layers.* while its vision/audio towers
+# carry "visual"/"audio" prefixes).
+NONTEXT_MM_KEYS = (
+    *VISION_MM_KEYS,
+    *AUDIO_MM_KEYS,
+    "multi_modal_projector",
+    "multimodal_projector",
+    "mm_projector",
+    "pre_mm_projector_norm",
+    "patch_merger",
+    "model.connector",
+    "talker",
+    "token2wav",
+    "code2wav",
+    "code_predictor",
+    "vqmodel",
+    "vit_model",
+)
+
+
+def is_nontext_module_name(name: str) -> bool:
+    """Return True if *name* belongs to a non-text multimodal component."""
+    lname = name.lower()
+    return any(key in lname for key in NONTEXT_MM_KEYS)
+
 
 def contain_any_mm_keys(name: str) -> bool:
     for key in MM_MODULE_KEYS:
@@ -1571,7 +1597,15 @@ def apply_checkpoint_conversion_mapping(name: str, key_mapping: dict[str, str]) 
         if isinstance(target_patterns, str):
             target_patterns = [target_patterns]
         for target_pattern in target_patterns:
-            name, n_replace = re.subn(source_pattern, target_pattern, name)
+            try:
+                name, n_replace = re.subn(source_pattern, target_pattern, name)
+            except re.error:
+                logger.debug(
+                    "Skipping invalid checkpoint conversion regex '%s' -> '%s'.",
+                    source_pattern,
+                    target_pattern,
+                )
+                continue
             if n_replace > 0:
                 break
     return name
