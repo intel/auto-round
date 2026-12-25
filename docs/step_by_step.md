@@ -609,7 +609,7 @@ ar.quantize_and_save()
 
 `shared_layers (Optional[Iterable[Iterable[str]]])`  extra groups of layers that must share one quantization scheme, on top of the built-in vLLM fusion groups (see below). Only supported in API now.
 
-`default_shared_layers (bool)` Whether to automatically share one quantization scheme across the projections vLLM/SGLang fuse at serving time: `q_proj`/`k_proj`/`v_proj` (fused into `qkv_proj`), `q_a_proj`/`kv_a_proj_with_mqa` (DeepSeek-style MLA, fused into `fused_qkv_a_proj`), and `gate_proj`/`up_proj` (fused into `gate_up_proj`). Default is `True`; set it to `False`, or export `AR_DISABLE_DEFAULT_SHARED_LAYERS=1`, to let AutoScheme pick a scheme per projection independently. CLI: `--disable_default_shared_layers`.
+`default_shared_layers (Optional[bool])` Whether to automatically share one quantization scheme across the projections vLLM/SGLang fuse at serving time: `q_proj`/`k_proj`/`v_proj` (fused into `qkv_proj`), `q_a_proj`/`kv_a_proj_with_mqa` (DeepSeek-style MLA, fused into `fused_qkv_a_proj`), and `gate_proj`/`up_proj` (fused into `gate_up_proj`). Default is `True` for non-GGUF schemes and `False` for GGUF schemes; set it to `False`, or export `AR_DISABLE_DEFAULT_SHARED_LAYERS=1`, to let AutoScheme pick a scheme per projection independently. CLI: `--disable_default_shared_layers`.
 
 `batch_size (Optional[int])` could be set to 1 to reduce VRAM but increase time cost
 

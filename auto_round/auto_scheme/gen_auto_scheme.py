@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Union
 
 import torch
@@ -43,13 +43,16 @@ class AutoScheme:
     low_cpu_mem_usage: bool = True
     trust_remote_code: bool = False
     # Share one scheme across vLLM-fused projections (q/k/v, MLA q_a/kv_a,
-    # gate/up) by default: a fused serving kernel can only apply a single
-    # scheme, so mixed bits there are not servable. Set to False (or export
-    # AR_DISABLE_DEFAULT_SHARED_LAYERS=1) to let AutoScheme pick independently.
+    # gate/up) by default for non-GGUF schemes: a fused serving kernel can only
+    # apply a single scheme, so mixed bits there are not servable. GGUF stores
+    # projections as separate tensors rather than fused kernels, so it defaults
+    # to False. Set explicitly to True/False (or export
+    # AR_DISABLE_DEFAULT_SHARED_LAYERS=1) to override.
     # Declared last so positional construction keeps its historical meaning.
-    default_shared_layers: bool = True
+    default_shared_layers: bool | None = None
     loss_type: str | None = None
     top_k: int | None = None
+    _default_shared_layers_explicit: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         from auto_round import envs
@@ -68,6 +71,25 @@ class AutoScheme:
             options = self.options.upper().replace(" ", "")
             self.options = options.split(",")
         self.options = self._deduplicate_options(self.options)
+
+        if self.default_shared_layers is None:
+            self._default_shared_layers_explicit = False
+            self.default_shared_layers = not self._is_gguf_options(self.options)
+        else:
+            self._default_shared_layers_explicit = True
+            self.default_shared_layers = bool(self.default_shared_layers)
+
+    @staticmethod
+    def _is_gguf_options(options: Iterable[Union["QuantizationScheme", str]]) -> bool:
+        """Return True if any candidate option targets GGUF."""
+        from auto_round.schemes import QuantizationScheme, get_gguf_scheme
+
+        for opt in options:
+            if isinstance(opt, str) and opt.strip().upper().startswith("GGUF"):
+                return True
+            if isinstance(opt, QuantizationScheme) and bool(get_gguf_scheme(opt)):
+                return True
+        return False
 
     @staticmethod
     def _deduplicate_options(
