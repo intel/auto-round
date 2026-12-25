@@ -165,6 +165,9 @@ def evaluate_diffusion_model(args, autoround=None, model=None, pipe=None):
         ),
     }
 
+    if getattr(args, "cfg_reference_model", None) is not None:
+        return _evaluate_diffusion_cfg(args, pipe, gen_kwargs, device_str)
+
     # Create image save directory
     if not os.path.exists(args.image_save_dir):
         os.makedirs(args.image_save_dir)
@@ -182,6 +185,50 @@ def evaluate_diffusion_model(args, autoround=None, model=None, pipe=None):
 
         metrics = args.metrics.split(",")
         diffusion_eval(pipe, args.prompt_file, metrics, args.image_save_dir, 1, gen_kwargs, args.limit)
+
+
+def _evaluate_diffusion_cfg(args, pipe, gen_kwargs, device):
+    from diffusers import WanPipeline
+
+    from auto_round.compressors.diffusion import evaluate_wan_cfg, get_diffusion_dataloader
+
+    if not isinstance(pipe, WanPipeline):
+        raise ValueError("--cfg_reference_model currently supports Wan text-to-video pipelines only.")
+    if args.prompt is None and args.prompt_file is None:
+        raise ValueError("--cfg_reference_model requires --prompt or --prompt_file.")
+    if args.guidance_scale <= 1:
+        raise ValueError("--cfg_reference_model requires guidance_scale > 1.")
+
+    # AutoRound only quantizes the denoiser. Share the other modules so the
+    # reference evaluation does not load a second text encoder or VAE.
+    transformer = pipe.transformer if pipe.transformer is not None else pipe.transformer_2
+    reference_pipe = WanPipeline.from_pretrained(
+        args.cfg_reference_model,
+        torch_dtype=transformer.dtype,
+        text_encoder=pipe.text_encoder,
+        tokenizer=pipe.tokenizer,
+        vae=pipe.vae,
+    ).to(device)
+    gen_kwargs = {key: value for key, value in gen_kwargs.items() if key != "output_type"}
+    for key in ("guidance_scale_2", "negative_prompt", "height", "width", "num_frames"):
+        value = getattr(args, key, None)
+        if value is not None:
+            gen_kwargs[key] = value
+
+    if args.prompt is not None:
+        prompts = [args.prompt]
+    else:
+        dataloader, _ = get_diffusion_dataloader(args.prompt_file, nsamples=-1, bs=1)
+        prompts = (batch[0] for _, batch in dataloader)
+
+    records = []
+    for index, prompt in enumerate(prompts):
+        if args.limit is not None and 0 < args.limit <= index:
+            break
+        logger.info(f"Matched CFG evaluation: {prompt}")
+        scores = evaluate_wan_cfg(reference_pipe, pipe, prompt=prompt, **gen_kwargs)
+        records.extend({"prompt": prompt, **row} for row in scores)
+    return records
 
 
 def select_gguf_eval_file(eval_folder, formats):
