@@ -380,12 +380,15 @@ Real gate/up projections (n=9728, ~20 MB) are in the large-size regime.
 
 **A-quant storage reuse.** Part of the per-call cost is `createStorage()` plus an
 `avector<int8_t>` allocation, which zero-initialises the whole slab (270 KB at
-m=64) on every call. `tp_woq_run`/`tp_woq_solo` now keep one reusable A-quant
-storage+buffer per `TpWoqState` (rebuilt only when `m` changes; the quantizer
-overwrites every byte it reads). Measured (same `.so` before/after, DRAM-cold
-L=64): prefill TP 1.2–1.6x faster (m=32 1.39→0.92 ms, m=64 2.20→1.39 ms, m=512
-12.6→7.7 ms), and decode TP m=1 285→400 GB/s — within ~5% of the C++ bench
-floor. All outputs bitwise identical.
+m=64) on every call. `tp_woq_run`/`tp_woq_solo` now quantize into a reusable
+A-quant storage backed by the process-wide `DeviceMemoryPool` scratch (slot 7,
+shared by every layer — no per-state malloc; metadata rebuilt only when `m`
+changes; the quantizer overwrites every byte it reads). Measured (same `.so`
+before/after, DRAM-cold L=64): prefill TP 1.2–1.6x faster (m=32 1.39→0.92 ms,
+m=64 2.20→1.39 ms, m=512 12.6→7.7 ms), and decode TP m=1 285→400 GB/s — within
+~5% of the C++ bench floor. Sharing one slab also cuts the prefill memory: a
+per-layer buffer would hold `#layers × m·k` bytes (36 layers × 8 MB = 288 MB at
+m=2048), the shared scratch holds 8 MB. All outputs bitwise identical.
 
 **Prefill (m > MaxGemvM) A-quantize is not negligible.** In the production non-TP
 `GemmRunWithA` path the A-quantize share of total time stays roughly flat with m

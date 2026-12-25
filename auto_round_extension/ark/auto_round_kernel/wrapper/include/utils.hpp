@@ -221,6 +221,8 @@ class DeviceMemoryPool {
   // slots 13 and 14 are the W4A8
   // activation-quantization and expert-map buffers
   // (`moe_w4a8::kW4A8QactScratchLoc` / `kW4A8ExpertMapScratchLoc`).
+  // slot 7 is the NUMA-TP int4 WOQ A-quant storage buffer
+  // (`CpuWrapper::kTpAqScratchLoc`), shared by every prepared layer.
   static constexpr int MaxLocNum = 15;
 
   using SizeMap = std::unordered_map<size_t, size_t>;

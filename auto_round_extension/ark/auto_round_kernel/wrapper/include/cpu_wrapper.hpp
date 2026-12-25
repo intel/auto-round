@@ -716,17 +716,21 @@ class CpuWrapper {
     int8_t* wfull_buf = nullptr;
     size_t wfull_size = 0;
 
-    // Reusable per-call A-quant storage + backing buffer. createStorage() +
-    // avector alloc (which zero-initialises the whole slab via std::vector) is
-    // the dominant per-call cost at prefill m (probe: m=32 38 us -> 7 us,
-    // m=64 53 us -> 8 us when reused). quantize() rewrites every byte it
-    // reads, so reusing the buffer across calls with the same m is safe.
-    // Rebuilt only when m changes (the storage holds m-dependent offsets).
+    // Reusable per-call A-quant storage. createStorage() + avector alloc (which
+    // zero-initialises the whole slab via std::vector) is the dominant per-call
+    // cost at prefill m (probe: m=32 38 us -> 7 us, m=64 53 us -> 8 us when
+    // reused). quantize() rewrites every byte it reads, so reusing the backing
+    // buffer across calls with the same m is safe. The buffer itself comes from
+    // the process-wide DeviceMemoryPool scratch (slot kTpAqScratchLoc, shared
+    // by every layer) instead of a per-state malloc — a per-state copy would
+    // hold #layers x m*k bytes (e.g. 36 layers x 8 MB at m=2048).
     bestla::storage::gemm::StorageQuantActivation aq_cache;
-    int8_t* aq_buf = nullptr;
-    size_t aq_buf_size = 0;
     int aq_m = -1;
   };
+
+  // DeviceMemoryPool scratch slot for the TP A-quant backing buffer (see the
+  // slot map in DeviceMemoryPool). Shared process-wide, grows on demand.
+  static constexpr size_t kTpAqScratchLoc = 7;
 
   // Build per-node StorageWeightNInt B shards allocated on their home NUMA
   // nodes via numa_alloc_onnode, prepack each one with pack_qweight.
@@ -843,26 +847,25 @@ class CpuWrapper {
     }
   }
 
-  // Prepare a reusable A-quant storage+buffer for this m, then quantize A into
-  // it. Reuses st->aq_cache across calls with the same m (the buffer is
-  // overwritten by quantize; reusing it avoids per-call createStorage + the
-  // zero-initialising avector allocation, which dominates prefill A-quant
-  // time: m=32 38 us -> 7 us, m=64 53 us -> 8 us). Rebuilds when m changes.
-  // Returns a pointer to the ready StorageQuantActivation (owned by *st).
+  // Prepare the A-quant storage for this m and quantize A into it, backed by
+  // the process-wide DeviceMemoryPool scratch (slot kTpAqScratchLoc). Reusing
+  // the pool slab avoids the per-call zero-initialising avector allocation
+  // that dominates prefill A-quant (m=32 38 us -> 7 us, m=64 53 us -> 8 us),
+  // and shares one buffer across all layers instead of one malloc per layer.
+  // The storage metadata (st->aq_cache) is rebuilt only when m changes; the
+  // scratch pointer is fetched every call because a grow by another layer
+  // reallocates the slab (old pointer would dangle). Returns the ready storage
+  // (owned by *st; pointer lives in the pool slab).
   static bestla::storage::gemm::StorageQuantActivation* tp_woq_quant_a_cached(
       TpWoqState* st, int m, const float* A) {
-    if (st->aq_m != m || st->aq_buf == nullptr) {
-      auto q = TpWoqLauncher::PrologueA::createStorage(m, st->k, st->bs, false);
-      if (q.mSize != st->aq_buf_size) {
-        free(st->aq_buf);
-        st->aq_buf = static_cast<int8_t*>(malloc(q.mSize));
-        if (!st->aq_buf) { st->aq_buf_size = 0; st->aq_m = -1; return nullptr; }
-        st->aq_buf_size = q.mSize;
-      }
-      q.assign(st->aq_buf);
-      st->aq_cache = q;
+    if (st->aq_m != m) {
+      st->aq_cache = TpWoqLauncher::PrologueA::createStorage(m, st->k, st->bs, false);
       st->aq_m = m;
     }
+    auto* buf = static_cast<int8_t*>(
+        DeviceMemoryPool::Instance()->get_scratch_mem(st->aq_cache.mSize, kTpAqScratchLoc, nullptr));
+    if (!buf) { st->aq_m = -1; return nullptr; }
+    st->aq_cache.assign(buf);
     tp_woq_quantize_a(m, st->k, A, &st->aq_cache);
     return &st->aq_cache;
   }
@@ -1016,10 +1019,8 @@ class CpuWrapper {
       free(st->wfull_buf);
       st->wfull_buf = nullptr;
     }
-    if (st->aq_buf) {
-      free(st->aq_buf);
-      st->aq_buf = nullptr;
-    }
+    // The A-quant buffer lives in the process-wide DeviceMemoryPool scratch
+    // (slot kTpAqScratchLoc); nothing per-state to free here.
     delete st;
   }
 
