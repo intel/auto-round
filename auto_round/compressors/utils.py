@@ -593,6 +593,7 @@ def set_layer_config(
     quant_lm_head: bool = False,
     enable_gguf_official_mixed: bool = True,
     is_mllm: bool = False,
+    quant_nontext_module: bool = False,
     fill_default_value=True,
 ) -> tuple[dict, bool, dict]:
     """Compatibility adapter for the pure layer-config resolver and explicit apply phase."""
@@ -631,6 +632,7 @@ def set_layer_config(
         quant_lm_head=quant_lm_head,
         enable_gguf_official_mixed=enable_gguf_official_mixed,
         is_mllm=is_mllm,
+        quant_nontext_module=quant_nontext_module,
         fill_default_value=fill_default_value,
     )
     regex_config = extract_regex_config(
@@ -640,7 +642,10 @@ def set_layer_config(
         scale_dtype=default_scale_dtype,
         supported_types=supported_types,
         inner_supported_types=inner_supported_types,
+        quant_block_list=quant_block_list,
         ignore_layers=ignore_layers,
+        is_mllm=is_mllm,
+        quant_nontext_module=quant_nontext_module,
         fill_default_value=fill_default_value,
     )
     has_outside = has_quantized_layer_outside_blocks(resolved)
@@ -782,8 +787,15 @@ class IndexSampler:
         return batch
 
 
-def _get_quantized_layer_names_outside_blocks(model, layer_config, supported_types, quant_block_list) -> list:
+def _get_quantized_layer_names_outside_blocks(
+    model, layer_config, supported_types, quant_block_list, quant_nontext_module=False, is_mllm=True
+) -> list:
     """Gets the names of quantized layers outside blocks in the model.
+
+    When ``is_mllm`` is True and ``quant_nontext_module`` is False, layers
+    belonging to non-text multimodal components (vision/audio towers,
+    multimodal projectors, etc.) are excluded so they are never quantized via
+    the outside-block RTN path.
 
     Returns:
         list: List of layer names outside blocks.
@@ -791,11 +803,16 @@ def _get_quantized_layer_names_outside_blocks(model, layer_config, supported_typ
     if layer_config is None or len(layer_config) == 0:
         return []
 
+    from auto_round.utils.common import is_nontext_module_name
+
     layer_names = []
     all_layers_in_block = get_layer_names_in_block(model, supported_types, quant_block_list)
+    skip_nontext = is_mllm and not quant_nontext_module
 
     for key in layer_config.keys():
         if key in all_layers_in_block:
+            continue
+        if skip_nontext and is_nontext_module_name(key):
             continue
         layer = get_module(model, key)
         if layer is None:

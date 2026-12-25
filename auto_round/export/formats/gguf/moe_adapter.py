@@ -131,17 +131,16 @@ def validate_moe_imatrices(
     resolve_module: Callable[[str], Any],
     context: str,
 ) -> None:
-    """Validate the all-absent or all-present per-source imatrix contract."""
+    """Validate the optional importance matrix for each expert independently."""
 
-    modules = [resolve_module(name) for name in hf_names]
-    imatrices = [getattr(module, "imatrix", None) for module in modules]
-    if not any(imatrix is not None for imatrix in imatrices):
-        return
-
-    for expert_index, (module, imatrix) in enumerate(zip(modules, imatrices)):
-        error_context = f"{context}, expert {expert_index}"
+    for expert_index, name in enumerate(hf_names):
+        module = resolve_module(name)
+        imatrix = getattr(module, "imatrix", None)
         if imatrix is None:
-            raise ValueError(f"{error_context}: MoE source imatrix is missing")
+            # Unrouted experts have no activation statistics. The packer can
+            # use their stored quantization parameters or search without an imatrix.
+            continue
+        error_context = f"{context}, expert {expert_index}"
         expected_length = module.weight.shape[-1]
         if not isinstance(imatrix, torch.Tensor) or imatrix.ndim != 1 or imatrix.shape[0] != expected_length:
             shape = tuple(imatrix.shape) if isinstance(imatrix, torch.Tensor) else type(imatrix).__name__
