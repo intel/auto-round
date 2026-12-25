@@ -235,15 +235,15 @@ def test_pipeline_index_fallback_when_auto_config_fails(tmp_path, monkeypatch, i
     assert model_utils.detect_model_type(str(tmp_path)) == "diffusion"
 
 
-@pytest.mark.parametrize("has_config", [False, True])
-def test_model_detection_reports_local_config_error(tmp_path, has_config):
+@pytest.mark.parametrize("config_contents", [None, '{"model_type":', '{"model_type": "diffusers"}'])
+def test_model_detection_reports_local_config_error(tmp_path, config_contents):
     from auto_round.utils.model import detect_model_type
 
     config_path = tmp_path / "config.json"
-    if has_config:
-        config_path.write_text('{"model_type":', encoding="utf-8")
+    if config_contents is not None:
+        config_path.write_text(config_contents, encoding="utf-8")
 
-    with pytest.raises(ValueError if has_config else FileNotFoundError) as error:
+    with pytest.raises(FileNotFoundError if config_contents is None else ValueError) as error:
         detect_model_type(str(tmp_path))
 
     assert str(config_path) in str(error.value)
