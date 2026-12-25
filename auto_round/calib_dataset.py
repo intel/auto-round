@@ -1733,7 +1733,8 @@ def _get_generic_dataset(
             sub_datasets.append(sub_ds)
         from datasets import concatenate_datasets
 
-        return concatenate_datasets(sub_datasets)
+        # Shuffle so the subsets are mixed: downstream selection keeps only the first rows.
+        return concatenate_datasets(sub_datasets).shuffle(seed=seed)
 
     # Determine if we should use streaming
     # Local files are always loaded fully (they're already on disk)
