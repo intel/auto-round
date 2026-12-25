@@ -18,7 +18,13 @@
 #include "bestla/bestla_gemm.h"
 #include "bestla/bestla_gemm_kblock.h"
 #include "bestla/bestla_device.h"
+#include "bestla/bestla_numa.h"
 #include "bestla/bestla_wrapper.h"
+
+#ifndef _WIN32
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace bestla {
 template <class GemmCore_T, template <class> class Wei_T>
@@ -414,7 +420,18 @@ static inline void BTLAWOQGemmFp32S8ForwardT(storage::gemm::StorageWeightNInt* B
                                   {{B->corr_.sptr(), B->corr_.sdtype_, storA.template SPtr<float>(),
                                     storA.template ZPtr<uint8_t>(), (int*)B->corr_.rptr(), nullptr, nullptr, K},
                                    {C, (float*)bias, ldc, 0, alpha, beta}}};
-    parallel::GemmRunWithA<Parallel, Launcher>(args, ThreadPool);
+    // Decode A-quantize is tiny (m*k <= 16 KB at m<=MaxGemvM): dispatching it across
+    // the whole pool costs ~8us/call vs ~1.7us on the caller thread — a barrier cost,
+    // not the int math (probe bench_probe_woq_overhead: QUANT_POOL 8.0us vs QUANT_SGL
+    // 1.7us). So quantize single-threaded for decode, then GemmRun (no per-thread A
+    // prologue); prefill (large M) keeps GemmRunWithA where pooling pays off.
+    if (M <= Launcher::GEMVWrapper::MaxGemvM) {
+      static parallel::SingleThread single;
+      Launcher::PrologueA::quantize(args.paramA, M, K, &single);
+      parallel::GemmRun<Parallel, Launcher>(args, ThreadPool);
+    } else {
+      parallel::GemmRunWithA<Parallel, Launcher>(args, ThreadPool);
+    }
   } else {
     using Parallel = parallel::gemm::SchedulerIntKBlock<GC_T>;
     using Launcher =
@@ -426,7 +443,13 @@ static inline void BTLAWOQGemmFp32S8ForwardT(storage::gemm::StorageWeightNInt* B
     auto wptr = (int8_t*)ws_ptr;
     storA.assign(wptr);
     typename Launcher::Param args{gp, {A, lda, &storA}, {B}, {C, (float*)bias, ldc, 0, alpha, beta}};
-    parallel::GemmRunWithA<Parallel, Launcher>(args, ThreadPool);
+    if (M <= Launcher::GEMVWrapper::MaxGemvM) {
+      static parallel::SingleThread single;
+      Launcher::PrologueA::quantize(args.paramA, M, K, &single);
+      parallel::GemmRun<Parallel, Launcher>(args, ThreadPool);
+    } else {
+      parallel::GemmRunWithA<Parallel, Launcher>(args, ThreadPool);
+    }
   }
 }
 
@@ -634,6 +657,383 @@ class CpuWrapper {
     auto ptr = DeviceMemoryPool::Instance()->get_scratch_mem(wssize, 0, nullptr);
     bestla::BTLAWOQGemmFp32Forward((void*)b, (const float*)a, (float*)c, (const float*)bias, m, p->n, p->k, p->k, p->n,
                                    ptr, get_threading(), blob_count);
+  }
+
+  // NUMA-aware N-split (column-parallel / TP) int4 kblock WOQ, the same
+  // composition the committed bench uses (bench_gemv_dram_tp.cpp):
+  // dedicated pinned StdThreading pool (core_bond + real per-thread OS NUMA
+  // node), per-node prepack B shards allocated on their home NUMA node
+  // (numa_alloc_onnode), per-node cloned quantized A, N-split per-node C
+  // written DIRECTLY into the single global [m, n] output buffer (the
+  // epilogue offsets its write by `C + m_offset*ldd + n_offset`), and
+  // GemmRun(split_m=false).
+  //
+  // Lifecycle: tp_woq_prepare (weight-load) -> tp_woq_run (every forward)
+  // -> tp_woq_free (destructor).  tp_woq_prepare packs B shards once onto
+  // their home NUMA nodes; tp_woq_run only needs A (quantized per-call) and
+  // the shared C/bias.  tp_woq_supported() == 0 on single-node hosts and the
+  // caller falls back to plain single-node woq_gemm.
+  static int tp_woq_num_nodes() {
+    return bestla::device::CpuDevice::getInstance()->numa_node_count();
+  }
+
+  // One pinned worker pool shared by every prepared layer (a per-state pool
+  // would spawn #layers x #threads OS threads). set_threads is re-run only
+  // when the requested count changes.
+  static bestla::parallel::StdThreading& tp_pool() {
+    static bestla::parallel::StdThreading pool;
+    return pool;
+  }
+  static void tp_pool_set_threads(int n) {
+    auto& p = tp_pool();
+    if (p.num_threads() != n) p.set_threads(n, false);
+  }
+
+  static int tp_woq_supported() {
+    return (bestla::device::CpuDevice::getInstance()->numa_node_count() > 1) &&
+           bestla::device::numa_lib::get().available() ? 1 : 0;
+  }
+
+  // `TpWoqState` holds the pinned thread pool plus all per-node B-shard
+  // StorageWeightNInt + raw numa_alloc_onnode buffers, created at weight-load
+  // time and destroyed by tp_woq_free.  A clones are per-call (quantized
+  // inside tp_woq_run); they don't live in the state.
+  struct TpWoqState {
+    std::vector<bestla::storage::gemm::StorageWeightNInt> wshard;
+    std::vector<int8_t*> wbufs;        // raw numa_alloc_onnode pointers, freed with numa_free(wbuf, size)
+    std::vector<size_t> wbuf_sizes;    // paired with wbufs[i] for numa_free
+    bestla::device::NumaSegments seg;
+    int n = 0, k = 0, bs = 0;
+    BTLA_DTYPE wt = BTLA_DTYPE::S4_CLIP, st_dt = BTLA_DTYPE::F32;
+    bool asym = false;
+    uint64_t coreid = 0;
+
+    // Full-N packed weight + its own buffer, used ONLY by tp_woq_solo (the
+    // same-pool, no-NUMA-split control). Cannot reuse wshard[0]: that shard only
+    // covers seg.size[0] columns, so feeding it to a problem with N == n reads
+    // past the buffer. Allocated with plain malloc on the calling thread's node.
+    bestla::storage::gemm::StorageWeightNInt wfull;
+    int8_t* wfull_buf = nullptr;
+    size_t wfull_size = 0;
+
+    // Reusable per-call A-quant storage + backing buffer. createStorage() +
+    // avector alloc (which zero-initialises the whole slab via std::vector) is
+    // the dominant per-call cost at prefill m (probe: m=32 38 us -> 7 us,
+    // m=64 53 us -> 8 us when reused). quantize() rewrites every byte it
+    // reads, so reusing the buffer across calls with the same m is safe.
+    // Rebuilt only when m changes (the storage holds m-dependent offsets).
+    bestla::storage::gemm::StorageQuantActivation aq_cache;
+    int8_t* aq_buf = nullptr;
+    size_t aq_buf_size = 0;
+    int aq_m = -1;
+  };
+
+  // Build per-node StorageWeightNInt B shards allocated on their home NUMA
+  // nodes via numa_alloc_onnode, prepack each one with pack_qweight.
+  // `w_s8` is [k, n] int8 (QLinear's unpack output); `scales` / `zp` are
+  // [k/bs, n] float / int8 (k-major, n-stride n).  All buffers stay in *st;
+  // the caller frees them with tp_woq_free.
+  static BTLA_CODE tp_woq_prepare(TpWoqState* st, int n, int k, int bs,
+                                  const int8_t* w_s8, const float* scales, const int8_t* zp,
+                                  BTLA_DTYPE wt, BTLA_DTYPE st_dt, bool asym, int threads,
+                                  uint64_t coreid) {
+    using namespace bestla;
+    GetCPUDevice();
+    st->n = n; st->k = k; st->bs = bs; st->wt = wt; st->st_dt = st_dt; st->asym = asym; st->coreid = coreid;
+    auto& seg = st->seg;
+    tp_pool_set_threads(threads);
+    int n_thr = tp_pool().num_threads();
+    std::vector<int> thread_nodes(n_thr);
+    for (int t = 0; t < n_thr; t++)
+      thread_nodes[t] = tp_pool().get_thread_numa_node(t);
+    // Step must equal Core::NTILE of the kernel used by tp_woq_run
+    // (KblockGemmAmxint8SS<64, 16> -> NTILE = 64). A smaller step here would
+    // pack shards on a segment map that disagrees with the scheduler's, and
+    // every node's shard lands shifted against its C columns.
+    seg = device::compute_numa_segments(n, 64, thread_nodes);
+    int nn = seg.numa_node_count;
+    if (nn <= 1) return BTLA_CODE::Success;  // single-node host; caller falls back
+    st->wshard.resize(nn);
+    st->wbufs.resize(nn, nullptr);
+    st->wbuf_sizes.assign(nn, 0);
+    // Pack each shard single-threaded: `pack_qweight` internally runs a
+    // Scheduler2D loop that distributes N columns across threads. On a 66-thread
+    // pool, the last few 16-col tiles of a 1408-col segment fall off the
+    // scheduler's even split and get written out of order — the committed
+    // `bench_gemv_dram_tp.cpp` uses `&single` for the same reason. Single-threaded
+    // pack is a one-time cost at weight load.
+    bestla::parallel::SingleThread pack_th;
+    for (int i = 0; i < nn; i++) {
+      auto& w = st->wshard[i];
+      w = prologue_b::gemm::WeightKBlockNInt<gemm::KblockGemmAmxint8SS<64, 16>>::create_storage(
+          seg.size[i], k, bs, wt, st_dt, asym);
+      size_t wsize = w.total_size();
+      auto* wbuf  = static_cast<int8_t*>(device::numa_lib::get().alloc_on_node(wsize, seg.node_ids[i]));
+      if (!wbuf) return BTLA_CODE::RuntimeError;
+      st->wbufs[i] = wbuf;       // raw numa_alloc_onnode buffer, freed by tp_woq_free
+      st->wbuf_sizes[i] = wsize;
+      w.set_buffers(wbuf);
+      const int nk = utils::updiv(k, bs);
+      std::vector<float> slab(size_t(nk) * seg.size[i], 0.f);
+      for (int r = 0; r < nk; r++)
+        for (int cc = 0; cc < seg.size[i]; cc++)
+          slab[size_t(r) * seg.size[i] + cc] = scales[size_t(r) * n + seg.offset[i] + cc];
+      std::vector<int8_t> zps(size_t(nk) * seg.size[i], 0);
+      if (asym)
+        for (int r = 0; r < nk; r++)
+          for (int cc = 0; cc < seg.size[i]; cc++)
+            zps[size_t(r) * seg.size[i] + cc] = zp[size_t(r) * n + seg.offset[i] + cc];
+      // `w_s8` is a contiguous `[k, n]` tensor (row stride = n). The kernel
+      // expects a `[k, N_seg]` tensor (row stride = N_seg), so the column-slice
+      // at `seg.offset` must be copied into a new `[k, seg.size]` buffer — a
+      // pointer offset alone is wrong: the kernel reads `ptr[k_idx * N_seg + col]`
+      // but the correct address is `w_s8[k_idx * n + seg.offset + col]`.
+      std::vector<int8_t> wslab(size_t(k) * seg.size[i]);
+      for (int r = 0; r < k; r++)
+        memcpy(&wslab[size_t(r) * seg.size[i]], w_s8 + size_t(r) * n + seg.offset[i], seg.size[i]);
+      prologue_b::gemm::WeightKBlockNInt<gemm::KblockGemmAmxint8SS<64, 16>>::pack_qweight(
+          seg.size[i], k, wslab.data(), seg.size[i], slab.data(), asym ? zps.data() : nullptr, w, &pack_th);
+      (void)coreid;  // core selected by template; dispatch done by caller
+    }
+
+    // Full-N packed weight for tp_woq_solo (same-pool no-split control). Packed
+    // straight from w_s8/scales with row stride n, so no column-slice copy is
+    // needed. One-time cost at weight-load, same as the shards above.
+    st->wfull = prologue_b::gemm::WeightKBlockNInt<gemm::KblockGemmAmxint8SS<64, 16>>::create_storage(
+        n, k, bs, wt, st_dt, asym);
+    st->wfull_size = st->wfull.total_size();
+    st->wfull_buf = static_cast<int8_t*>(malloc(st->wfull_size));
+    if (!st->wfull_buf) return BTLA_CODE::RuntimeError;
+    st->wfull.set_buffers(st->wfull_buf);
+    {
+      const int nk = utils::updiv(k, bs);
+      std::vector<float> slab(size_t(nk) * n, 0.f);
+      for (int r = 0; r < nk; r++)
+        for (int cc = 0; cc < n; cc++) slab[size_t(r) * n + cc] = scales[size_t(r) * n + cc];
+      std::vector<int8_t> zps(size_t(nk) * n, 0);
+      if (asym)
+        for (int r = 0; r < nk; r++)
+          for (int cc = 0; cc < n; cc++) zps[size_t(r) * n + cc] = zp[size_t(r) * n + cc];
+      prologue_b::gemm::WeightKBlockNInt<gemm::KblockGemmAmxint8SS<64, 16>>::pack_qweight(
+          n, k, w_s8, n, slab.data(), asym ? zps.data() : nullptr, st->wfull, &pack_th);
+    }
+    return BTLA_CODE::Success;
+  }
+
+  // Per-call A quantization. Two regimes:
+  //  - decode (m <= MaxGemvM, i.e. m<=4): the activation is m*k <= 16 KB, so the
+  //    arithmetic is ~1.7us single-threaded, while dispatching it across the
+  //    66-thread pool costs ~8us/call (probe bench_probe_woq_overhead: QUANT_POOL
+  //    8.0us vs QUANT_SGL 1.7us) — barrier/dispatch, not the int math. Quantize on
+  //    the CALLER thread (same quantizer, same rows => bitwise-identical).
+  //  - prefill (m > MaxGemvM): A is large (m*k floats), so parallelize on the pool
+  //    (single-threaded would regress prefill; measured in prefill_ab).
+  // Both TP arms (tp_woq_run / tp_woq_solo) use this helper so the control stays fair.
+  using TpWoqLauncher = bestla::wrapper::gemm::LauncherIntKBlockV2<
+      bestla::gemm::KblockGemmAmxint8SS<64, 16>, bestla::prologue_a::gemm::ActivationF32KBlockQuantize,
+      bestla::prologue_b::gemm::WeightKBlockNInt, bestla::epilogue::gemm::AlphaBetaProcessFp32>;
+  static void tp_woq_quantize_a(int m, int k, const float* A,
+                                bestla::storage::gemm::StorageQuantActivation* aquan) {
+    if (m <= TpWoqLauncher::GEMVWrapper::MaxGemvM) {
+      static bestla::parallel::SingleThread single;
+      TpWoqLauncher::PrologueA::quantize(typename TpWoqLauncher::AParam{A, k, aquan}, m, k, &single);
+    } else {
+      TpWoqLauncher::PrologueA::quantize(typename TpWoqLauncher::AParam{A, k, aquan}, m, k,
+                                         (bestla::parallel::IThreading*)&tp_pool());
+    }
+  }
+
+  // Prepare a reusable A-quant storage+buffer for this m, then quantize A into
+  // it. Reuses st->aq_cache across calls with the same m (the buffer is
+  // overwritten by quantize; reusing it avoids per-call createStorage + the
+  // zero-initialising avector allocation, which dominates prefill A-quant
+  // time: m=32 38 us -> 7 us, m=64 53 us -> 8 us). Rebuilds when m changes.
+  // Returns a pointer to the ready StorageQuantActivation (owned by *st).
+  static bestla::storage::gemm::StorageQuantActivation* tp_woq_quant_a_cached(
+      TpWoqState* st, int m, const float* A) {
+    if (st->aq_m != m || st->aq_buf == nullptr) {
+      auto q = TpWoqLauncher::PrologueA::createStorage(m, st->k, st->bs, false);
+      if (q.mSize != st->aq_buf_size) {
+        free(st->aq_buf);
+        st->aq_buf = static_cast<int8_t*>(malloc(q.mSize));
+        if (!st->aq_buf) { st->aq_buf_size = 0; st->aq_m = -1; return nullptr; }
+        st->aq_buf_size = q.mSize;
+      }
+      q.assign(st->aq_buf);
+      st->aq_cache = q;
+      st->aq_m = m;
+    }
+    tp_woq_quantize_a(m, st->k, A, &st->aq_cache);
+    return &st->aq_cache;
+  }
+
+  // Per-call run: quantize A (per-call, NOT per-node — the A clone is only a
+  // few KB for m<=4), then GemmRun(split_m=false) with per-node C offset.
+  static BTLA_CODE tp_woq_run(TpWoqState* st, int m, const float* A, float* C, const float* bias) {
+    using namespace bestla;
+    using Core     = gemm::KblockGemmAmxint8SS<64, 16>;
+    using Parallel = parallel::gemm::SchedulerIntKBlock<Core>;
+    using Launcher = wrapper::gemm::LauncherIntKBlockV2<Core, prologue_a::gemm::ActivationF32KBlockQuantize,
+                                                         prologue_b::gemm::WeightKBlockNInt,
+                                                         epilogue::gemm::AlphaBetaProcessFp32>;
+    using AQuT  = storage::gemm::StorageQuantActivation;
+    // Reuse the segmentation recorded at prepare time. Recomputing it here from
+    // the live thread->node map is unsafe: if the pool's per-thread node
+    // assignment shifted (e.g. a different thread count was set between
+    // prepare and this run) the recomputed segment boundaries would disagree
+    // with the packed shard sizes, and a shard read would run off the end of
+    // its buffer (std::vector OOB). st->seg is guaranteed to match wshard.
+    auto& seg = st->seg;
+    int nn = seg.numa_node_count;
+    // Never return Success without having computed anything. A silent
+    // early-return here leaves the caller's output buffer untouched (all zeros
+    // from torch.empty/zero_) while reporting success, which is indistinguishable
+    // from a valid result at the Python level and silently corrupts inference.
+    // Signal the mismatch instead so the caller can fall back to woqgemm.
+    if (nn <= 1 || nn != (int)st->wshard.size()) return BTLA_CODE::RuntimeError;
+
+    utils::GemmProblem gpf(1, m, st->n, st->k, st->bs);
+    // One shared quantized A (layer-invariant decode token); shared paramA
+    // (response to hshen14 thread 1352). Quantized on the CALLER thread, not the
+    // pool: at m<=MaxGemvM the activation is m*k <= 16 KB, so the arithmetic is
+    // ~1.7us single-threaded, while dispatching the quantize across the 66-thread
+    // pool costs ~8us/call (probe bench_probe_woq_overhead: QUANT_POOL 8.0us vs
+    // QUANT_SGL 1.7us) — barrier/dispatch, not the int math. Bitwise-identical
+    // results either way (same quantizer, same rows). tp_woq_solo uses the same
+    // quantizer (single-thread decode / pool prefill), keeping the comparison fair.
+    // Reusable per-state A-quant storage (avoids per-call createStorage + the
+    // zero-initialising avector allocation; quantize overwrites every byte).
+    AQuT* aquan_ptr = tp_woq_quant_a_cached(st, m, A);
+    if (!aquan_ptr) return BTLA_CODE::RuntimeError;
+    AQuT& aquan = *aquan_ptr;
+
+    std::vector<typename Launcher::Param> nodes;
+    nodes.reserve(nn);
+    float* bias_mut = const_cast<float*>(bias);
+    for (int i = 0; i < nn; i++) {
+      float* c_node  = C + seg.offset[i];
+      float* b_node  = bias ? bias_mut + seg.offset[i] : nullptr;  // per-node bias slice
+      nodes.push_back(typename Launcher::Param{
+          utils::GemmProblem(1, m, seg.size[i], st->k, st->bs),
+          {A, st->k, &aquan},
+          {&st->wshard[i]},
+          {c_node, b_node, st->n, 0, 1.f, b_node ? 1.f : 0.f},  // ldc=n, ldd=0(1D)
+          &nodes});
+    }
+    typename Launcher::Param outer{gpf, {A, st->k, &aquan}, {nullptr},
+                                   {C, bias_mut, st->n, 0, 1.f, bias ? 1.f : 0.f}, &nodes};
+    parallel::GemmRun<Parallel, Launcher>(outer, (bestla::parallel::IThreading*)&tp_pool(), false);
+    return BTLA_CODE::Success;
+  }
+
+  // Same pinned pool, same prepared B-shards, same launcher as tp_woq_run — but
+  // issued as ONE full-N problem with node_params == nullptr, i.e. the base
+  // single-node scheduler instead of the per-node sub-schedulers.
+  //
+  // This is the control experiment for "what does NUMA sharding itself buy?".
+  // Comparing against the plain woqgemm path is NOT sufficient: that path uses a
+  // different pool (static OMPThreading vs this pinned StdThreading) and
+  // re-deserializes the packed weight on every call, so its timing conflates
+  // NUMA locality with thread-pool type and per-call weight prep.
+  static BTLA_CODE tp_woq_solo(TpWoqState* st, int m, const float* A, float* C, const float* bias) {
+    using namespace bestla;
+    using Core     = gemm::KblockGemmAmxint8SS<64, 16>;
+    using Parallel = parallel::gemm::SchedulerIntKBlock<Core>;
+    using Launcher = wrapper::gemm::LauncherIntKBlockV2<Core, prologue_a::gemm::ActivationF32KBlockQuantize,
+                                                         prologue_b::gemm::WeightKBlockNInt,
+                                                         epilogue::gemm::AlphaBetaProcessFp32>;
+    using AQuT  = storage::gemm::StorageQuantActivation;
+
+    // Guard the same way tp_woq_run does: without the full-N packed weight this
+    // would read an uninitialised StorageWeightNInt.
+    if (!st->wfull_buf) {
+        printf("[tp_woq_solo] wfull_buf null: st=%p n=%d k=%d bs=%d wfull_size=%zu\n",
+               (void*)st, st->n, st->k, st->bs, st->wfull_size);
+        return BTLA_CODE::RuntimeError;
+    }
+
+    utils::GemmProblem gpf(1, m, st->n, st->k, st->bs);
+    AQuT* aquan_ptr = tp_woq_quant_a_cached(st, m, A);
+    if (!aquan_ptr) return BTLA_CODE::RuntimeError;
+    AQuT& aquan = *aquan_ptr;
+
+    // node_params left null => SchedulerDispatcher keeps the base single-node
+    // scheduler over the full [m, n] problem, reading the full-N packed weight.
+    typename Launcher::Param outer{gpf, {A, st->k, &aquan}, {&st->wfull},
+                                   {C, const_cast<float*>(bias), st->n, 0, 1.f, bias ? 1.f : 0.f}, nullptr};
+    parallel::GemmRun<Parallel, Launcher>(outer, (bestla::parallel::IThreading*)&tp_pool(), false);
+    return BTLA_CODE::Success;
+  }
+
+  // Query the NUMA node that a mapped page actually lives on via the raw
+  // move_pages(2) syscall (no libnuma-dev header needed), with
+  // MPOL_F_NODE(2) | MPOL_F_ADDR(1) = 3 which reports the node of the existing
+  // mapping instead of migrating anything. Returns 0 and writes `node` on
+  // success, -1 otherwise.
+#ifndef _WIN32
+  static int ark_move_page_node(void* addr, int* node) {
+#ifdef SYS_move_pages
+    if (!addr || !node) return -1;
+    constexpr int kMpolFNode = 2;  // MPOL_F_NODE
+    constexpr int kMpolFAddr = 1;  // MPOL_F_ADDR
+    void* pages[1] = {addr};
+    int status[1] = {0};
+    long rc = syscall(SYS_move_pages, /*pid=*/0, /*count=*/1ul, pages, /*nodes=*/nullptr,
+                      status, kMpolFNode | kMpolFAddr);
+    if (rc < 0) return -1;
+    *node = status[0];
+    return 0;
+#else
+    (void)addr;
+    (void)node;
+    return -1;
+#endif  // SYS_move_pages
+  }
+#endif
+
+  // NUMA placement diagnostic: report the OS node that the first page of each
+  // per-node B shard actually lives on. numa_alloc_onnode only guarantees
+  // placement if the pages are really allocated on that node; if they land
+  // elsewhere the "local read" premise of the whole TP design is void and no
+  // bandwidth gain is possible. Returns one node id per shard, -1 on error.
+  static int tp_woq_shard_node(TpWoqState* st, int i) {
+#ifndef _WIN32
+    if (!st || i < 0 || i >= (int)st->wbufs.size() || !st->wbufs[i]) return -1;
+    int node = -1;
+    int rc = ark_move_page_node(st->wbufs[i], &node);
+    return rc == 0 ? node : -1;
+#else
+    (void)st; (void)i;
+    return -1;
+#endif
+  }
+
+  static void tp_woq_free(TpWoqState* st) {
+    if (!st) return;
+    st->wbufs.clear();  // unique_ptr<avector<int8_t>>, owns NUMA buffers, freed
+    st->wshard.clear();
+    if (st->wfull_buf) {
+      free(st->wfull_buf);
+      st->wfull_buf = nullptr;
+    }
+    if (st->aq_buf) {
+      free(st->aq_buf);
+      st->aq_buf = nullptr;
+    }
+    delete st;
+  }
+
+  // Debug: unpack node's packed shard back to a `[k, seg.size]` int8 buffer so a
+  // host test can compare global column `seg.offset + local_col` against the
+  // original weight.
+  static void tp_woq_dump_shard(TpWoqState* st, int node, int8_t* out) {
+    using namespace bestla;
+    auto& w = st->wshard[node];
+    int nseg = static_cast<int>(w.info_.n_);
+    int k = static_cast<int>(w.info_.k_);
+    bestla::parallel::SingleThread single;
+    prologue_b::gemm::WeightKBlockNInt<gemm::KblockGemmAmxint8SS<64, 16>>::unpack_weight(
+        nseg, k, w, out, nseg, &single);
   }
 };
 

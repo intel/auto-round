@@ -13,6 +13,7 @@
 //  limitations under the License.
 #pragma once
 #include <thread>
+#include <cstdlib>
 
 #include "bestla_epilogue.h"
 #include "bestla_gemm.h"
@@ -315,6 +316,10 @@ class LauncherBase {
     const AParam paramA;
     const BParam paramB;
     const EpiParam paramC;
+    // NUMA-aware operand array. When non-null, run_block uses node_params[node]
+    // (one fully-resolved Param per node), so each node reads/writes its own local
+    // A or B shard plus its C segment. nullptr = single-node: use this Param.
+    const std::vector<Param>* node_params = nullptr;
   };
 
   class GEMVWrapper {
@@ -506,10 +511,11 @@ class LauncherBase {
   };
 
   static void run(const Param& _param, const parallel::gemm::ThreadProblemBase& _config) {
-    if (GEMVWrapper::support() && GEMVWrapper::implemented(_param)) {
-      GEMVWrapper::gemv(_param, _config);
+    const Param& eff = (_param.node_params != nullptr) ? (*_param.node_params)[_config.node] : _param;
+    if (GEMVWrapper::support() && GEMVWrapper::implemented(eff)) {
+      GEMVWrapper::gemv(eff, _config);
     } else {
-      gemm(_param, _config);
+      gemm(eff, _config);
     }
     bestla::kernel::wrapper::ZeroReg::forward();
   }
@@ -537,6 +543,8 @@ class LauncherBase {
 
   static void run_block(const Param& _param, const parallel::gemm::ThreadProblemBase& _config, int blk_m, int blk_n,
                         int blk_msize, int blk_nsize, AType* tmpA, BType* tmpB, CType* tmpC, void* tmpcache) {
+    // _param is already the per-node Param (resolved in run()), so A/B/C point at
+    // this node's local shard or the shared base.
     int n_padded = utils::padto(blk_nsize, GemmCore::NTILE);
     auto& K = _param.problem.dims[3];
     for (int iterk = 0; iterk < _param.problem.dims[3]; iterk += _config.block[2]) {
@@ -600,6 +608,10 @@ class LauncherIntKBlock {
     const AParam paramA;
     const BParam paramB;
     const EpiParam paramC;
+    // NUMA-aware operand array. When non-null, run() uses node_params[node]
+    // (one fully-resolved Param per node), so each node reads/writes its own local
+    // A or B shard plus its C segment. nullptr = single-node: use this Param.
+    const std::vector<Param>* node_params = nullptr;
   };
 
   class GEMVWrapper {
@@ -674,6 +686,8 @@ class LauncherIntKBlock {
               _param.paramB.packedW->mCorrection.mScaT == BTLA_DTYPE::F16 ||
               _param.paramB.packedW->mCorrection.mScaT == BTLA_DTYPE::BF16;
       impl &= _param.problem.dims[1] <= MaxGemvM;
+      // env knob: force M<=4 to fall back to the AMX tile kernel (skip GEMV).
+      impl &= (getenv("BESTLA_NO_GEMV") == nullptr);
       return impl;
     }
 
@@ -766,10 +780,11 @@ class LauncherIntKBlock {
   };
 
   static void run(const Param& _param, const parallel::gemm::ThreadProblemBase& _config) {
-    if (GEMVWrapper::support() && GEMVWrapper::implemented(_param)) {
-      GEMVWrapper::gemv(_param, _config);
+    const Param& eff = (_param.node_params != nullptr) ? (*_param.node_params)[_config.node] : _param;
+    if (GEMVWrapper::support() && GEMVWrapper::implemented(eff)) {
+      GEMVWrapper::gemv(eff, _config);
     } else {
-      gemm(_param, _config);
+      gemm(eff, _config);
     }
     bestla::kernel::wrapper::ZeroReg::forward();
   }
@@ -885,6 +900,10 @@ class LauncherBaseV2 {
     const AParam paramA;
     const BParam paramB;
     const EpiParam paramC;
+    // NUMA-aware operand array. When non-null, run() uses node_params[node]
+    // (one fully-resolved Param per node), so each node reads/writes its own local
+    // A or B shard plus its C segment. nullptr = single-node: use this Param.
+    const std::vector<Param>* node_params = nullptr;
   };
 
   class GEMVWrapper {
@@ -1076,10 +1095,11 @@ class LauncherBaseV2 {
   };
 
   static void run(const Param& _param, const parallel::gemm::ThreadProblemBase& _config) {
-    if (GEMVWrapper::support() && GEMVWrapper::implemented(_param)) {
-      GEMVWrapper::gemv(_param, _config);
+    const Param& eff = (_param.node_params != nullptr) ? (*_param.node_params)[_config.node] : _param;
+    if (GEMVWrapper::support() && GEMVWrapper::implemented(eff)) {
+      GEMVWrapper::gemv(eff, _config);
     } else {
-      gemm(_param, _config);
+      gemm(eff, _config);
     }
     bestla::kernel::wrapper::ZeroReg::forward();
   }
@@ -1170,6 +1190,10 @@ class LauncherIntKBlockV2 {
     const AParam paramA;
     const BParam paramB;
     const EpiParam paramC;
+    // NUMA-aware operand array. When non-null, run() uses node_params[node]
+    // (one fully-resolved Param per node), so each node reads/writes its own local
+    // A or B shard plus its C segment. nullptr = single-node: use this Param.
+    const std::vector<Param>* node_params = nullptr;
   };
 
   class GEMVWrapper {
@@ -1338,10 +1362,11 @@ class LauncherIntKBlockV2 {
   };
 
   static void run(const Param& _param, const parallel::gemm::ThreadProblemBase& _config) {
-    if (GEMVWrapper::support() && GEMVWrapper::implemented(_param)) {
-      GEMVWrapper::gemv(_param, _config);
+    const Param& eff = (_param.node_params != nullptr) ? (*_param.node_params)[_config.node] : _param;
+    if (GEMVWrapper::support() && GEMVWrapper::implemented(eff)) {
+      GEMVWrapper::gemv(eff, _config);
     } else {
-      gemm(_param, _config);
+      gemm(eff, _config);
     }
     bestla::kernel::wrapper::ZeroReg::forward();
   }

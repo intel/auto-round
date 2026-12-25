@@ -840,6 +840,159 @@ def woqgemm(
     return C
 
 
+def tp_woq_supported() -> int:
+    """Return 1 when the host has >1 NUMA node and libnuma is loadable,
+    0 otherwise.  Callers must check this before invoking ``woqgemm_tp``."""
+    lib = _get_lib_or_none()
+    if lib is None or not hasattr(lib, "tp_woq_supported"):
+        return 0
+    return int(lib.tp_woq_supported())
+
+
+def tp_woq_num_nodes() -> int:
+    """Return the host NUMA node count (1 on single-socket hosts)."""
+    lib = _get_lib_or_none()
+    if lib is None or not hasattr(lib, "tp_woq_num_nodes"):
+        return 1
+    return int(lib.tp_woq_num_nodes())
+
+
+_g_tp_default_threads: int | None = None
+
+
+def set_tp(num_threads: int | None = None) -> None:
+    """Pin the NUMA-TP worker pool. ``num_threads`` defaults to the host's
+    core count; must be called before ``woqgemm_tp`` for it to engage."""
+    global _g_tp_default_threads
+    lib = _get_lib_or_none()
+    if lib is None or not hasattr(lib, "tp_woq_supported") or int(lib.tp_woq_supported()) == 0:
+        return
+    _g_tp_default_threads = int(num_threads) if num_threads is not None else (os.cpu_count() or 1)
+
+
+def tp_woq_prepare(w_s8, scales, zp, n, k, groupsize, weight_type, scale_type, asym):
+    """Prepare (pack) B-shards on their home NUMA nodes. Returns a handle, or
+    -1 when TP is not supported (single-node) or alloc fails. ``w_s8`` is the
+    prepack int8 weight [k, n]; ``scales`` is the group scale buffer [k/bs, n].
+    ``zp`` (asym only) is the group zeropoint buffer [k/bs, n] of int8.
+    ``weight_type`` / ``scale_type`` / ``asym`` are strings (e.g. "int4" / "fp32").
+    """
+    lib = get_lib(w_s8)
+    if lib is None or int(lib.tp_woq_supported()) == 0:
+        return -1
+    threads = _g_tp_default_threads if _g_tp_default_threads is not None else (os.cpu_count() or 1)
+    return int(
+        lib.tp_woq_prepare(
+            w_s8.contiguous().data_ptr(),
+            scales.contiguous().data_ptr() if scales is not None else 0,
+            zp.contiguous().data_ptr() if zp is not None else 0,
+            int(n),
+            int(k),
+            int(groupsize),
+            cvtstr_dtype(weight_type),
+            cvtstr_dtype(scale_type),
+            bool(asym),
+            int(threads),
+            0,
+        )
+    )
+
+
+def tp_woq_run(handle, x, out, bias) -> bool:
+    """Per-forward call. ``handle`` is the result of :func:`tp_woq_prepare`.
+    ``x`` is fp32 [m, k]; ``out`` is the [m, n] fp32 result buffer; ``bias`` is
+    the [n] fp32 bias, or an empty tensor to skip it.
+
+    Returns ``True`` when ``out`` was written by the TP kernel. ``False`` means
+    the kernel bailed out and ``out`` is untouched — callers MUST fall back to
+    :func:`woqgemm` rather than consume an all-zero buffer.
+    """
+    if handle is None or handle < 0:
+        return False
+    lib = get_lib(x)
+    bias_ptr = 0 if bias is None or bias.numel() == 0 else bias.contiguous().data_ptr()
+    return bool(lib.tp_woq_run(int(handle), int(x.shape[0]), x.contiguous().data_ptr(), out.data_ptr(), bias_ptr))
+
+
+def tp_woq_solo(handle, x, out, bias) -> bool:
+    """Same pool / same prepared weight as :func:`tp_woq_run`, but issued as one
+    full-N problem with no NUMA split. This is the apples-to-apple control for
+    measuring what NUMA sharding itself contributes. Returns ``True`` on success."""
+    if handle is None or handle < 0:
+        return False
+    lib = get_lib(x)
+    bias_ptr = 0 if bias is None or bias.numel() == 0 else bias.contiguous().data_ptr()
+    return bool(lib.tp_woq_solo(int(handle), int(x.shape[0]), x.contiguous().data_ptr(), out.data_ptr(), bias_ptr))
+
+
+def tp_woq_free(handle) -> None:
+    """Release the per-node B shards owned by ``handle`` (from
+    :func:`tp_woq_prepare`). Called from ``QuantLinear.__del__``."""
+    if handle is None or handle < 0:
+        return
+    lib = _get_lib_or_none()
+    if lib is None:
+        return
+    lib.tp_woq_free(int(handle))
+
+
+def _get_lib_or_none():
+    import torch
+
+    return get_lib(torch.empty(1, dtype=torch.float32, device="cpu"))
+
+
+def woqgemm_tp(
+    x: torch.Tensor,
+    w_s8: torch.Tensor,
+    scales: torch.Tensor,
+    zp: torch.Tensor | None,
+    blob: torch.Tensor,
+    bias: torch.Tensor | None,
+    n: int,
+    k: int,
+    groupsize: int,
+    compute_type: str,
+    weight_type: str,
+    scale_type: str,
+    asym: bool,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """NUMA-aware N-split (column-parallel) int4 kblock WOQ GEMM/GEMV.
+
+    ``w_s8`` is the prepack int8 weight buffer [k, n]; ``scales`` is the group
+    scale buffer [k/bs, n]; ``zp`` (asym only) is the group zeropoint buffer
+    [k/bs, n] of int8. ``blob`` is the prepacked int4 weight tensor passed
+    straight through to the single-node fallback path untouched.
+
+    Splits ``w_s8``/``scales``/``zp`` across all NUMA nodes the host owns, each
+    node owning its N-segment of C written directly into one global [m, n] fp32
+    buffer — no post-gather step. The caller (``QuantLinear``) owns the shard
+    lifecycle: it calls :func:`tp_woq_prepare` once in ``post_init`` and passes
+    the resulting integer handle to :func:`tp_woq_run` per forward. Falls back
+    to :func:`woqgemm` when ``tp_woq_supported() == 0`` or alloc fails.
+
+    Returns the [m, n] result in x's dtype.
+    """
+    m = x.shape[0]
+    lib = get_lib(x)
+    if lib is None or int(lib.tp_woq_supported()) == 0:
+        # w_s8/scales are only needed by the TP path; single-node goes on blob.
+        return woqgemm(x, blob, bias, n, k, groupsize, compute_type, weight_type, scale_type, asym, out)
+    handle = tp_woq_prepare(w_s8, scales, zp, n, k, groupsize, weight_type, scale_type, asym)
+    if handle < 0:
+        # NUMA alloc failed or unsupported; fall back to single-node.
+        return woqgemm(x, blob, bias, n, k, groupsize, compute_type, weight_type, scale_type, asym, out)
+    if out is None:
+        C = torch.empty(m, n, dtype=x.dtype, device=x.device)
+    else:
+        C = out
+    if not tp_woq_run(handle, x, C, bias):
+        # Kernel bailed out; C was not written. Fall back rather than return it.
+        return woqgemm(x, blob, bias, n, k, groupsize, compute_type, weight_type, scale_type, asym, out)
+    return C
+
+
 def _validate_packed_blob(
     blob: torch.Tensor,
     n: int,
