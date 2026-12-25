@@ -41,5 +41,30 @@ def track_xpu_devices():
         torch.nn.functional.linear = original_linear
 
 
+@contextlib.contextmanager
+def track_wrapper_xpu_devices():
+    """Yield a set filled with the XPU indices that layer weights are quantized on.
+
+    RTN quantizes weights without calling ``F.linear``, so placement is read from the
+    device each ``WrapperLinear`` moves its layer to.
+    """
+    from auto_round import wrapper
+
+    seen = set()
+    original_init = wrapper.WrapperLinear.__init__
+
+    def recording_init(self, orig_layer, *args, **kwargs):
+        original_init(self, orig_layer, *args, **kwargs)
+        weight = getattr(orig_layer, "weight", None)
+        if isinstance(weight, torch.Tensor) and weight.device.type == "xpu":
+            seen.add(weight.device.index)
+
+    wrapper.WrapperLinear.__init__ = recording_init
+    try:
+        yield seen
+    finally:
+        wrapper.WrapperLinear.__init__ = original_init
+
+
 def assert_both_xpus_used(seen, context):
     assert seen == {0, 1}, f"linear ops ran on xpu {sorted(seen)}, expected both cards for {context}"
