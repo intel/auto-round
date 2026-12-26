@@ -1,19 +1,13 @@
 file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/generated/sdpa)
 set(SDPA_DECLARATIONS_FILE ${CMAKE_CURRENT_BINARY_DIR}/generated/sdpa/sdpa_kernel_declarations.hpp)
 
-function(generate_sdpa_instantiation mode dtype_name dtype_type head_dim variant_name causal_value has_mask_value
-         is_varlen_value)
-  set(function_name launch_${mode}_kernel_${dtype_name}_${head_dim}_${variant_name})
+function(generate_sdpa_instantiation function_name source_name template_name template_args)
   set(SDPA_FUNCTION_NAME ${function_name})
-  set(SDPA_TEMPLATE_NAME launch_${mode}_kernel_${head_dim})
-  set(SDPA_CAUSAL ${causal_value})
-  set(SDPA_HAS_MASK ${has_mask_value})
-  set(SDPA_IS_VARLEN ${is_varlen_value})
-  set(SDPA_ELEMENT_TYPE ${dtype_type})
+  set(SDPA_TEMPLATE_NAME ${template_name})
+  set(SDPA_TEMPLATE_ARGS "${template_args}")
   string(APPEND SDPA_KERNEL_DECLARATIONS "int ${function_name}(Options const& options);\n")
   set(SDPA_KERNEL_DECLARATIONS ${SDPA_KERNEL_DECLARATIONS} PARENT_SCOPE)
-  set(_generated_src
-    ${CMAKE_CURRENT_BINARY_DIR}/generated/sdpa/${mode}_${dtype_name}_${head_dim}_${variant_name}.cpp)
+  set(_generated_src ${CMAKE_CURRENT_BINARY_DIR}/generated/sdpa/${source_name}.cpp)
   configure_file(${CMAKE_CURRENT_LIST_DIR}/sdpa_kernel_instantiation.cpp.in ${_generated_src} @ONLY)
   list(APPEND SDPA_GENERATED_SRCS ${_generated_src})
   set(SDPA_GENERATED_SRCS ${SDPA_GENERATED_SRCS} PARENT_SCOPE)
@@ -62,12 +56,31 @@ if(NOT ARK_SPARSE_BF16_ONLY)
                 set(variant_name noncausal_${mask_name})
               endif()
               string(APPEND variant_name ${varlen_suffix})
-              generate_sdpa_instantiation(${mode} ${dtype_name} "${dtype_type}" ${head_dim} ${variant_name}
-                                           ${causal_value} ${has_mask_value} ${is_varlen_value})
+              set(source_name ${mode}_${dtype_name}_${head_dim}_${variant_name})
+              generate_sdpa_instantiation(launch_${mode}_kernel_${dtype_name}_${head_dim}_${variant_name}
+                ${source_name} launch_${mode}_kernel_${head_dim}
+                "${causal_value}, ${has_mask_value}, ${is_varlen_value}, ${dtype_type}, ${dtype_type}, ${dtype_type}")
             endforeach()
           endforeach()
         endforeach()
       endforeach()
+    endforeach()
+  endforeach()
+
+  foreach(dtype_name IN ITEMS f16 bf16)
+    if(dtype_name STREQUAL "f16")
+      set(dtype_type "cute::half_t")
+    else()
+      set(dtype_type "cute::bfloat16_t")
+    endif()
+
+    foreach(head_dim IN ITEMS 64 128)
+      generate_sdpa_instantiation(launch_sage_prefill_kernel_${dtype_name}_${head_dim}_fp_pv
+        sage_prefill_${dtype_name}_${head_dim}_fp_pv launch_sage_prefill_kernel_${head_dim}
+        "cute::int8_t, cute::int8_t, ${dtype_type}")
+      generate_sdpa_instantiation(launch_sage_prefill_kernel_${dtype_name}_${head_dim}_int8_pv
+        sage_prefill_${dtype_name}_${head_dim}_int8_pv launch_sage_prefill_kernel_${head_dim}
+        "cute::int8_t, cute::int8_t, cute::int8_t, ${dtype_type}, true, true, true")
     endforeach()
   endforeach()
 endif()
