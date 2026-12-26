@@ -50,6 +50,8 @@ def register_processor(name):
 
 @register_processor("basic")
 class BasicProcessor:
+    requires_processor = False
+
     def __init__(self) -> None:
         pass
 
@@ -89,6 +91,8 @@ class BasicProcessor:
 @register_processor("hf")
 class HFProcessor(BasicProcessor):
     # evaluation on: Qwen2-VL, mllama, Mistral-Small
+    requires_processor = True
+
     IMAGE_TOKEN = "<image>"
 
     def __init__(self) -> None:
@@ -208,6 +212,8 @@ class LongCatNextProcessor(BasicProcessor):
     ``(text_inputs, visual_inputs, audio_inputs)`` instead of a single dict,
     so this class unpacks them into a flat dict suitable for ``model.forward()``.
     """
+
+    requires_processor = True
 
     IMAGE_TOKEN = "<image>"
     LONGCAT_IMG_START = "<longcat_img_start>"
@@ -523,6 +529,8 @@ class LlavaProcessor(BasicProcessor):
 
 @register_processor("deepseek_v2")
 class DeepSeekV2Processor(BasicProcessor):
+    requires_processor = True
+
     IMAGE_TOKEN = "<image>"
 
     def get_input(

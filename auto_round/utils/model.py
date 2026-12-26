@@ -1037,6 +1037,23 @@ def diffusion_load_model(
         pipe, model = load_next_step_diffusion(pretrained_model_name_or_path, device_str, trust_remote_code)
         return pipe, pipe.model
 
+    pipelines = LazyImport("diffusers.pipelines")
+    if isinstance(pretrained_model_name_or_path, str):
+        # A Hub repo ID is not a local directory. Let Diffusers fetch every
+        # required pipeline file; is_diffusion_model() may have cached only
+        # model_index.json, which is not enough for from_pretrained().
+        if (
+            pretrained_model_name_or_path
+            and not os.path.isdir(pretrained_model_name_or_path)
+            and not os.path.isabs(pretrained_model_name_or_path)
+            and not pretrained_model_name_or_path.startswith(("./", "../"))
+        ):
+            pretrained_model_name_or_path = str(
+                pipelines.pipeline_utils.DiffusionPipeline.download(
+                    pretrained_model_name_or_path, trust_remote_code=trust_remote_code
+                )
+            )
+
     # A special case for Cosmos3: model_index.json _class_name may not match
     # diffusers, and the safety checker requires cosmos_guardrail which may not be installed.
     _model_index = None
@@ -1051,7 +1068,6 @@ def diffusion_load_model(
 
         return load_cosmos3_diffusion(pretrained_model_name_or_path, device_str)
 
-    pipelines = LazyImport("diffusers.pipelines")
     modular_pipeline_cls = _get_modular_pipeline_class()
     if isinstance(pretrained_model_name_or_path, str):
         model_index = os.path.join(pretrained_model_name_or_path, "model_index.json")
@@ -2042,6 +2058,9 @@ def unsupported_meta_device(model):
         if param.device != target_device:
             if param.device.type == "meta" or target_device.type == "meta":
                 return True
+    if target_device is None:
+        # No parameters left, e.g. every Linear was replaced by its packed (buffer-only) form during immediate saving.
+        return False
     if target_device.type == "meta":
         return not hasattr(model, "path")
     return False
