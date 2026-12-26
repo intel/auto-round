@@ -242,7 +242,8 @@ The NUMA segmentation / allocation / dispatch lives in `bestla`:
 | `SchedulerBase::set_numa(thread_nodes, split_m, resolved)` | `bestla_parallel.h` | Per-node sub-schedulers (ThreadProblem::node / thread_seg_ / thread_ordinal_), compressed-indexed so node ids need not be 0/1/2 |
 | `parallel::GemmRun<Parallel, Launcher>(args, th, split_m)` | `bestla_parallel.h` | Dispatch; activates TP only when `args.node_params != nullptr` |
 | `parallel::GemmRunWithA<Parallel, Launcher>(args, th, split_m)` | `bestla_parallel.h` | Prologue-A quantize + dispatch; `split_m=false` is the int4 kblock WOQ path |
-| `IThreading::get_thread_numa_node(t)` | `bestla_parallel.h` | Per-thread OS NUMA node (StdThreading pins workers and maps exactly; OMP reads affinity) |
+| `IThreading::get_thread_numa_node(t)` | `bestla_parallel.h` | Per-thread OS NUMA node. OMP backend: the map recorded by `enable_numa_binding()` (workers pinned once to interleaved cores); StdThreading (C++ bench): its own `thread_cores_` |
+| `OMPThreading::enable_numa_binding(n)` | `bestla_parallel.h` | Pin each OpenMP worker (tid>0) once to a deterministic core interleaved across nodes; used by the production NUMA-TP path (no extra threads, no busy-wait) |
 
 The per-node operand layout (the `node_params` array) is what enables the TP
 scheduler; when the array is null the plain single-node scheduler is unchanged.
@@ -270,7 +271,7 @@ python examples/example_tp_woq_batch.py   # int4 WOQ multi-batch TP, DRAM-cold g
 ### Measured results
 
 Xeon Platinum 8570 (EMR) VM, 3 sockets × 22 cores (node0=0-21, node1=22-43,
-node2=44-65), L3=300 MB, StdThreading pool = 66 threads (one per core). All
+node2=44-65), L3=300 MB, C++ bench pool = 66 threads (one per core, StdThreading). All
 correctness lines read `PASS (max_err=0)`. GEMM figures are the **median of 11
 fresh processes** on this shared host (record the 1-min load — a single sample on
 a contended box understates throughput; observed ranges BF16 28.9–57.1, INT8
@@ -389,6 +390,33 @@ m=64 2.20→1.39 ms, m=512 12.6→7.7 ms), and decode TP m=1 285→400 GB/s — 
 ~5% of the C++ bench floor. Sharing one slab also cuts the prefill memory: a
 per-layer buffer would hold `#layers × m·k` bytes (36 layers × 8 MB = 288 MB at
 m=2048), the shared scratch holds 8 MB. All outputs bitwise identical.
+
+**The production TP path runs on the shared OpenMP pool (no StdThreading).**
+`tp_woq_prepare`/`tp_woq_run` no longer own a private pinned `StdThreading` pool;
+they reuse the OpenMP pool that torch and the bestla kernels already run on
+(`CpuWrapper::get_threading()`), so NUMA-TP adds **zero OS threads**. That pool's
+workers are pinned *once* to a deterministic core order interleaved across nodes
+(`OMPThreading::enable_numa_binding`, recorded during a probe region), and
+`get_thread_numa_node(t)` reports that recorded map — the same map the scheduler
+and the packed B-shard segmentation use. The thread count is the pool's own
+(`OMP_NUM_THREADS` / `torch.set_num_threads`); enabling TP never changes it.
+
+Why this matters end-to-end: the old `StdThreading` workers spun in
+`std::this_thread::yield()` whenever idle, so 65 busy-wait threads starved every
+torch operator that is *not* an ARK GEMM (attention, layernorm, lm_head). On a
+Qwen3-8B W4A16 decode step that inflated the non-GEMM part from 26 ms to
+190–850 ms (total ~620–900 ms/token vs 63 ms for TP-off). With the shared pool
+the same model measures **decode 62.1 → 54.5 and 70.9 → 53.5 ms/token** (TP on
+vs off, two alternating process pairs, `OMP_NUM_THREADS=22`, prefill 534 tokens,
+decode 16 tokens) with bitwise-identical tokens and logits. Prefill is
+unchanged (within host-load noise): `QuantLinear.forward` keeps TP gated to
+`m <= 4`, so prefill still runs the single-node kernel.
+
+Pool-layout guard: `tp_woq_run`/`tp_woq_solo` verify that the pool still has the
+same size and per-thread node map the shards were packed for and return
+`RuntimeError` otherwise (caller falls back to `woqgemm`), so a later
+`torch.set_num_threads()` / team-size change can never compute on a stale
+topology.
 
 **Prefill (m > MaxGemvM) A-quantize is not negligible.** In the production non-TP
 `GemmRunWithA` path the A-quantize share of total time stays roughly flat with m

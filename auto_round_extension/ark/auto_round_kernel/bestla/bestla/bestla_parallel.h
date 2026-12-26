@@ -14,11 +14,15 @@
 #pragma once
 #include <atomic>
 #include <functional>
+#include <map>
 #include <memory>
 #include <thread>
 #include <vector>
 #if BTLA_OPENMP
 #include <omp.h>
+#endif
+#ifndef _WIN32
+#include <sched.h>
 #endif
 #include <immintrin.h>
 #include "bestla_utils.h"
@@ -75,6 +79,11 @@ class IThreading {
   // (bestla pinning, or confined OMP binding); otherwise it must stay 0 so
   // set_numa keeps the safe single-node path.
   virtual int get_thread_numa_node(int tidx) const { (void)(tidx); return 0; };
+  // Enable deterministic NUMA-aware placement of the workers (one core per tid,
+  // interleaved across nodes) and return true when the host has >1 node. Only the
+  // OpenMP backend implements it; a backend that returns false leaves the NUMA-TP
+  // callers on their single-node fallback.
+  virtual bool enable_numa_binding(int nthreads) { (void)nthreads; return false; };
 
  protected:
   int mThreadNum = 1;
@@ -116,17 +125,29 @@ class OMPThreading : public IThreading {
  public:
   explicit OMPThreading() : IThreading(false) {
     GetCPUDevice();
-    const char* _env = getenv("OMP_NUM_THREADS");
-    mThreadNum = _cd->get_actual_usable_cores();
-    if (_env != nullptr) mThreadNum = std::stoi(_env);
+    // Adopt the team size the process already configured instead of forcing
+    // one: omp_get_max_threads() already reflects OMP_NUM_THREADS, the
+    // thread's affinity mask, AND any torch.set_num_threads() call. Forcing
+    // get_actual_usable_cores() here used to silently re-tune every OpenMP
+    // operator (torch's attention / layernorm included) when ARK first ran.
+    mThreadNum = omp_get_max_threads();
+    if (mThreadNum < 1) mThreadNum = _cd->get_actual_usable_cores();
     omp_set_num_threads(mThreadNum);
   }
 
   void parallel_for(const thread_func& func) override {
     if (mThreadNum > 1) {
-#pragma omp parallel
+      // If a bigger team than the one NUMA binding was probed for appears
+      // (e.g. torch.set_num_threads raised after prepare), the recorded
+      // tid->node map no longer describes the live threads. Disable NUMA
+      // binding and restore the master's mask so get_thread_numa_node falls
+      // back to its conservative single-node answer and the TP callers fall
+      // back to the single-node kernel, instead of sharding with a stale map.
+      if (numa_enabled_ && mThreadNum > numa_num_threads_) disable_numa_binding();
+#pragma omp parallel num_threads(mThreadNum)
       {
         int tidx = omp_get_thread_num();
+        if (numa_enabled_) pin_worker_once(tidx);  // no-op after the first region
         func(tidx);
         (void)(tidx);
         (void)(0);
@@ -143,6 +164,107 @@ class OMPThreading : public IThreading {
     mThreadNum = nthreads;
     omp_set_num_threads(nthreads);
   }
+
+  // NUMA-aware placement on the *shared* OpenMP pool (used by the NUMA-TP
+  // int4 WOQ path). Reusing the pool that torch / bestla already own means
+  // zero extra OS threads and no busy-wait, so NUMA-TP cannot starve the
+  // non-GEMM operators (attention / layernorm / lm_head) that run on the same
+  // pool. The thread count is the pool's own (OMP_NUM_THREADS /
+  // torch.set_num_threads) — this function never changes it, so enabling TP
+  // does not perturb the rest of the model.
+  //
+  // Each worker (tid > 0) is pinned ONCE to a deterministic core picked
+  // round-robin across NUMA nodes; the resulting per-tid node map is recorded
+  // during a probe region and is stable across later parallel regions (the
+  // scheduler and the packed B shards must agree on it). The master (tid 0) is
+  // deliberately left unconfined: pinning the calling thread would make any
+  // thread libgomp creates later inherit a single-core mask (pthreads inherit
+  // the creator's affinity). It does not cost much: the workers occupy n-1
+  // cores, so an idle core is normally available to the scheduler.
+  bool enable_numa_binding(int nthreads) override {
+#ifdef _WIN32
+    (void)nthreads;
+    return false;
+#else
+    auto* cd = device::CpuDevice::getInstance();
+    if (cd->numa_node_count() <= 1) return false;
+    // On the shared OpenMP pool the pool size is owned by OMP_NUM_THREADS /
+    // torch.set_num_threads; `nthreads` is only a hint and is deliberately not
+    // applied here (changing it would silently re-tune every other operator in
+    // the process). The map always describes the pool we actually have.
+    (void)nthreads;
+    int n = mThreadNum;
+    if (numa_enabled_ && numa_num_threads_ == n) return true;
+    if (n < 2) return false;
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (sched_getaffinity(0, sizeof(mask), &mask) != 0) return false;
+    // Allowed cores grouped by OS node id, then round-robin interleaved so a
+    // team of n threads spreads evenly over the nodes.
+    std::map<int, std::vector<int>> by_node;
+    for (int c = 0; c < CPU_SETSIZE; c++) {
+      if (!CPU_ISSET(c, &mask)) continue;
+      by_node[cd->numa_node_of_core(c)].push_back(c);
+    }
+    std::vector<int> order;
+    for (size_t i = 0;; i++) {
+      bool any = false;
+      for (auto& kv : by_node) {
+        if (i < kv.second.size()) {
+          order.push_back(kv.second[i]);
+          any = true;
+        }
+      }
+      if (!any) break;
+    }
+    if ((int)order.size() < n) return false;
+    if (by_node.size() <= 1) return false;  // all allowed cores on one node
+    numa_cores_ = order;
+    numa_num_threads_ = n;
+    numa_enabled_ = true;
+    numa_thread_nodes_.assign(n, 0);
+    // Probe: create the full team and record the node each tid actually landed
+    // on. The master stays unconfined throughout (see above); workers pin
+    // themselves to their deterministic core on first entry.
+    std::vector<int> placed(n, 0);
+#pragma omp parallel num_threads(n)
+    {
+      int t = omp_get_thread_num();
+      if (t > 0) pin_worker_once(t);
+      placed[t] = cd->numa_node_of_core(sched_getcpu());
+    }
+    numa_thread_nodes_ = placed;
+    return true;
+#endif
+  }
+
+  // Undo enable_numa_binding: drop the recorded map (so get_thread_numa_node
+  // falls back to the conservative affinity-based answer and the TP callers fall
+  // back to the single-node kernel). Workers keep their pinning, which is
+  // harmless.
+  void disable_numa_binding() {
+    numa_enabled_ = false;
+    numa_thread_nodes_.clear();
+  }
+
+  // Pin a worker thread once (keyed by owning pool + tid) to its deterministic
+  // core. Thread-local so later parallel regions are a no-op; the master
+  // (tid 0) is never pinned (see enable_numa_binding).
+  void pin_worker_once(int tidx) {
+#ifndef _WIN32
+    if (!numa_enabled_ || tidx <= 0 || tidx >= (int)numa_cores_.size()) return;
+    static thread_local const OMPThreading* tl_owner = nullptr;
+    static thread_local int tl_tid = -1;
+    if (tl_owner == this && tl_tid == tidx) return;
+    cpu_set_t m;
+    CPU_ZERO(&m);
+    CPU_SET(numa_cores_[tidx], &m);
+    if (sched_setaffinity(0, sizeof(m), &m) == 0) {
+      tl_owner = this;
+      tl_tid = tidx;
+    }
+#endif
+  }
   virtual inline void sync(int tidx, int idx = 0) override {
     (void)(tidx);
     (void)(idx);
@@ -150,17 +272,17 @@ class OMPThreading : public IThreading {
     (void)(0);  // make msvc happy with c++20
   }
 
-  // Topology-aware node reporting for the OpenMP backend. libgomp confines each
-  // worker via its affinity mask (OMP_PLACES / OMP_PROC_BIND), so the affinity of
-  // the CALLING thread is the reliable source: report the OS NUMA node when every
-  // core in the mask belongs to ONE node (the caller is genuinely confined, e.g.
-  // a numactl --cpunodebind process); when the mask spans several nodes the true
-  // per-worker placement inside the region is decided by libgomp at entry time and
-  // cannot be recovered here — mislabeling would silently break first-touch
-  // locality, so report 0 instead and let set_numa keep the safe single-node path.
-  // NUMA-aware (TP) callers that need exact per-thread placement route through
-  // StdThreading, which bestla pins itself (core_bond) and maps exactly.
+  // NUMA node (OS id) for thread tidx. When NUMA binding is enabled this is the
+  // map recorded by enable_numa_binding's probe (what the scheduler must use so
+  // it agrees with the packed B-shard segmentation). Otherwise it falls back to
+  // the affinity of the calling thread: report the OS node when every core in
+  // the mask belongs to ONE node (confined process, e.g. numactl --cpunodebind);
+  // when the mask spans several nodes the placement is decided by libgomp at
+  // region entry and cannot be recovered, so report 0 and keep the safe
+  // single-node path.
   int get_thread_numa_node(int tidx) const override {
+    if (numa_enabled_ && tidx >= 0 && tidx < (int)numa_thread_nodes_.size())
+      return numa_thread_nodes_[tidx];
     (void)(tidx);
 #ifdef _WIN32
     return 0;
@@ -182,6 +304,12 @@ class OMPThreading : public IThreading {
     return node < 0 ? 0 : node;
 #endif
   }
+
+ private:
+  bool numa_enabled_ = false;
+  int numa_num_threads_ = 0;
+  std::vector<int> numa_cores_;         // interleaved core order, indexed by tid
+  std::vector<int> numa_thread_nodes_;  // recorded OS node per tid
 };
 
 #endif

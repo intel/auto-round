@@ -661,8 +661,8 @@ class CpuWrapper {
 
   // NUMA-aware N-split (column-parallel / TP) int4 kblock WOQ, the same
   // composition the committed bench uses (bench_gemv_dram_tp.cpp):
-  // dedicated pinned StdThreading pool (core_bond + real per-thread OS NUMA
-  // node), per-node prepack B shards allocated on their home NUMA node
+  // shared OpenMP pool with per-thread NUMA pinning (enable_numa_binding /
+  // get_thread_numa_node), per-node prepack B shards allocated on their home NUMA node
   // (numa_alloc_onnode), per-node cloned quantized A, N-split per-node C
   // written DIRECTLY into the single global [m, n] output buffer (the
   // epilogue offsets its write by `C + m_offset*ldd + n_offset`), and
@@ -677,16 +677,20 @@ class CpuWrapper {
     return bestla::device::CpuDevice::getInstance()->numa_node_count();
   }
 
-  // One pinned worker pool shared by every prepared layer (a per-state pool
-  // would spawn #layers x #threads OS threads). set_threads is re-run only
-  // when the requested count changes.
-  static bestla::parallel::StdThreading& tp_pool() {
-    static bestla::parallel::StdThreading pool;
-    return pool;
-  }
-  static void tp_pool_set_threads(int n) {
-    auto& p = tp_pool();
-    if (p.num_threads() != n) p.set_threads(n, false);
+  // The NUMA-TP path runs on the SAME shared OpenMP pool that torch and the
+  // bestla GEMM kernels already use (`get_threading()`). No extra OS threads
+  // and no busy-wait: the previous StdThreading pool spun in
+  // `std::this_thread::yield()` on all cores while torch's non-GEMM operators
+  // (attention / layernorm / lm_head) tried to run, which made the whole model
+  // ~10x slower end-to-end. Per-thread NUMA placement now comes from
+  // `enable_numa_binding()`: workers are pinned once to a deterministic core
+  // interleaved across nodes, and `get_thread_numa_node(t)` reports the map the
+  // scheduler and the packed B shards share.
+  static bestla::parallel::IThreading* tp_pool() { return get_threading(); }
+  static bool tp_pool_enable_numa(int n) {
+    auto* th = get_threading();
+    if (!th) return false;
+    return th->enable_numa_binding(n);
   }
 
   static int tp_woq_supported() {
@@ -715,6 +719,15 @@ class CpuWrapper {
     bestla::storage::gemm::StorageWeightNInt wfull;
     int8_t* wfull_buf = nullptr;
     size_t wfull_size = 0;
+
+    // Pool shape the shards were packed for. The shared OpenMP pool's size can
+    // change after prepare (torch.set_num_threads / OMP env), which would
+    // silently shift the per-thread node map and make the scheduler's segment
+    // boundaries disagree with seg/wshard. tp_woq_run checks this and reports
+    // RuntimeError (caller falls back to woqgemm) instead of computing on a
+    // stale map. See tp_woq_same_pool_layout().
+    int n_thr = 0;
+    std::vector<int> thread_nodes;
 
     // Reusable per-call A-quant storage. createStorage() + avector alloc (which
     // zero-initialises the whole slab via std::vector) is the dominant per-call
@@ -745,11 +758,14 @@ class CpuWrapper {
     GetCPUDevice();
     st->n = n; st->k = k; st->bs = bs; st->wt = wt; st->st_dt = st_dt; st->asym = asym; st->coreid = coreid;
     auto& seg = st->seg;
-    tp_pool_set_threads(threads);
-    int n_thr = tp_pool().num_threads();
+    if (!tp_pool_enable_numa(threads)) return BTLA_CODE::RuntimeError;
+    auto* th = tp_pool();
+    int n_thr = th->num_threads();
     std::vector<int> thread_nodes(n_thr);
     for (int t = 0; t < n_thr; t++)
-      thread_nodes[t] = tp_pool().get_thread_numa_node(t);
+      thread_nodes[t] = th->get_thread_numa_node(t);
+    st->n_thr = n_thr;
+    st->thread_nodes = thread_nodes;
     // Step must equal Core::NTILE of the kernel used by tp_woq_run
     // (KblockGemmAmxint8SS<64, 16> -> NTILE = 64). A smaller step here would
     // pack shards on a segment map that disagrees with the scheduler's, and
@@ -842,8 +858,7 @@ class CpuWrapper {
       static bestla::parallel::SingleThread single;
       TpWoqLauncher::PrologueA::quantize(typename TpWoqLauncher::AParam{A, k, aquan}, m, k, &single);
     } else {
-      TpWoqLauncher::PrologueA::quantize(typename TpWoqLauncher::AParam{A, k, aquan}, m, k,
-                                         (bestla::parallel::IThreading*)&tp_pool());
+      TpWoqLauncher::PrologueA::quantize(typename TpWoqLauncher::AParam{A, k, aquan}, m, k, tp_pool());
     }
   }
 
@@ -870,6 +885,19 @@ class CpuWrapper {
     return &st->aq_cache;
   }
 
+  // True when the shared pool still has the same size and per-thread node map
+  // that the shards were packed for. Any divergence would make the scheduler's
+  // set_numa() segmentation differ from st->seg (which sizes wshard), reading a
+  // shard out of bounds — so the call must fail and let the caller fall back.
+  static bool tp_woq_same_pool_layout(TpWoqState* st) {
+    auto* th = tp_pool();
+    if (!th || st->n_thr <= 0 || th->num_threads() != st->n_thr) return false;
+    if ((int)st->thread_nodes.size() != st->n_thr) return false;
+    for (int t = 0; t < st->n_thr; t++)
+      if (th->get_thread_numa_node(t) != st->thread_nodes[t]) return false;
+    return true;
+  }
+
   // Per-call run: quantize A (per-call, NOT per-node — the A clone is only a
   // few KB for m<=4), then GemmRun(split_m=false) with per-node C offset.
   static BTLA_CODE tp_woq_run(TpWoqState* st, int m, const float* A, float* C, const float* bias) {
@@ -894,6 +922,7 @@ class CpuWrapper {
     // from a valid result at the Python level and silently corrupts inference.
     // Signal the mismatch instead so the caller can fall back to woqgemm.
     if (nn <= 1 || nn != (int)st->wshard.size()) return BTLA_CODE::RuntimeError;
+    if (!tp_woq_same_pool_layout(st)) return BTLA_CODE::RuntimeError;
 
     utils::GemmProblem gpf(1, m, st->n, st->k, st->bs);
     // One shared quantized A (layer-invariant decode token); shared paramA
@@ -925,19 +954,19 @@ class CpuWrapper {
     }
     typename Launcher::Param outer{gpf, {A, st->k, &aquan}, {nullptr},
                                    {C, bias_mut, st->n, 0, 1.f, bias ? 1.f : 0.f}, &nodes};
-    parallel::GemmRun<Parallel, Launcher>(outer, (bestla::parallel::IThreading*)&tp_pool(), false);
+    parallel::GemmRun<Parallel, Launcher>(outer, tp_pool(), false);
     return BTLA_CODE::Success;
   }
 
-  // Same pinned pool, same prepared B-shards, same launcher as tp_woq_run — but
+  // Same pool, same prepared B-shards, same launcher as tp_woq_run — but
   // issued as ONE full-N problem with node_params == nullptr, i.e. the base
   // single-node scheduler instead of the per-node sub-schedulers.
   //
   // This is the control experiment for "what does NUMA sharding itself buy?".
-  // Comparing against the plain woqgemm path is NOT sufficient: that path uses a
-  // different pool (static OMPThreading vs this pinned StdThreading) and
+  // Comparing against the plain woqgemm path is not sufficient: that path
   // re-deserializes the packed weight on every call, so its timing conflates
-  // NUMA locality with thread-pool type and per-call weight prep.
+  // NUMA locality with per-call weight prep. (Both now share the same OpenMP
+  // pool, so the remaining difference is purely the N-split + shard locality.)
   static BTLA_CODE tp_woq_solo(TpWoqState* st, int m, const float* A, float* C, const float* bias) {
     using namespace bestla;
     using Core     = gemm::KblockGemmAmxint8SS<64, 16>;
@@ -948,10 +977,12 @@ class CpuWrapper {
     using AQuT  = storage::gemm::StorageQuantActivation;
 
     // Guard the same way tp_woq_run does: without the full-N packed weight this
-    // would read an uninitialised StorageWeightNInt.
-    if (!st->wfull_buf) {
-        printf("[tp_woq_solo] wfull_buf null: st=%p n=%d k=%d bs=%d wfull_size=%zu\n",
-               (void*)st, st->n, st->k, st->bs, st->wfull_size);
+    // would read an uninitialised StorageWeightNInt, and a changed pool layout
+    // would make the scheduler disagree with the packed shards.
+    if (!st->wfull_buf || !tp_woq_same_pool_layout(st)) {
+        printf("[tp_woq_solo] bad state: wfull_buf=%p n=%d k=%d bs=%d wfull_size=%zu pool=%d/%d\n",
+               (void*)st->wfull_buf, st->n, st->k, st->bs, st->wfull_size,
+               tp_pool() ? tp_pool()->num_threads() : -1, st->n_thr);
         return BTLA_CODE::RuntimeError;
     }
 
@@ -964,7 +995,7 @@ class CpuWrapper {
     // scheduler over the full [m, n] problem, reading the full-N packed weight.
     typename Launcher::Param outer{gpf, {A, st->k, &aquan}, {&st->wfull},
                                    {C, const_cast<float*>(bias), st->n, 0, 1.f, bias ? 1.f : 0.f}, nullptr};
-    parallel::GemmRun<Parallel, Launcher>(outer, (bestla::parallel::IThreading*)&tp_pool(), false);
+    parallel::GemmRun<Parallel, Launcher>(outer, tp_pool(), false);
     return BTLA_CODE::Success;
   }
 

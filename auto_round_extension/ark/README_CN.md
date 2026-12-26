@@ -211,7 +211,8 @@ NUMA 分段/分配/调度逻辑全部在 `bestla`：
 | `SchedulerBase::set_numa(thread_nodes, split_m, resolved)` | `bestla_parallel.h` | 每节点子调度器（`ThreadProblem::node` / `thread_seg_` / `thread_ordinal_`），压缩索引，节点 id 无需是 0/1/2 |
 | `parallel::GemmRun<Parallel, Launcher>(args, th, split_m)` | `bestla_parallel.h` | 仅当 `args.node_params != nullptr` 时激活 TP |
 | `parallel::GemmRunWithA<Parallel, Launcher>(args, th, split_m)` | `bestla_parallel.h` | 前导 A 量化 + 调度；`split_m=false` 是 int4 kblock WOQ 路径 |
-| `IThreading::get_thread_numa_node(t)` | `bestla_parallel.h` | 每线程 OS NUMA 节点（StdThreading 固定 worker 并精确映射，OMP 读亲和） |
+| `IThreading::get_thread_numa_node(t)` | `bestla_parallel.h` | 每线程 OS NUMA 节点。OMP 后端：`enable_numa_binding()` 记录的映射（worker 一次性钉到交错排列的核）；StdThreading（C++ bench）：自己的 `thread_cores_` |
+| `OMPThreading::enable_numa_binding(n)` | `bestla_parallel.h` | 把每个 OpenMP worker（tid>0）一次性钉到跨节点交错的确定性核；生产 NUMA-TP 路径使用（无额外线程、无忙等） |
 
 每节点操作数布局（`node_params` 数组）就是激活 TP 调度器的开关；当它为 null
 时走原有的单节点调度器。
@@ -239,7 +240,7 @@ python examples/example_tp_woq_batch.py   # int4 WOQ 多批量 TP，保证 DRAM 
 ### 实测结果
 
 Xeon Platinum 8570（EMR）VM，3 插槽 × 22 核（node0=0-21, node1=22-43,
-node2=44-65），L3=300 MB，StdThreading 线程池 = 66 线程（一核一线程）。
+node2=44-65），L3=300 MB，C++ bench 线程池 = 66 线程（一核一线程，StdThreading）。
 所有正确性行均输出 `PASS (max_err=0)`。GEMM 数字为共享主机上 **11 次全新进程的
 中位数**（须记录 1 分钟负载——争抢主机上的单次采样会低估吞吐；观测区间 BF16
 28.9–57.1、INT8 77.4–138.7 TFLOPS）。
@@ -348,6 +349,27 @@ gate/up 投影（n=9728，~20 MB）处于大尺寸区间。
 285→400 GB/s——距 C++ bench 地板 ~5% 以内。共享一块 slab 也降低 prefill 内存：
 每层一份会占 `#layers × m·k` 字节（36 层 × 8 MB = 288 MB @ m=2048），共享 scratch
 只需 8 MB。所有输出逐位一致。
+
+**生产 TP 路径运行在共享的 OpenMP 线程池上（不再使用 StdThreading）。**
+`tp_woq_prepare`/`tp_woq_run` 不再拥有私有的 pinned `StdThreading` 线程池，而是复用
+torch 与 bestla 内核本来就在用的 OpenMP 线程池（`CpuWrapper::get_threading()`），
+因此 NUMA-TP 增加 **0 个 OS 线程**。该池的 worker 被一次性钉到跨节点交错排列的确定性
+核上（`OMPThreading::enable_numa_binding`，在探测区记录），`get_thread_numa_node(t)`
+返回这份记录的映射——与调度器和打包的 B 分片分段使用同一份。线程数就是池自身的
+（`OMP_NUM_THREADS` / `torch.set_num_threads`），开启 TP 不会改变它。
+
+为什么端到端很重要：旧的 `StdThreading` worker 空闲时在 `std::this_thread::yield()`
+忙等，65 个忙等线程会抢光所有不是 ARK GEMM 的 torch 算子（attention、layernorm、
+lm_head）的核。在 Qwen3-8B W4A16 的一个 decode step 上，这把非 GEMM 部分从 26 ms 抬到
+190–850 ms（整体 ~620–900 ms/token，而 TP-off 为 63 ms）。换成共享池后同一模型实测
+**decode 62.1 → 54.5 与 70.9 → 53.5 ms/token**（TP 开 vs 关，两组交替进程配对，
+`OMP_NUM_THREADS=22`，prefill 534 token，decode 16 token），生成的 token 与 logits
+逐位一致。prefill 不变（在主机负载噪声范围内）：`QuantLinear.forward` 仍将 TP 限制在
+`m <= 4`，prefill 仍走单节点内核。
+
+线程池布局护栏：`tp_woq_run`/`tp_woq_solo` 会校验池大小与每线程节点映射是否仍与打包
+分片时一致，不一致则返回 `RuntimeError`（调用方回退到 `woqgemm`），因此之后发生
+`torch.set_num_threads()` / 团队规模变化时永远不会在过期拓扑上计算。
 
 **Prefill（m > MaxGemvM）的 A 量化不可忽略。** 生产非 TP 的 `GemmRunWithA` 路径中，
 A 量化占总时间比例随 m 大致持平（实测 DRAM 冷态 L=64，按「仅量化 / 完整路径」计：

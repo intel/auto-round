@@ -772,8 +772,14 @@ _g_tp_default_threads: int | None = None
 
 
 def set_tp(num_threads: int | None = None) -> None:
-    """Pin the NUMA-TP worker pool. ``num_threads`` defaults to the host's
-    core count; must be called before ``woqgemm_tp`` for it to engage."""
+    """Enable the NUMA-TP path and record the requested worker count.
+
+    The TP kernel now runs on the shared OpenMP pool (the same one torch and
+    the bestla GEMMs use), whose size is dictated by ``OMP_NUM_THREADS`` /
+    ``torch.set_num_threads``. ``num_threads`` is therefore a hint only and does
+    not change the pool size; ``tp_woq_prepare`` binds that pool's worker
+    threads to NUMA-local cores.
+    """
     global _g_tp_default_threads
     lib = _get_lib_or_none()
     if lib is None or not hasattr(lib, "tp_woq_supported") or int(lib.tp_woq_supported()) == 0:

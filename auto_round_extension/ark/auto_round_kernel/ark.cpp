@@ -176,10 +176,10 @@ static int tp_woq_num_nodes() {
 static std::vector<CpuWrapper::TpWoqState*> g_tp_woq_states;
 static size_t g_tp_woq_state_free_list_head = 0;
 
-// Weight-load: build the pinned StdThreading pool, per-node StorageWeightNInt
-// B shards + NUMA-allocated backing buffers. Returns an integer handle (>=0)
-// on success, -1 when TP is not supported (single-node) or the NUMA alloc
-// fails — callers must fall back to plain woqgemm.
+// Weight-load: bind the shared OpenMP pool to NUMA-local cores, build per-node
+// StorageWeightNInt B shards + NUMA-allocated backing buffers. Returns an
+// integer handle (>=0) on success, -1 when TP is not supported (single-node)
+// or the NUMA alloc fails — callers must fall back to plain woqgemm.
 static int tp_woq_prepare(torch_ptr w_s8, torch_ptr scales, torch_ptr zp, int n, int k, int blocksize,
                           int weight_type, int scale_type, bool asym, int threads, int coreid) {
 #ifdef ARK_XPU
@@ -232,7 +232,7 @@ static void tp_woq_dump_shard(int handle, int node, torch_ptr dst) {
 #endif
 }
 
-// Same pinned pool and same prepared B-shards as tp_woq_run, but executed as
+// Same OpenMP pool and same prepared B-shards as tp_woq_run, but executed as
 // ONE full-N problem with no node_params: this is the apples-to-apple baseline
 // for "what does NUMA sharding itself buy?". Using it isolates the NUMA effect
 // from the thread-count / thread-pool-type effects, which is why the plain
