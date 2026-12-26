@@ -541,8 +541,6 @@ def llm_load_model(
 
     is_glm = bool(re.search("chatglm", pretrained_model_name_or_path.lower()))
 
-    tokenizer = AutoTokenizer.from_pretrained(pretrained_model_name_or_path, trust_remote_code=trust_remote_code)
-
     model_cls = AutoModel if is_glm else AutoModelForCausalLM
     if "deepseek" in pretrained_model_name_or_path.lower() and trust_remote_code:
         logger.warning("trust_remote_code is explicitly enabled, please ensure the model source is trusted.")
@@ -574,6 +572,10 @@ def llm_load_model(
     handle_generation_config(model)
     _keep_checkpoint_fp32_params(model, pretrained_model_name_or_path, platform, revision=load_kwargs.get("revision"))
     model = _to_model_dtype(model, model_dtype)
+
+    # Load the tokenizer only after the model: an incomplete local checkpoint fails in
+    # ``from_pretrained`` with the real error instead of a misleading tokenizer error.
+    tokenizer = AutoTokenizer.from_pretrained(pretrained_model_name_or_path, trust_remote_code=trust_remote_code)
 
     return model, tokenizer
 
