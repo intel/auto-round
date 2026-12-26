@@ -408,9 +408,28 @@ Qwen3-8B W4A16 decode step that inflated the non-GEMM part from 26 ms to
 190–850 ms (total ~620–900 ms/token vs 63 ms for TP-off). With the shared pool
 the same model measures **decode 62.1 → 54.5 and 70.9 → 53.5 ms/token** (TP on
 vs off, two alternating process pairs, `OMP_NUM_THREADS=22`, prefill 534 tokens,
-decode 16 tokens) with bitwise-identical tokens and logits. Prefill is
+decode 16 tokens) with bitwise-identical tokens and logits. Spanning all three
+nodes needs 44 or 66 threads: at `OMP_NUM_THREADS=44` decode goes 60.0 → 47.5
+and 63.1 → 48.2 ms/token (two reps), at 66 threads 70.7 → 58.8 and 73.1 → 53.1
+ms/token; both sides use the same thread count in each row. Prefill is
 unchanged (within host-load noise): `QuantLinear.forward` keeps TP gated to
-`m <= 4`, so prefill still runs the single-node kernel.
+`m <= 4`, so prefill still runs the single-node kernel (on the same bound
+pool).
+
+Same-process `tp_woq_run` (N-split) vs `tp_woq_solo` (same pool, same shards,
+one full-N problem) vs plain `woqgemm`, DRAM-cold 64×8 MB = 512 MB, interleaved
+paired 11 reps, median (load 3.5–4.5):
+
+| threads | m=1 tp / solo / woq | m=2 | m=4 | solo/tp |
+|:---:|---|---|---|---|
+| 44 | 3.53 / 3.92 / 4.17 ms | 3.55 / 4.07 / 4.37 | 4.43 / 5.29 / 5.37 | 1.11–1.19x (11/11 wins) |
+| 66 | 3.85 / 4.36 / 4.91 ms | 5.43 / 6.36 / 7.02 | 5.68 / 7.61 / 8.36 | 1.13–1.34x (9–11/11 wins) |
+
+Worker placement after `tp_woq_prepare`: at 22 threads 21 workers hold
+single-core masks (node split 14/14/15 total threads); at 44 threads 43 workers
+are pinned; at 66 threads the team fills every core (65 workers, 1/3 distribution
+across nodes 0/1/2), so the master gets its own core too (0) instead of colliding
+with a pinned worker.
 
 Pool-layout guard: `tp_woq_run`/`tp_woq_solo` verify that the pool still has the
 same size and per-thread node map the shards were packed for and return

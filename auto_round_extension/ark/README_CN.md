@@ -364,8 +364,22 @@ lm_head）的核。在 Qwen3-8B W4A16 的一个 decode step 上，这把非 GEMM
 190–850 ms（整体 ~620–900 ms/token，而 TP-off 为 63 ms）。换成共享池后同一模型实测
 **decode 62.1 → 54.5 与 70.9 → 53.5 ms/token**（TP 开 vs 关，两组交替进程配对，
 `OMP_NUM_THREADS=22`，prefill 534 token，decode 16 token），生成的 token 与 logits
-逐位一致。prefill 不变（在主机负载噪声范围内）：`QuantLinear.forward` 仍将 TP 限制在
-`m <= 4`，prefill 仍走单节点内核。
+逐位一致。要跨全部 3 个节点需要 44 或 66 线程：`OMP_NUM_THREADS=44` 时 decode
+60.0 → 47.5 与 63.1 → 48.2 ms/token（两轮），66 线程时 70.7 → 58.8 与 73.1 → 53.1
+ms/token；每行两侧线程数相同。prefill 不变（在主机负载噪声范围内）：
+`QuantLinear.forward` 仍将 TP 限制在 `m <= 4`，prefill 仍走单节点内核（同一绑核池）。
+
+同进程内 `tp_woq_run`（N 分片）vs `tp_woq_solo`（同池、同分片、单个 full-N 问题）
+vs 普通 `woqgemm`，DRAM 冷态 64×8 MB = 512 MB，交替配对 11 轮，中位数（load 3.5–4.5）：
+
+| 线程数 | m=1 tp / solo / woq | m=2 | m=4 | solo/tp |
+|:---:|---|---|---|---|
+| 44 | 3.53 / 3.92 / 4.17 ms | 3.55 / 4.07 / 4.37 | 4.43 / 5.29 / 5.37 | 1.11–1.19x（11/11 胜） |
+| 66 | 3.85 / 4.36 / 4.91 ms | 5.43 / 6.36 / 7.02 | 5.68 / 7.61 / 8.36 | 1.13–1.34x（9–11/11 胜） |
+
+`tp_woq_prepare` 后的 worker 放置：22 线程时 21 个 worker 为单核掩码（每节点总线程
+14/14/15）；44 线程时 43 个 worker 被固定；66 线程时占满所有核（65 个 worker，跨节点
+0/1/2 约 1/3 分布），此时 master 也拿到独立核心（0 号），不再与已固定的 worker 冲突。
 
 线程池布局护栏：`tp_woq_run`/`tp_woq_solo` 会校验池大小与每线程节点映射是否仍与打包
 分片时一致，不一致则返回 `RuntimeError`（调用方回退到 `woqgemm`），因此之后发生

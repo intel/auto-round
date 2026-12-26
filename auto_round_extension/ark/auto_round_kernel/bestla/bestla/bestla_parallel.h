@@ -176,11 +176,16 @@ class OMPThreading : public IThreading {
   // Each worker (tid > 0) is pinned ONCE to a deterministic core picked
   // round-robin across NUMA nodes; the resulting per-tid node map is recorded
   // during a probe region and is stable across later parallel regions (the
-  // scheduler and the packed B shards must agree on it). The master (tid 0) is
-  // deliberately left unconfined: pinning the calling thread would make any
-  // thread libgomp creates later inherit a single-core mask (pthreads inherit
-  // the creator's affinity). It does not cost much: the workers occupy n-1
-  // cores, so an idle core is normally available to the scheduler.
+  // scheduler and the packed B shards must agree on it).
+  //
+  // The master (tid 0) needs its own core too when the team fills every core:
+  // with n == #cores the workers take n-1 cores and an unpinned master would
+  // collide with one of them (measured at 66 threads: master landed on a
+  // pinned worker's core). When there is at least one spare core it stays
+  // unconfined, because pinning the calling thread makes any thread libgomp
+  // creates later inherit a single-core mask (pthreads inherit the creator's
+  // affinity). The pre-binding mask is saved so disable_numa_binding can undo
+  // it.
   bool enable_numa_binding(int nthreads) override {
 #ifdef _WIN32
     (void)nthreads;
@@ -221,17 +226,28 @@ class OMPThreading : public IThreading {
     if (by_node.size() <= 1) return false;  // all allowed cores on one node
     numa_cores_ = order;
     numa_num_threads_ = n;
+    saved_master_mask_ = mask;
     numa_enabled_ = true;
     numa_thread_nodes_.assign(n, 0);
     // Probe: create the full team and record the node each tid actually landed
-    // on. The master stays unconfined throughout (see above); workers pin
-    // themselves to their deterministic core on first entry.
+    // on. The master is still unconfined here so the workers spawned during
+    // this region inherit the full mask; workers pin themselves to their
+    // deterministic core on first entry.
     std::vector<int> placed(n, 0);
 #pragma omp parallel num_threads(n)
     {
       int t = omp_get_thread_num();
       if (t > 0) pin_worker_once(t);
       placed[t] = cd->numa_node_of_core(sched_getcpu());
+    }
+    // Full occupancy (team == allowed cores): give the master its own core,
+    // otherwise it collides with a pinned worker. With a spare core left over
+    // leave the master unconfined (see above).
+    if ((int)order.size() <= n) {
+      cpu_set_t m;
+      CPU_ZERO(&m);
+      CPU_SET(numa_cores_[0], &m);
+      if (sched_setaffinity(0, sizeof(m), &m) == 0) placed[0] = cd->numa_node_of_core(numa_cores_[0]);
     }
     numa_thread_nodes_ = placed;
     return true;
@@ -240,9 +256,13 @@ class OMPThreading : public IThreading {
 
   // Undo enable_numa_binding: drop the recorded map (so get_thread_numa_node
   // falls back to the conservative affinity-based answer and the TP callers fall
-  // back to the single-node kernel). Workers keep their pinning, which is
-  // harmless.
+  // back to the single-node kernel) and restore the master's original mask (so
+  // a later, larger OpenMP team does not inherit a single-core mask). Workers
+  // keep their pinning, which is harmless.
   void disable_numa_binding() {
+#ifndef _WIN32
+    if (numa_enabled_) sched_setaffinity(0, sizeof(saved_master_mask_), &saved_master_mask_);
+#endif
     numa_enabled_ = false;
     numa_thread_nodes_.clear();
   }
@@ -310,6 +330,9 @@ class OMPThreading : public IThreading {
   int numa_num_threads_ = 0;
   std::vector<int> numa_cores_;         // interleaved core order, indexed by tid
   std::vector<int> numa_thread_nodes_;  // recorded OS node per tid
+#ifndef _WIN32
+  cpu_set_t saved_master_mask_{};       // master's mask before NUMA binding
+#endif
 };
 
 #endif
