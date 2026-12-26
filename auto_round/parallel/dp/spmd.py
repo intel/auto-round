@@ -53,6 +53,7 @@ from auto_round.parallel.dp.engine import (
     MirrorPool,
     _param_grad_buffers,
     _quantizer_policy,
+    _shared_kv_role,
     _write_back_grads,
     contiguous_shard_bounds,
     distribute_pool,
@@ -361,6 +362,9 @@ def quantize_block_on_ranks(
     acc = int(getattr(quantizer, "gradient_accumulate_steps", 1) or 1)
     if nsamples % world:
         _decline(f"{nsamples} samples do not split evenly over {world} ranks")
+        return False, None
+    if split and _shared_kv_role(block) == "reuse":
+        _decline("the shared KV batch cannot be split with the rank inputs")
         return False, None
     if split and batch_size % world:
         _decline(f"batch size {batch_size} does not split evenly over {world} ranks")
