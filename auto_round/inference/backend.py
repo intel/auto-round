@@ -521,7 +521,7 @@ BackendInfos["auto_round:torch"] = BackendInfo(
     act_bits=WOQ_DEFAULT_ACT_BITS,
     bits=[2, 3, 4, 5, 6, 7, 8],
     priority=0,
-    checkers=[exllamav2_feature_checker],
+    checkers=[feature_multiply_checker_32],
     alias=["auto_round", "torch"],
     requirements=["auto-round>=0.5.1"],
 )
@@ -536,7 +536,7 @@ BackendInfos["auto_round:torch_zp"] = BackendInfo(
     act_bits=WOQ_DEFAULT_ACT_BITS,
     bits=[2, 3, 4, 5, 6, 7, 8],
     priority=0,
-    checkers=[exllamav2_feature_checker],
+    checkers=[feature_multiply_checker_32],
     alias=["torch", "torch_zp"],
     requirements=["auto-round>=0.5.1"],
 )
