@@ -905,6 +905,33 @@ def contiguous_shard_bounds(n: int, world: int) -> list[int]:
     return bounds
 
 
+def _shared_kv_role(block) -> str | None:
+    """Gemma 4 attaches the same replay dict to every layer, including ordinary ones."""
+    if not isinstance(getattr(block, "_shared_kv_states_global_ref", None), dict):
+        return None
+    attn = getattr(block, "self_attn", None)
+    if getattr(attn, "store_full_length_kv", False):
+        return "store"
+    if getattr(attn, "is_kv_shared_layer", False):
+        return "reuse"
+    return None
+
+
+def _make_mirror(block: torch.nn.Module, device: torch.device) -> torch.nn.Module:
+    # Replay K/V can still have a grad_fn after tuning. They are plain attributes,
+    # so Module.to() cannot relocate them and deepcopy cannot copy their graph.
+    memo = {}
+    shared = getattr(block, "_shared_kv_states_global_ref", None)
+    if isinstance(shared, dict):
+        for pair in shared.values():
+            for tensor in pair:
+                if id(tensor) not in memo:
+                    memo[id(tensor)] = tensor.detach().to(device, copy=True)
+    mirror = copy.deepcopy(block, memo).to(device)
+    _relocate_params(mirror, device)
+    return mirror
+
+
 class MirrorPool:
     """Persistent-per-block ephemeral mirrors, reused across collection phases.
 
@@ -918,8 +945,6 @@ class MirrorPool:
     """
 
     def __init__(self, block, devices):
-        import copy as _copy
-
         home_dev = _block_device(block)
         self.block = block
         self.devices = list(devices)
@@ -929,8 +954,7 @@ class MirrorPool:
             if dev == home_dev:
                 self.reps.append(block)
             else:
-                m = _copy.deepcopy(block).to(dev)
-                _relocate_params(m, dev)
+                m = _make_mirror(block, dev)
                 self.reps.append(m)
                 self._owned.append(m)
 
@@ -1078,8 +1102,7 @@ def sharded_nograd_forward(
             if dev == home_dev:
                 reps.append(block)
             else:
-                m = copy.deepcopy(block).to(dev)
-                _relocate_params(m, dev)
+                m = _make_mirror(block, dev)
                 reps.append(m)
                 mirrors.append(m)
         pool_owned = False

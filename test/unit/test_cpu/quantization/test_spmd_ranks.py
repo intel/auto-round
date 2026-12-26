@@ -33,6 +33,47 @@ def _run(fns, devices=None):
     return spmd.run_ranks(fns, devices, spmd.RankGroup(devices))
 
 
+@pytest.mark.parametrize(
+    "store, reuse, mode, collect, tune",
+    [
+        (False, False, "split", True, True),
+        (True, False, "split", False, True),
+        (False, True, "split", False, False),
+        (False, True, "per_replica", False, True),
+    ],
+)
+def test_gemma4_shared_kv_parallelism(monkeypatch, store, reuse, mode, collect, tune):
+    from auto_round.parallel.dp import tune_parallel
+    from auto_round.parallel.dp.engine import DDPPlan, ParallelPolicy, parallel_state
+
+    policy = ParallelPolicy(world=2, batch_mode=mode)
+    quantizer = SimpleNamespace(
+        iters=2,
+        calibration_context=SimpleNamespace(batch_size=2),
+        compress_context=SimpleNamespace(parallel_policy=policy),
+    )
+    block = torch.nn.Linear(4, 4)
+    block._shared_kv_states_global_ref = {}
+    block.self_attn = SimpleNamespace(store_full_length_kv=store, is_kv_shared_layer=reuse)
+    # Six samples split into shards of three. Sharded collection would end
+    # with a one-row query while the stored KV batch has two rows.
+    inputs = [torch.zeros(1) for _ in range(6)]
+    plan = DDPPlan(2, CPU2, 3)
+    monkeypatch.setattr(tune_parallel, "resolve_tune_ddp_plan_", lambda *a, **k: plan)
+    composer = SimpleNamespace(active_quantizer=quantizer, block_forward=None)
+    ctx = tune_parallel.TuneParallelContext.for_collection(composer, block, inputs)
+    assert bool(ctx.devices) is collect
+
+    state = parallel_state(quantizer, create=True)
+    state.plan = plan
+    monkeypatch.setattr(spmd, "rank_quantizer", lambda *a: quantizer)
+    monkeypatch.setattr(spmd, "run_ranks", lambda *a: [None, None])
+    monkeypatch.setattr(spmd, "_WARM_SIGNATURES", set())
+    engaged, _ = spmd.quantize_block_on_ranks(quantizer, block, inputs, {}, inputs, None, None)
+    assert engaged is tune
+    assert state.plan is None
+
+
 def test_engagement_logs_once_per_quantizer_run(monkeypatch):
     from auto_round.parallel.dp.engine import DDPPlan, parallel_state
 

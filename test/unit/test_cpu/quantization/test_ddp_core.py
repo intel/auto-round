@@ -1271,6 +1271,54 @@ class TestMirrorPoolUnit:
         b._seen = seen
         return b
 
+    def test_gemma4_mirror_preserves_shared_kv_after_backward(self):
+        from auto_round.compressors.utils import block_forward
+        from auto_round.parallel.dp.engine import MirrorPool
+        from auto_round.special_model_handler.gemma4 import _attach_gemma4_rotary_emb
+
+        gemma = pytest.importorskip("transformers.models.gemma4.modeling_gemma4")
+        cfg = gemma.Gemma4TextConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            hidden_size_per_layer_input=0,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            global_head_dim=32,
+            num_hidden_layers=4,
+            num_kv_shared_layers=2,
+            layer_types=["sliding_attention", "full_attention"] * 2,
+        )
+        model = gemma.Gemma4TextModel(cfg).eval()
+        _attach_gemma4_rotary_emb(model)
+        x = torch.randn(1, 8, cfg.hidden_size)
+        positions = {"position_ids": torch.arange(x.size(1)).unsqueeze(0)}
+        shared = model.layers[0]._shared_kv_states_global_ref
+        for writer in model.layers[:2]:
+            block_forward(writer, x, positions, device=x.device).sum().backward()
+            key = shared[writer.self_attn.layer_type][0]
+            assert not key.is_leaf
+            pool = MirrorPool(writer, [x.device, torch.device("cpu:1"), torch.device("meta")])
+            home, mirror, meta = pool.reps
+            assert home._shared_kv_states_global_ref is shared
+            assert shared[writer.self_attn.layer_type][0] is key
+            for name, pair in shared.items():
+                assert all(t.is_meta for t in meta._shared_kv_states_global_ref[name])
+                for src, dst in zip(pair, mirror._shared_kv_states_global_ref[name], strict=True):
+                    assert src.grad_fn is not None and not dst.requires_grad
+                    assert dst.data_ptr() != src.data_ptr()
+                    assert torch.equal(dst, src)
+            pool.release()
+
+        with torch.no_grad():
+            reader = model.layers[2]
+            pool = MirrorPool(reader, [x.device, torch.device("cpu:1")])
+            expected = block_forward(reader, x, positions, device=x.device)
+            actual = block_forward(pool.reps[1], x, positions, device=x.device)
+            torch.testing.assert_close(actual, expected)
+            pool.release()
+
     def test_sync_hooks_copies_and_clears(self):
         from auto_round.parallel.dp.engine import MirrorPool
 
