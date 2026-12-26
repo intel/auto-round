@@ -448,6 +448,9 @@ def apply_rotation_hooks_from_config(
         cfg = _RC(
             block_size=rotation_config["block_size"],
             hadamard_type=rotation_config["hadamard_type"],
+            backend=rotation_config.get("backend", "auto"),
+            fuse_online_to_weight=rotation_config.get("fuse_online_to_weight"),
+            allow_online_rotation=rotation_config.get("allow_online_rotation", True),
         )
         model = apply_rotation_transform(
             model,

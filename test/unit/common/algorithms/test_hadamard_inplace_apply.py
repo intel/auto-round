@@ -468,3 +468,81 @@ class TestApplyRotationTransformPublicAPI:
         )
         # With no layers, no hooks should be registered
         assert len(handles) == 0
+
+
+# ==============================================================================
+# Loading a saved checkpoint (apply_rotation_hooks_from_config)
+# ==============================================================================
+
+
+class QuantLinear(nn.Module):
+    """Stand-in for a loaded quantized linear: no ``weight`` attribute."""
+
+    def __init__(self, linear: nn.Linear):
+        super().__init__()
+        self.inner = linear
+
+    def forward(self, x):
+        return self.inner(x)
+
+
+class TestApplyRotationHooksFromConfig:
+    """Loading a checkpoint saved with the inplace backend must not fuse or rotate again."""
+
+    @pytest.mark.parametrize("fuse", [True, False])
+    @pytest.mark.parametrize("block_size", [64, -1])
+    def test_restores_hooks_on_quantized_linears(self, fuse, block_size):
+        from copy import deepcopy
+
+        from transformers import LlamaConfig, LlamaForCausalLM
+
+        from auto_round.algorithms.transforms import apply_rotation_hooks_from_config
+
+        torch.manual_seed(0)
+        config = LlamaConfig(
+            vocab_size=128,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+        )
+        reference = LlamaForCausalLM(config).eval()
+        input_ids = torch.randint(0, 128, (2, 16))
+        with torch.no_grad():
+            expected = reference(input_ids=input_ids).logits
+
+        # The checkpoint: rotated weights, without the online hooks.
+        model = deepcopy(reference)
+        group_size = block_size if block_size > 0 else None
+        _, handles = apply_rotation_transform(
+            model,
+            group_size=group_size,
+            rotation_matrix="hadamard",
+            compute_device="cpu",
+            fuse_online_to_weight=fuse,
+        )
+        for handle in handles:
+            handle.remove()
+        for layer in model.model.layers:
+            for parent, name in [(layer.self_attn, n) for n in ("q_proj", "k_proj", "v_proj", "o_proj")] + [
+                (layer.mlp, n) for n in ("gate_proj", "up_proj", "down_proj")
+            ]:
+                setattr(parent, name, QuantLinear(getattr(parent, name)))
+
+        quantization_config = {
+            "data_type": "int",
+            "rotation_config": {
+                "algorithm": "hadamard",
+                "backend": "auto",
+                "block_size": block_size,
+                "hadamard_type": "hadamard",
+                "fuse_online_to_weight": fuse,
+                "allow_online_rotation": True,
+            },
+        }
+        model = apply_rotation_hooks_from_config(model, quantization_config)
+
+        with torch.no_grad():
+            actual = model(input_ids=input_ids).logits
+        assert torch.allclose(actual, expected, atol=1e-4)
