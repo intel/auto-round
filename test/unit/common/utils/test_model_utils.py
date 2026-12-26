@@ -1400,7 +1400,7 @@ class TestIsDiffusionModel:
         with tempfile.TemporaryDirectory() as tmpdir:
             config_path = os.path.join(tmpdir, "config.json")
             with open(config_path, "w") as f:
-                json.dump({"model_type": "diffusers"}, f)
+                json.dump({"model_type": "opt"}, f)
 
             result = is_diffusion_model(tmpdir)
             assert result is False

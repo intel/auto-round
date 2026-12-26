@@ -303,6 +303,32 @@ def test_modular_model_index_dir_is_detected_as_diffusion(tmp_path):
         diffusion_load_model(str(tmp_path))
 
 
+@pytest.mark.parametrize("index_name", ["model_index.json", "modular_model_index.json"])
+def test_pipeline_index_fallback_when_auto_config_fails(tmp_path, monkeypatch, index_name):
+    from auto_round.utils import model as model_utils
+
+    monkeypatch.setattr(model_utils, "check_diffusers_installed", lambda: None)
+    (tmp_path / "config.json").write_text('{"model_type":', encoding="utf-8")
+    (tmp_path / index_name).write_text("{}", encoding="utf-8")
+
+    assert model_utils.detect_model_type(str(tmp_path)) == "diffusion"
+
+
+@pytest.mark.parametrize("config_contents", [None, '{"model_type":', '{"model_type": "diffusers"}'])
+def test_model_detection_reports_local_config_error(tmp_path, config_contents):
+    from auto_round.utils.model import detect_model_type
+
+    config_path = tmp_path / "config.json"
+    if config_contents is not None:
+        config_path.write_text(config_contents, encoding="utf-8")
+
+    with pytest.raises(FileNotFoundError if config_contents is None else ValueError) as error:
+        detect_model_type(str(tmp_path))
+
+    assert str(config_path) in str(error.value)
+    assert error.value.__cause__ is not None
+
+
 # def test_flux_calib(setup_flux):
 #     pipe, output_dir = setup_flux
 #     autoround = AutoRound(

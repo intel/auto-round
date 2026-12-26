@@ -1522,7 +1522,14 @@ def is_diffusion_model(model_or_path: str | object, trust_remote_code: bool = Fa
             # A special case for NextStep
             if model_type == "nextstep":
                 return True
-        except Exception:
+        except Exception as exc:
+            if os.path.isdir(model_or_path):
+                if _find_pipeline_index_file(model_or_path) is not None:
+                    return True
+                config_path = os.path.join(model_or_path, "config.json")
+                if not os.path.exists(config_path):
+                    raise FileNotFoundError(f"Model config file not found: {config_path}") from exc
+                raise ValueError(f"Failed to load model config {config_path}: {exc}") from exc
             logger.warning(
                 f"Failed to load config for {model_or_path}, trying to check model_index.json for diffusion pipeline."
             )
