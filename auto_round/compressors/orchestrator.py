@@ -256,6 +256,7 @@ class CompressionOrchestrator(BaseOrchestrator):
         try:
             from auto_round.utils.device_manager import device_manager
             from auto_round.utils.pool_placement import (
+                _normalize_device_key,
                 _pool_chunk_count,
                 _tensor_bytes,
                 calib_data_line,
@@ -266,7 +267,7 @@ class CompressionOrchestrator(BaseOrchestrator):
             chains = 2 if self.alg_composer.need_quanted_input() else 1
             pool_bytes = _tensor_bytes(input_ids) * chains
             n_chunks = _pool_chunk_count(input_ids)
-            primary = str(self.compress_context.cache_device)
+            primary = _normalize_device_key(str(self.compress_context.cache_device))
             mode = getattr(self.compress_context, "calibration_data_device", "auto")
             _iters = int(getattr(getattr(self.alg_composer, "active_quantizer", None), "iters", 0) or 0)
             # iters>0 lane: the tune loop consumes outputs on the block's LOSS
@@ -279,6 +280,7 @@ class CompressionOrchestrator(BaseOrchestrator):
             # equals the primary on this lane and the retarget would never fire.
             _loss_dev = getattr(getattr(self.alg_composer, "active_quantizer", None), "_loss_device", None)
             _consumer = str(_loss_dev) if _loss_dev is not None else str(getattr(runner, "device", primary))
+            _consumer = _normalize_device_key(_consumer)
             _consumer = (
                 _consumer
                 if _iters > 0 and _consumer != primary and _consumer.startswith("cuda") and primary.startswith("cuda")
@@ -309,7 +311,7 @@ class CompressionOrchestrator(BaseOrchestrator):
             # block then reads locally and the per-batch gather is a no-op. The
             # reserved-bytes gate exists because the inputs-only budget was the
             # exact cause of the first block-3 OOM.
-            target = str(getattr(runner, "device", primary))
+            target = _normalize_device_key(str(getattr(runner, "device", primary)))
             if placement is None:
                 reserved = pool_bytes if target == primary else 0
             elif len(placement.devices) == 1:
