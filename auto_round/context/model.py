@@ -214,7 +214,7 @@ class ModelContext(BaseContext):
                             self.image_processor = getattr(self.processor, "image_processor", None)
                         except Exception:
                             logger.warning(
-                                "AutoProcessor failed for %s; keeping the meta skeleton (text-only calibration).",
+                                "AutoProcessor failed for %s; the meta skeleton has no multimodal processor.",
                                 self.disk_stream_model_dir,
                                 exc_info=True,
                             )
@@ -423,7 +423,7 @@ class ModelContext(BaseContext):
         """Return a local directory holding the checkpoint shards, or ``None``.
 
         ``SafetensorsIndex`` reads shards by path, so a hub repo id has to be resolved to
-        a local snapshot first. Only the metadata + weights are fetched, and nothing is
+        a local snapshot first. Only checkpoint and model support files are fetched, and nothing is
         read into memory here -- ``from_pretrained`` would have downloaded the same files.
         """
         if os.path.isdir(self.model):
@@ -435,7 +435,7 @@ class ModelContext(BaseContext):
 
             return snapshot_download(
                 self.model,
-                allow_patterns=["*.safetensors", "*.safetensors.index.json", "*.json", "*.txt", "*.model"],
+                allow_patterns=["*.safetensors", "*.json", "*.txt", "*.model", "*.jinja", "*.py"],
             )
         except Exception as exc:
             logger.debug("could not resolve %s to a local snapshot: %s", self.model, exc)

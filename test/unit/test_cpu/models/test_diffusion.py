@@ -71,6 +71,85 @@ def test_diffusion_load_preserves_declared_fp32_modules(tmp_path):
             assert loaded.blocks[0].norm2.weight.dtype == torch.float32
 
 
+def test_diffusion_load_keeps_nextstep_repo_id():
+    fake_pipe = SimpleNamespace(model="nextstep-model")
+
+    with (
+        patch(
+            "transformers.AutoConfig.from_pretrained",
+            return_value=SimpleNamespace(model_type="nextstep"),
+        ) as auto_config,
+        patch(
+            "auto_round.special_model_handler.load_next_step_diffusion",
+            return_value=(fake_pipe, fake_pipe.model),
+        ) as nextstep_loader,
+    ):
+        pipe, model = diffusion_load_model("stepfun-ai/NextStep-1.1")
+
+    auto_config.assert_called_once_with("stepfun-ai/NextStep-1.1", trust_remote_code=False)
+    assert nextstep_loader.call_args.args[0] == "stepfun-ai/NextStep-1.1"
+    assert pipe is fake_pipe
+    assert model == "nextstep-model"
+
+
+def test_diffusion_load_resolves_hub_repo_id(tmp_path):
+    model_index = {
+        "_class_name": "FakePipeline",
+        "transformer": ["diffusers", "FakeTransformer"],
+    }
+    partial_cache = tmp_path / "partial-cache"
+    partial_cache.mkdir()
+    (partial_cache / "model_index.json").write_text(json.dumps(model_index))
+
+    snapshot = tmp_path / "snapshot"
+    (snapshot / "transformer").mkdir(parents=True)
+    (snapshot / "model_index.json").write_text(json.dumps(model_index))
+    (snapshot / "transformer" / "config.json").write_text(json.dumps({"torch_dtype": "float32"}))
+
+    class Config(dict):
+        __getattr__ = dict.__getitem__
+        __setattr__ = dict.__setitem__
+
+    download_calls = []
+
+    class FakePipeline:
+        def __init__(self, model):
+            self.transformer = model
+            self.config = Config()
+            self.components = {"transformer": model}
+
+        @classmethod
+        def download(cls, repo_id, trust_remote_code=False):
+            download_calls.append((repo_id, trust_remote_code))
+            return snapshot
+
+        @classmethod
+        def from_pretrained(cls, path, torch_dtype, trust_remote_code=False):
+            # The Hub repo id must have been downloaded with its components.
+            assert os.path.isfile(os.path.join(path, "transformer", "config.json"))
+            model = torch.nn.Linear(2, 2)
+            model.config = Config({"torch_dtype": "float32"})
+            return cls(model)
+
+        @staticmethod
+        def load_config(path):
+            return json.loads((snapshot / "model_index.json").read_text())
+
+    pipelines = SimpleNamespace(pipeline_utils=SimpleNamespace(DiffusionPipeline=FakePipeline))
+    with (
+        patch(
+            "auto_round.utils.model.download_or_get_path",
+            return_value=str(partial_cache),
+        ),
+        patch("auto_round.utils.common.LazyImport", return_value=pipelines),
+        patch("transformers.AutoConfig.from_pretrained", side_effect=OSError("offline")),
+    ):
+        _, loaded = diffusion_load_model("org/fake-diffusion-repo", trust_remote_code=True)
+
+    assert download_calls == [("org/fake-diffusion-repo", True)]
+    assert isinstance(loaded, torch.nn.Linear)
+
+
 def test_low_gpu_memory_diffusion_calibration_uses_model_cpu_offload():
     class Pipeline:
         device = torch.device("cpu")

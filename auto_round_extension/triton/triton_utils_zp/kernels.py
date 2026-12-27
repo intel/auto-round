@@ -198,7 +198,7 @@ def quant_matmul_248_kernel(
         zeros = tl.load(zeros_ptrs + g_idx[:, None] * stride_zeros)  # (BLOCK_SIZE_K, BLOCK_SIZE_N,)
 
         zeros = (zeros >> zeros_shifter[None, :]) & maxq
-        # zeros = zeros + 1
+        zeros = zeros + 1
 
         # `other=0.0` for A zeroes the masked taps, so the `other=0` words loaded for B
         # and the group 0 scale used above cannot contribute to the accumulator.
@@ -368,7 +368,7 @@ def transpose_quant_matmul_248_kernel(
         zeros = tl.load(zeros_ptrs, mask=n_mask[None, :], other=0)  # (BLOCK_SIZE_K, BLOCK_SIZE_N,)
 
         zeros = (zeros >> zeros_shifter[None, :]) & maxq
-        # zeros = zeros + 1
+        zeros = zeros + 1
 
         a = tl.load(a_ptrs, mask=a_mask & n_mask[None, :], other=0.0)  # (BLOCK_SIZE_M, BLOCK_SIZE_N)
         b = tl.load(b_ptrs, mask=k_mask[:, None], other=0)  # (BLOCK_SIZE_K, BLOCK_SIZE_N), but repeated

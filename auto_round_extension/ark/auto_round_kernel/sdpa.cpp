@@ -17,15 +17,12 @@
 
 #if defined(ARK_XPU) && defined(ARK_SYCL_TLA)
 
-#include <cute/numeric/int.hpp>
-#include <cute/numeric/numeric_types.hpp>
-#include <sycl/aliases.hpp>
-#include "bestla/bestla.h"
-#include "utils.hpp"
-
+#include <stdexcept>
 #include <sycl/sycl.hpp>
-#include "sycl_tla_sdpa.hpp"
+#include "bestla/bestla.h"
+#include "sdpa_options.hpp"
 #include "sdpa_kernel_declarations.hpp"  // generated from CMake, contains declarations for all kernel launchers
+#include "utils.hpp"
 
 namespace ark {
 
@@ -33,60 +30,24 @@ namespace {
 
 using KernelLauncher = int (*)(detail::Options const& options);
 
-int launch_prefill_kernel_f16_128_sage(detail::Options const& options) {
-  return launch_sage_prefill_kernel_128<cute::int8_t, cute::int8_t, cute::half_t>(options);
-}
-
-int launch_prefill_kernel_f16_128_sage_i8pv(detail::Options const& options) {
-  return launch_sage_prefill_kernel_128<cute::int8_t, cute::int8_t, cute::int8_t, cute::half_t, true, true, true>(
-      options);
-}
-
-int launch_prefill_kernel_f16_64_sage(detail::Options const& options) {
-  return launch_sage_prefill_kernel_64<cute::int8_t, cute::int8_t, cute::half_t>(options);
-}
-
-int launch_prefill_kernel_f16_64_sage_i8pv(detail::Options const& options) {
-  return launch_sage_prefill_kernel_64<cute::int8_t, cute::int8_t, cute::int8_t, cute::half_t, true, true, true>(
-      options);
-}
-
-int launch_prefill_kernel_bf16_128_sage(detail::Options const& options) {
-  return launch_sage_prefill_kernel_128<cute::int8_t, cute::int8_t, cute::bfloat16_t>(options);
-}
-
-int launch_prefill_kernel_bf16_128_sage_i8pv(detail::Options const& options) {
-  return launch_sage_prefill_kernel_128<cute::int8_t, cute::int8_t, cute::int8_t, cute::bfloat16_t, true, true,
-                                        true>(options);
-}
-
-int launch_prefill_kernel_bf16_64_sage(detail::Options const& options) {
-  return launch_sage_prefill_kernel_64<cute::int8_t, cute::int8_t, cute::bfloat16_t>(options);
-}
-
-int launch_prefill_kernel_bf16_64_sage_i8pv(detail::Options const& options) {
-  return launch_sage_prefill_kernel_64<cute::int8_t, cute::int8_t, cute::int8_t, cute::bfloat16_t, true, true,
-                                        true>(options);
-}
-
 KernelLauncher select_sage_prefill_launcher(BTLA_DTYPE dtype, BTLA_DTYPE pv_dtype, int head_dim, bool use_int8_pv) {
   switch (dtype) {
     case BTLA_DTYPE::S8:
       switch (head_dim) {
         case 128:
           if (use_int8_pv) {
-            if (pv_dtype == BTLA_DTYPE::BF16) return launch_prefill_kernel_bf16_128_sage_i8pv;
-            return launch_prefill_kernel_f16_128_sage_i8pv;
+            if (pv_dtype == BTLA_DTYPE::BF16) return detail::launch_sage_prefill_kernel_bf16_128_int8_pv;
+            return detail::launch_sage_prefill_kernel_f16_128_int8_pv;
           }
-          if (pv_dtype == BTLA_DTYPE::BF16) return launch_prefill_kernel_bf16_128_sage;
-          return launch_prefill_kernel_f16_128_sage;
+          if (pv_dtype == BTLA_DTYPE::BF16) return detail::launch_sage_prefill_kernel_bf16_128_fp_pv;
+          return detail::launch_sage_prefill_kernel_f16_128_fp_pv;
         case 64:
           if (use_int8_pv) {
-            if (pv_dtype == BTLA_DTYPE::BF16) return launch_prefill_kernel_bf16_64_sage_i8pv;
-            return launch_prefill_kernel_f16_64_sage_i8pv;
+            if (pv_dtype == BTLA_DTYPE::BF16) return detail::launch_sage_prefill_kernel_bf16_64_int8_pv;
+            return detail::launch_sage_prefill_kernel_f16_64_int8_pv;
           }
-          if (pv_dtype == BTLA_DTYPE::BF16) return launch_prefill_kernel_bf16_64_sage;
-          return launch_prefill_kernel_f16_64_sage;
+          if (pv_dtype == BTLA_DTYPE::BF16) return detail::launch_sage_prefill_kernel_bf16_64_fp_pv;
+          return detail::launch_sage_prefill_kernel_f16_64_fp_pv;
         default:
           return nullptr;
       }
@@ -95,24 +56,6 @@ KernelLauncher select_sage_prefill_launcher(BTLA_DTYPE dtype, BTLA_DTYPE pv_dtyp
       return nullptr;
   }
 }
-
-KernelLauncher select_sage_prefill_launcher(BTLA_DTYPE dtype, int head_dim) {
-  switch (dtype) {
-    case BTLA_DTYPE::S8:
-      switch (head_dim) {
-        case 128:
-          return launch_prefill_kernel_f16_128_sage;
-        case 64:
-          return launch_prefill_kernel_f16_64_sage;
-        default:
-          return nullptr;
-      }
-   
-    default:
-      return nullptr;
-  }
-}
-
 
 KernelLauncher select_prefill_launcher(BTLA_DTYPE dtype, int head_dim, bool is_causal, bool has_mask, bool is_varlen) {
   switch (dtype) {
