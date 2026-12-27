@@ -900,6 +900,9 @@ class BaseOrchestrator:
             quant_lm_head=self.quant_lm_head,
             enable_gguf_official_mixed=False,
             is_mllm=self.model_context.is_mllm,
+            quant_nontext_module=getattr(
+                self.model_context, "quant_nontext_module", getattr(self, "quant_nontext_module", False)
+            ),
             format=self._formats_policy_string(),
         )
         regex_config = extract_regex_config(
@@ -909,7 +912,12 @@ class BaseOrchestrator:
             scale_dtype=self.scale_dtype,
             supported_types=self.supported_types,
             inner_supported_types=self.inner_supported_types,
+            quant_block_list=self.quant_block_list,
             ignore_layers=self.ignore_layers,
+            is_mllm=self.model_context.is_mllm,
+            quant_nontext_module=getattr(
+                self.model_context, "quant_nontext_module", getattr(self, "quant_nontext_module", False)
+            ),
             format=self._formats_policy_string(),
         )
         discovery_plan = resolve_quantization_config(
@@ -1052,6 +1060,9 @@ class BaseOrchestrator:
                 else:
                     self.ignore_layers += "," + tmp_str
 
+        quant_nontext_module = getattr(
+            self.model_context, "quant_nontext_module", getattr(self, "quant_nontext_module", False)
+        )
         if self.is_auto_scheme:
             self.layer_config = self._gen_auto_scheme()
         else:
@@ -1063,6 +1074,7 @@ class BaseOrchestrator:
                 inner_supported_types=INNER_SUPPORTED_LAYER_TYPES,
                 quant_lm_head=self.quant_lm_head,
                 mllm=self.model_context.is_mllm,
+                quant_nontext_module=quant_nontext_module,
             )
 
         fill_default_value = not self.is_auto_scheme
@@ -1092,6 +1104,7 @@ class BaseOrchestrator:
             quant_lm_head=self.quant_lm_head,
             enable_gguf_official_mixed=enable_gguf_official_mixed,
             is_mllm=self.model_context.is_mllm,
+            quant_nontext_module=quant_nontext_module,
             fill_default_value=fill_default_value,
             format=self._formats_policy_string(),
         )
@@ -1102,7 +1115,10 @@ class BaseOrchestrator:
             scale_dtype=self.scale_dtype,
             supported_types=SUPPORTED_LAYER_TYPES,
             inner_supported_types=INNER_SUPPORTED_LAYER_TYPES,
+            quant_block_list=self.quant_block_list,
             ignore_layers=self.ignore_layers,
+            is_mllm=self.model_context.is_mllm,
+            quant_nontext_module=quant_nontext_module,
             fill_default_value=fill_default_value,
             format=self._formats_policy_string(),
         )
@@ -1747,6 +1763,10 @@ class BaseOrchestrator:
             layer_config=self.layer_config,
             supported_types=SUPPORTED_LAYER_TYPES,
             quant_block_list=self.quant_block_list,
+            quant_nontext_module=getattr(
+                self.model_context, "quant_nontext_module", getattr(self, "quant_nontext_module", False)
+            ),
+            is_mllm=getattr(self.model_context, "is_mllm", False),
         )
 
     def _tail_fed_lm_head_name(self, outside_names: list[str] | None = None) -> str | None:

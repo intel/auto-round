@@ -1249,6 +1249,26 @@ class TestUnsupportedMetaDevice:
         result = unsupported_meta_device(model)
         assert result is False
 
+    def test_model_without_parameters(self):
+        """Test unsupported_meta_device returns False for a model with no parameters.
+
+        Immediate saving replaces every quantized Linear with its packed form, which holds only buffers; a model whose
+        only parameters were those Linears has none left when the export checks it.
+        """
+        import torch.nn as nn
+
+        from auto_round.utils.model import unsupported_meta_device
+
+        class Packed(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("qweight", torch.zeros(4, 10, dtype=torch.int32))
+                self.register_buffer("scales", torch.ones(1, 10, dtype=torch.float16))
+
+        model = nn.Sequential(Packed(), Packed())
+        assert next(model.parameters(), None) is None
+        assert unsupported_meta_device(model) is False
+
 
 class TestToDevice:
     """Test to_device function."""
