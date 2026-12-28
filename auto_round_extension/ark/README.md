@@ -260,13 +260,27 @@ the committed source (no prebuilt binary needed) and parses correctness + perf:
 | [`examples/example_tp_gemm.py`](examples/example_tp_gemm.py) | `bench_numa_integrated.cpp` | M / N / N+cloneA | AMX BF16 32×32, AMX INT8 64×16 |
 | [`examples/example_tp_woq.py`](examples/example_tp_woq.py) | `bench_gemv_dram_tp.cpp` | N-split (column-parallel TP) | int4 kblock, m=1/2/4, `S4_CLIP`, `bs=128` |
 | [`examples/example_tp_woq_batch.py`](examples/example_tp_woq_batch.py) | self-contained (embedded C++) | N-split (column-parallel TP) | int4 kblock, batch sweep m=1..128, **machine-checked L3-eviction guard** |
+| [`examples/ark_tp_qwen3_8b.py`](examples/ark_tp_qwen3_8b.py) | real Qwen3-8B W4A16 (HF load → `QuantLinear`) | N-split via `QuantLinear.forward` | prefill/decode, TP off vs on at the same thread count, tokens + logits identical |
 
 ```bash
 cd /path/to/auto_round_extension/ark
 python examples/example_tp_gemm.py        # bf16/int8 GEMM M/N/N+cloneA
 python examples/example_tp_woq.py         # int4 kblock WOQ N-split TP GEMV
 python examples/example_tp_woq_batch.py   # int4 WOQ multi-batch TP, DRAM-cold guaranteed
+
+# model-level check: real Qwen3-8B W4A16, TP off vs on (44 threads spans all 3 nodes)
+OMP_NUM_THREADS=44 python examples/ark_tp_qwen3_8b.py --quantized-dir ./qwen3-8b-ark
+# or reuse a saved checkpoint
+OMP_NUM_THREADS=44 python examples/ark_tp_qwen3_8b.py --skip-quantize --quantized-dir ./qwen3-8b-ark
 ```
+
+The model example loads the checkpoint through `AutoModelForCausalLM` →
+`auto_round_kernel` `QuantLinear` layers (the only path that exercises the NUMA-TP
+switch in `QuantLinear.forward`). Each TP mode runs in its own subprocess so the
+comparison uses the same thread count and cannot inherit TP state; the summary
+prints prefill/decode speedups plus `tokens identical` / `logits identical`.
+Quantization uses `format="auto_round:gptqmodel"` (GPTQ no-zp: no `qzeros`, which
+selects the `auto_round_kernel` backend — `QuantLinear`, not `QuantLinearGPTQ`).
 
 ### Measured results
 

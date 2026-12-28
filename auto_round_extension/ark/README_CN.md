@@ -229,13 +229,26 @@ NUMA 分段/分配/调度逻辑全部在 `bestla`：
 | [`examples/example_tp_gemm.py`](examples/example_tp_gemm.py) | `bench_numa_integrated.cpp` | M / N / N+cloneA | AMX BF16 32×32, AMX INT8 64×16 |
 | [`examples/example_tp_woq.py`](examples/example_tp_woq.py) | `bench_gemv_dram_tp.cpp` | N-split（列并行 TP） | int4 kblock, m=1/2/4, `S4_CLIP`, `bs=128` |
 | [`examples/example_tp_woq_batch.py`](examples/example_tp_woq_batch.py) | 自包含（内嵌 C++） | N-split（列并行 TP） | int4 kblock，批量扫描 m=1..128，**机器校验的 L3 驱离护栏** |
+| [`examples/ark_tp_qwen3_8b.py`](examples/ark_tp_qwen3_8b.py) | 真实 Qwen3-8B W4A16（HF 加载 → `QuantLinear`） | 经 `QuantLinear.forward` 的 N-split | prefill/decode，同线程数下 TP 开 vs 关，token 与 logits 逐位一致 |
 
 ```bash
 cd /path/to/auto_round_extension/ark
 python examples/example_tp_gemm.py        # bf16/int8 GEMM M/N/N+cloneA
 python examples/example_tp_woq.py         # int4 kblock WOQ N-split TP GEMV
 python examples/example_tp_woq_batch.py   # int4 WOQ 多批量 TP，保证 DRAM 冷态
+
+# 模型级测试：真实 Qwen3-8B W4A16，TP 开 vs 关（44 线程跨全部 3 节点）
+OMP_NUM_THREADS=44 python examples/ark_tp_qwen3_8b.py --quantized-dir ./qwen3-8b-ark
+# 或复用已保存的 checkpoint
+OMP_NUM_THREADS=44 python examples/ark_tp_qwen3_8b.py --skip-quantize --quantized-dir ./qwen3-8b-ark
 ```
+
+模型示例通过 `AutoModelForCausalLM` → `auto_round_kernel` 的 `QuantLinear` 层加载
+ checkpoint（唯一会走 `QuantLinear.forward` 中 NUMA-TP 切换的路径）。两种 TP 模式分别
+在独立子进程中运行，因此对比使用相同线程数且不会继承 TP 状态；结果摘要会打印
+prefill/decode 加速比以及 `tokens identical` / `logits identical`。量化使用
+`format="auto_round:gptqmodel"`（GPTQ no-zp：无 `qzeros`，从而选择
+`auto_round_kernel` 后端——即 `QuantLinear` 而非 `QuantLinearGPTQ`）。
 
 ### 实测结果
 
