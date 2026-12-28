@@ -173,19 +173,18 @@ class OMPThreading : public IThreading {
   // torch.set_num_threads) — this function never changes it, so enabling TP
   // does not perturb the rest of the model.
   //
-  // Each worker (tid > 0) is pinned ONCE to a deterministic core picked
-  // round-robin across NUMA nodes; the resulting per-tid node map is recorded
-  // during a probe region and is stable across later parallel regions (the
-  // scheduler and the packed B shards must agree on it).
+  // The team is pinned to a deterministic core order interleaved round-robin
+  // across NUMA nodes: thread t gets numa_cores_[t] (t = 0 is the master). With
+  // n threads and k nodes this gives exactly n/k threads per node whenever n is
+  // a multiple of k -- e.g. 48 threads on 3 nodes -> 16 per node (tid 0 on
+  // node0, and the 47 workers split 15/16/16 by themselves, so pinning the
+  // master is what makes the split exactly 16/16/16). The per-tid node map is
+  // recorded during a probe region and is stable across later parallel
+  // regions (the scheduler and the packed B shards must agree on it).
   //
-  // The master (tid 0) needs its own core too when the team fills every core:
-  // with n == #cores the workers take n-1 cores and an unpinned master would
-  // collide with one of them (measured at 66 threads: master landed on a
-  // pinned worker's core). When there is at least one spare core it stays
-  // unconfined, because pinning the calling thread makes any thread libgomp
-  // creates later inherit a single-core mask (pthreads inherit the creator's
-  // affinity). The pre-binding mask is saved so disable_numa_binding can undo
-  // it.
+  // The master's pre-binding mask is saved and restored by
+  // disable_numa_binding so a later, larger OpenMP team never inherits a
+  // single-core mask.
   bool enable_numa_binding(int nthreads) override {
 #ifdef _WIN32
     (void)nthreads;
@@ -230,9 +229,10 @@ class OMPThreading : public IThreading {
     numa_enabled_ = true;
     numa_thread_nodes_.assign(n, 0);
     // Probe: create the full team and record the node each tid actually landed
-    // on. The master is still unconfined here so the workers spawned during
-    // this region inherit the full mask; workers pin themselves to their
-    // deterministic core on first entry.
+    // on. The master stays unconfined during the probe so the workers spawned
+    // here inherit the full mask; workers pin themselves to their deterministic
+    // core on first entry. The master is pinned to numa_cores_[0] afterwards, so
+    // its node is counted in the per-node split (16/16/16 at 48 threads).
     std::vector<int> placed(n, 0);
 #pragma omp parallel num_threads(n)
     {
@@ -240,10 +240,7 @@ class OMPThreading : public IThreading {
       if (t > 0) pin_worker_once(t);
       placed[t] = cd->numa_node_of_core(sched_getcpu());
     }
-    // Full occupancy (team == allowed cores): give the master its own core,
-    // otherwise it collides with a pinned worker. With a spare core left over
-    // leave the master unconfined (see above).
-    if ((int)order.size() <= n) {
+    {
       cpu_set_t m;
       CPU_ZERO(&m);
       CPU_SET(numa_cores_[0], &m);
@@ -269,7 +266,7 @@ class OMPThreading : public IThreading {
 
   // Pin a worker thread once (keyed by owning pool + tid) to its deterministic
   // core. Thread-local so later parallel regions are a no-op; the master
-  // (tid 0) is never pinned (see enable_numa_binding).
+  // (tid 0) is pinned separately by enable_numa_binding.
   void pin_worker_once(int tidx) {
 #ifndef _WIN32
     if (!numa_enabled_ || tidx <= 0 || tidx >= (int)numa_cores_.size()) return;

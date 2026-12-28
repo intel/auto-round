@@ -383,19 +383,24 @@ lm_head）的核。在 Qwen3-8B W4A16 的一个 decode step 上，这把非 GEMM
 范围内）：`QuantLinear.forward` 仍将 TP 限制在 `m <= 4`，prefill 仍走单节点内核
 （同一绑核池）。
 
-线程数增加并不会让 step 变慢——负载降低后两个线程数处于同一噪声范围。decode step
-拆分（一次前向、252 个 ARK linear，3 轮中的最好值，括号为 load）：
+线程数增加并不会让 step 变慢，但 GEMM 饱和后也不会再提升：**48 线程（每 NUMA
+节点 16 个）是最佳点**。放置方式是跨节点轮询交错的核顺序，且 master（tid 0）也
+钉到 `numa_cores_[0]`，因此线程数是节点数倍数的团队规模能得到精确均分
+（`OMP_NUM_THREADS=48` → 16/16/16，`66` → 22/22/22，`44` → 15/15/14）。decode
+step 拆分（一次前向、252 个 ARK linear，4 轮中位数；load 6–17）：
 
 | `OMP_NUM_THREADS` | step | `tp_woq_run`（linear） | 非 linear（attn/norm/lm_head） |
 |:---:|---:|---:|---:|
-| 22 | 47.3 ms（load 2.5） | 24.9 ms | 22.4 ms |
-| 44 | 38.6 ms（load 3.7） | 18.7 ms | 19.9 ms |
-| 66 | 38.8 ms（load 7.0） | 17.3 ms | 21.4 ms |
+| 22 | 47.3 ms | 24.9 ms | 22.4 ms |
+| 44 | 39.7 ms | 19.8 ms | 19.9 ms |
+| **48** | **38.2 ms** | **18.8 ms** | **19.3 ms** |
+| 66 | 42.4 ms | 19.7 ms | 22.8 ms |
 
-GEMM 部分随线程数持续改善（66 线程 17.3 ms vs 44 线程 18.7 ms），而非常量
- torch 算子略慢（21.4 vs 19.9 ms），净 step 时间持平。Qwen gate/up 形状
-（4096×12288，DRAM 冷态 64 层）的纯 kernel 带宽：22 线程 130 GB/s、44 线程
-243 GB/s、66 线程 289 GB/s，说明 TP 确实受益于额外线程。
+48 线程同时优于 44（15/15/14 不均分）和 66（超过 ~48 线程后非常量 torch 算子
+变慢，额外线程还增加 barrier 开销）。Qwen gate/up 形状（4096×12288，DRAM 冷态
+64 层）的纯 kernel 带宽：22 线程 130 GB/s、44 线程 245 GB/s、48 线程 256 GB/s、
+66 线程 ~234–289 GB/s（噪声）。48 线程端到端：decode 63.1 → 47.1 ms/token
+（TP 关 → 开，1.34x），prefill 持平，token/logits 逐位一致。
 
 同进程内 `tp_woq_run`（N 分片）vs `tp_woq_solo`（同池、同分片、单个 full-N 问题）
 vs 普通 `woqgemm`，DRAM 冷态 64×8 MB = 512 MB，交替配对 11 轮，中位数（load 3.5–4.5）：

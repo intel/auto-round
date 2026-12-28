@@ -430,21 +430,27 @@ meaningful). Prefill is unchanged (within host-load noise):
 `QuantLinear.forward` keeps TP gated to `m <= 4`, so prefill still runs the
 single-node kernel (on the same bound pool).
 
-More threads do not make the step slower — the two thread counts are within
-noise once host load is low. Decode-step split (one forward, 252 ARK linears,
-best of 3 rounds; load in parentheses):
+More threads do not make the step slower, but they do not help either once the
+GEMM is saturated: **48 threads (16 per NUMA node) is the sweet spot**. The
+placement is the round-robin interleaved core order, and the master (tid 0) is
+pinned to `numa_cores_[0]` too, so a team size that is a multiple of the node
+count gives an exact even split (`OMP_NUM_THREADS=48` -> 16/16/16, `66` ->
+22/22/22, `44` -> 15/15/14). Decode-step split (one forward, 252 ARK linears,
+median of 4 rounds; load 6–17):
 
 | `OMP_NUM_THREADS` | step | `tp_woq_run` (linear) | non-linear (attn/norm/lm_head) |
 |:---:|---:|---:|---:|
-| 22 | 47.3 ms (load 2.5) | 24.9 ms | 22.4 ms |
-| 44 | 38.6 ms (load 3.7) | 18.7 ms | 19.9 ms |
-| 66 | 38.8 ms (load 7.0) | 17.3 ms | 21.4 ms |
+| 22 | 47.3 ms | 24.9 ms | 22.4 ms |
+| 44 | 39.7 ms | 19.8 ms | 19.9 ms |
+| **48** | **38.2 ms** | **18.8 ms** | **19.3 ms** |
+| 66 | 42.4 ms | 19.7 ms | 22.8 ms |
 
-The GEMM part keeps improving with thread count (17.3 ms at 66 vs 18.7 at 44),
-while the non-GEMM torch operators get slightly slower (21.4 vs 19.9 ms) — the
-net step time is flat. Pure kernel bandwidth on the Qwen gate/up shape
-(4096×12288, DRAM-cold 64 layers): 130 GB/s at 22 threads, 243 at 44, 289 at
-66, so TP does benefit from the extra threads.
+48 threads beats both 44 (uneven 15/15/14 split) and 66 (non-GEMM torch
+operators get slower past ~48 threads and the extra threads add barrier cost).
+Pure kernel bandwidth on the Qwen gate/up shape (4096×12288, DRAM-cold 64
+layers) is 130 GB/s at 22, 245 at 44, 256 at 48, ~234–289 at 66 (noise).
+End-to-end at 48 threads: decode 63.1 → 47.1 ms/token (TP off → on, 1.34x),
+prefill flat, tokens/logits identical.
 
 Same-process `tp_woq_run` (N-split) vs `tp_woq_solo` (same pool, same shards,
 one full-N problem) vs plain `woqgemm`, DRAM-cold 64×8 MB = 512 MB, interleaved
