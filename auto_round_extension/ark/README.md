@@ -423,12 +423,28 @@ Qwen3-8B W4A16 decode step that inflated the non-GEMM part from 26 ms to
 the same model measures **decode 62.1 → 54.5 and 70.9 → 53.5 ms/token** (TP on
 vs off, two alternating process pairs, `OMP_NUM_THREADS=22`, prefill 534 tokens,
 decode 16 tokens) with bitwise-identical tokens and logits. Spanning all three
-nodes needs 44 or 66 threads: at `OMP_NUM_THREADS=44` decode goes 60.0 → 47.5
-and 63.1 → 48.2 ms/token (two reps), at 66 threads 70.7 → 58.8 and 73.1 → 53.1
-ms/token; both sides use the same thread count in each row. Prefill is
-unchanged (within host-load noise): `QuantLinear.forward` keeps TP gated to
-`m <= 4`, so prefill still runs the single-node kernel (on the same bound
-pool).
+nodes needs 44 or 66 threads: at `OMP_NUM_THREADS=44` decode goes 62.7 → 48.3
+ms/token, at 66 threads 90.2 → 56.4 ms/token (same thread count on both sides;
+these host-shared runs have load 7–30, so only the paired direction is
+meaningful). Prefill is unchanged (within host-load noise):
+`QuantLinear.forward` keeps TP gated to `m <= 4`, so prefill still runs the
+single-node kernel (on the same bound pool).
+
+More threads do not make the step slower — the two thread counts are within
+noise once host load is low. Decode-step split (one forward, 252 ARK linears,
+best of 3 rounds; load in parentheses):
+
+| `OMP_NUM_THREADS` | step | `tp_woq_run` (linear) | non-linear (attn/norm/lm_head) |
+|:---:|---:|---:|---:|
+| 22 | 47.3 ms (load 2.5) | 24.9 ms | 22.4 ms |
+| 44 | 38.6 ms (load 3.7) | 18.7 ms | 19.9 ms |
+| 66 | 38.8 ms (load 7.0) | 17.3 ms | 21.4 ms |
+
+The GEMM part keeps improving with thread count (17.3 ms at 66 vs 18.7 at 44),
+while the non-GEMM torch operators get slightly slower (21.4 vs 19.9 ms) — the
+net step time is flat. Pure kernel bandwidth on the Qwen gate/up shape
+(4096×12288, DRAM-cold 64 layers): 130 GB/s at 22 threads, 243 at 44, 289 at
+66, so TP does benefit from the extra threads.
 
 Same-process `tp_woq_run` (N-split) vs `tp_woq_solo` (same pool, same shards,
 one full-N problem) vs plain `woqgemm`, DRAM-cold 64×8 MB = 512 MB, interleaved
