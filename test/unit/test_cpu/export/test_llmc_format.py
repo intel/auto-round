@@ -525,6 +525,49 @@ class TestLLMC:
         ), f"Invalid mixed precision quantization configuration: {quantization_config}"
 
 
+def test_mixed_precision_targets_cover_fused_mlp_and_prefixed_lm_head():
+    import re
+
+    quantization_config = llmc_fp_export._build_mixed_fp_quantization_config(
+        scheme_groups={
+            (4, "mx_fp", 4): [
+                "model.language_model.layers.0.mlp.gate_proj",
+                "model.language_model.layers.0.mlp.up_proj",
+                "model.language_model.layers.0.mlp.down_proj",
+                "model.language_model.layers.1.mlp.gate_proj",
+                "lm_head",
+            ],
+            (8, "mx_fp", 8): ["model.language_model.layers.0.self_attn.q_proj"],
+        },
+        layer_config={},
+        ignore=[],
+        global_bits=8,
+        global_data_type="mx_fp",
+        global_act_bits=8,
+        model=None,
+    )
+
+    targets = quantization_config["config_groups"]["group_0"]["targets"]
+    assert len(targets) == 2
+    assert set(targets) == {"re:.*lm_head", "re:.*mlp.*proj.*"}
+
+    def matches(target, name):
+        return target.startswith("re:") and re.match(target[3:], name) is not None
+
+    mlp_names = (
+        "layers.0.mlp.gate_up_proj",
+        "model.language_model.layers.0.mlp.gate_up_proj",
+        "language_model.model.layers.0.mlp.gate_up_proj",
+        "layers.0.mlp.down_proj",
+        "model.language_model.layers.1.mlp.gate_up_proj",
+    )
+    for name in mlp_names:
+        assert any(matches(target, name) for target in targets), name
+    assert any(matches(target, "language_model.lm_head") for target in targets)
+    assert not any(matches(target, "model.language_model.layers.0.self_attn.qkv_proj") for target in targets)
+    assert quantization_config["config_groups"]["group_1"]["targets"] == ["Linear"]
+
+
 class TestLLMCNVFP4KV:
     """NVFP4 static KV cache: calibration, saved global scales, and CT-parity export."""
 

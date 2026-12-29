@@ -828,6 +828,10 @@ class CompressionOrchestrator(BaseOrchestrator):
             if _ar.is_available():
                 _ar.empty_cache()
             self.alg_composer.compress_layer_outside_block(get_module(self.model, name))
+            if self.compress_context.is_immediate_packing:
+                immediate_pack(name, self.layer_config)
+            if self.compress_context.is_immediate_saving:
+                self.shard_writer.write(get_module(self.model, name), name=name, is_finalize=False)
             # Outside-block layers (embed_tokens/lm_head/etc.) are typically few so just
             # log a summary after each one.
             clear_memory()

@@ -28,6 +28,7 @@ from collections.abc import Callable
 import torch
 
 __all__ = [
+    "ROTATION_COMMITTED_ATTR",
     "TEQ_EQUIVALENT_TRANSFORMS_ATTR",
     "apply_teq_equivalent_input_transform",
     "apply_teq_equivalent_input_transform_once",
@@ -40,6 +41,11 @@ __all__ = [
 
 
 TEQ_EQUIVALENT_TRANSFORMS_ATTR = "_autoround_teq_transforms"
+
+#: Set on a layer once its rotated weight has been committed (the same point at
+#: which the matched input-side hook is installed). Exporters use it to declare
+#: transforms only for layers whose weights are actually in the rotated basis.
+ROTATION_COMMITTED_ATTR = "_autoround_rotation_committed"
 
 
 def set_teq_equivalent_transforms(
@@ -104,6 +110,10 @@ def install_teq_equivalent_input_hook(module: torch.nn.Module) -> None:
     """
     if get_teq_equivalent_transforms(module).get("input") is None:
         return
+    # The rotated weight is committed at this call site (``unwrapper``); record
+    # it so exporters can tell rotated layers from layers that merely carry the
+    # published transform metadata but were never quantized.
+    module.__dict__[ROTATION_COMMITTED_ATTR] = True
     if getattr(module, "_autoround_teq_equivalent_input_hook_installed", False):
         return
 

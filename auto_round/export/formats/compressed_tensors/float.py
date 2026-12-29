@@ -23,6 +23,7 @@ import torch.nn as nn
 import transformers
 from tqdm import tqdm
 
+from auto_round.algorithms.transforms.teq.protocol import ROTATION_COMMITTED_ATTR
 from auto_round.compressors.utils import is_mx_fp, is_nv_fp
 from auto_round.export.common.artifacts import save_artifacts
 from auto_round.export.common.packing import pack_layers, prepare_model, release_layer_safely
@@ -139,6 +140,10 @@ def pack_layer(name, model, device=None):
     # zero = layer.zp # no zeros to handle, as mxfp/nvfp do not support asym quantization
     qlayer.pack(layer, scale, global_scale=global_scale, input_global_scale=input_global_scale, device=device)
     qlayer.to(orig_device)
+    # Preserve the rotation commit marker across the layer/QuantLinear swap so
+    # the exporter can declare transforms only for actually rotated layers.
+    if getattr(layer, ROTATION_COMMITTED_ATTR, False):
+        qlayer.__dict__[ROTATION_COMMITTED_ATTR] = True
     set_module(model, name, qlayer)
     # Note: release weight and bias explicitly, in case they are referenced elsewhere
     release_layer_safely(layer)
@@ -246,9 +251,24 @@ def _build_mixed_fp_quantization_config(
         tmp_quantization_config = initialize_quantization(scheme=scheme)
         tmp_quantization_config = tmp_quantization_config.config_groups["group_0"]
         is_default = (lbits, ldata_type, lact_bits) == global_key
-        tmp_quantization_config.targets = (
-            ["Linear"] if is_default else add_routed_experts_if_moe(list(layer_names), layer_names)
-        )
+        if is_default:
+            targets = ["Linear"]
+        else:
+            # Emit prefix-agnostic patterns for the override groups: a checkpoint
+            # name may be ``model.language_model.layers.N.mlp.down_proj`` while
+            # the inference stack matches ``layers.N.mlp.down_proj`` (or the
+            # fused ``gate_up_proj``), so concrete per-layer names would miss.
+            targets = []
+            for name in add_routed_experts_if_moe(list(layer_names), layer_names):
+                if name == "lm_head" or name.endswith(".lm_head"):
+                    target = "re:.*lm_head"
+                elif name.endswith((".mlp.gate_proj", ".mlp.up_proj", ".mlp.down_proj")):
+                    target = "re:.*mlp.*proj.*"
+                else:
+                    target = name
+                if target not in targets:
+                    targets.append(target)
+        tmp_quantization_config.targets = targets
         config_groups[group_name] = tmp_quantization_config
         group_formats[group_name] = _get_group_format(lbits, ldata_type)
 
@@ -493,7 +513,7 @@ def save_checkpoint(
         [name for names in scheme_groups.values() for name in names],
     )
     quantization_config = add_autoround_config(quantization_config, serialization_dict)
-    transform_config = _export_hadamard_transform_config(model, data_type)
+    transform_config = _export_hadamard_transform_config(model, data_type, ignore=ignore)
     if transform_config is not None:
         quantization_config["transform_config"] = transform_config
     if hasattr(model, "config"):
@@ -502,6 +522,8 @@ def save_checkpoint(
         return model
 
     immediate_saving = is_immediate_saving_mode(model, serialization_dict)
+    if immediate_saving and transform_config is not None and not safe_serialization:
+        raise ValueError("Hadamard immediate export requires safe_serialization=True")
     if os.path.exists(output_dir) and not immediate_saving:
         logger.warning(f"{output_dir} already exists, this may cause model conflict")
     save_artifacts(output_dir, tokenizer, processor, kwargs.get("image_processor"))
@@ -509,8 +531,6 @@ def save_checkpoint(
     dtype = None
     save_model(model, output_dir, safe_serialization=safe_serialization, dtype=dtype, immediate_saving=immediate_saving)
     if immediate_saving and transform_config is not None:
-        if not safe_serialization:
-            raise ValueError("Hadamard immediate export requires safe_serialization=True")
         _save_immediate_hadamard_weights(model, output_dir)
 
     return model

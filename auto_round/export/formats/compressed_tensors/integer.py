@@ -394,7 +394,11 @@ def save_checkpoint(
     )
     quantization_config_dict["provider"] = "auto-round"
     quantization_config_dict = add_autoround_config(quantization_config_dict, serialization_dict)
-    transform_config = _export_hadamard_transform_config(model, (serialization_dict or {}).get("data_type", "mx_fp"))
+    transform_config = _export_hadamard_transform_config(
+        model,
+        (serialization_dict or {}).get("data_type", "mx_fp"),
+        ignore=quantization_config_dict.get("ignore"),
+    )
     if transform_config is not None:
         quantization_config_dict["transform_config"] = transform_config
     model.config.quantization_config = quantization_config_dict
@@ -402,13 +406,14 @@ def save_checkpoint(
     if output_dir is None:
         return model
 
+    if immediate_saving and transform_config is not None and not safe_serialization:
+        raise ValueError("Hadamard immediate export requires safe_serialization=True")
+
     # save model.config, model.state_dict()
     save_config_artifact(model, output_dir)
 
     save_model(model, output_dir, safe_serialization=safe_serialization, immediate_saving=immediate_saving)
     if immediate_saving and transform_config is not None:
-        if not safe_serialization:
-            raise ValueError("Hadamard immediate export requires safe_serialization=True")
         _save_immediate_hadamard_weights(model, output_dir)
 
     try:
