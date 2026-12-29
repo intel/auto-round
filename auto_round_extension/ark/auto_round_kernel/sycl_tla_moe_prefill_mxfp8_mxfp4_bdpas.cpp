@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+
 #include "sycl_tla_moe_prefill_mxfp8_mxfp4_bdpas.hpp"
 
 #if defined(ARK_XPU) && defined(ARK_SYCL_TLA) && defined(ARK_MXFP_BDPAS_CUTLASS)

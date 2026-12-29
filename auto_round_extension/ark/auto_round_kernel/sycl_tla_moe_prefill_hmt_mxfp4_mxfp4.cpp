@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+
 #include "sycl_tla_common.hpp"
 #include "xpu_mxfp4_hadamard.hpp"
 
