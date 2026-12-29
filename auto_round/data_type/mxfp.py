@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+
 import torch
 
 from auto_round.data_type.register import QUANT_FUNC_WITH_DTYPE, register_dtype
@@ -44,6 +46,17 @@ MXFP_FORMAT_CACHE = {
 
 FP32_EXPONENT_BIAS = 127
 FP32_MIN_NORMAL = 2 ** (-FP32_EXPONENT_BIAS + 1)
+
+
+def _resolve_mx_format(data_type, bits):
+    if isinstance(data_type, str):
+        if data_type in MXFP_FORMAT_CACHE:
+            return data_type
+        data_type = data_type.removeprefix("opt_rtn_")
+        data_type = data_type.removesuffix("_rceil")
+        if data_type in MXFP_FORMAT_CACHE:
+            return data_type
+    return "mx_fp" + str(bits)
 
 
 def quant_element(tensor, ebits, mbits, max_norm, mantissa_rounding="even"):
@@ -101,8 +114,7 @@ def qdq_mxfp(tensor, max_val, max_norm, emax, ebits, mbits):
 
 @torch.no_grad()
 def search_mx_scale(tensor, bits, qw=None, data_type=None):
-    if data_type is None or data_type not in MXFP_FORMAT_CACHE:
-        data_type = "mx_fp" + str(bits)
+    data_type = _resolve_mx_format(data_type, bits)
 
     ebits, mbits, emax, max_norm, _ = MXFP_FORMAT_CACHE[data_type]
 
@@ -180,7 +192,7 @@ def quant_mx_opt_rtn(
     from auto_round.data_type.gguf import _imatrix_handle_zero
 
     tensor, orig_shape, pad_len = reshape_pad_tensor_by_group_size(tensor, group_size)
-    data_type = data_type if data_type in MXFP_FORMAT_CACHE else "mx_fp" + str(bits)
+    data_type = _resolve_mx_format(data_type, bits)
     ebits, mbits, emax, max_norm, _ = MXFP_FORMAT_CACHE[data_type]
 
     orig_dtype = tensor.dtype
@@ -212,7 +224,7 @@ def quant_mx_opt_rtn(
 
     scale = torch.pow(2.0, shared_exp)
 
-    tensor.div_(scale)
+    tensor = tensor.div(scale)
     if v != 0:
         tensor.add_(v)
 
@@ -263,7 +275,7 @@ def quant_mx(
     """
     tensor, orig_shape, pad_len = reshape_pad_tensor_by_group_size(tensor, group_size)
     init_scale = 1.0 if init_scale is None else init_scale
-    data_type = data_type if data_type in MXFP_FORMAT_CACHE else "mx_fp" + str(bits)
+    data_type = _resolve_mx_format(data_type, bits)
     ebits, mbits, emax, max_norm, min_norm = MXFP_FORMAT_CACHE[data_type]
     orig_dtype = tensor.dtype
     tensor = tensor.to(torch.float32)
@@ -377,7 +389,7 @@ def quant_mx_rceil(
         KeyError: If `data_type` is not found in `MXFP_FORMAT_CACHE`.
     """
     tensor, orig_shape, pad_len = reshape_pad_tensor_by_group_size(tensor, group_size)
-    data_type = data_type if data_type in MXFP_FORMAT_CACHE else "mx_fp" + str(bits)
+    data_type = _resolve_mx_format(data_type, bits)
     ebits, mbits, emax, max_norm, min_norm = MXFP_FORMAT_CACHE[data_type]
     orig_dtype = tensor.dtype
     tensor = tensor.to(torch.float32)
@@ -387,8 +399,9 @@ def quant_mx_rceil(
     else:
         max_val *= max_scale
 
-    # shared_exp = torch.log2(shared_exp + FP32_MIN_NORMAL * (shared_exp == 0).type(shared_exp.dtype))
-    shared_exp = torch.where(max_val == 0, torch.ones_like(max_val), ceil_ste(torch.log2(max_val / max_norm)))
+    shared_exp = torch.where(
+        max_val == 0, torch.ones_like(max_val), ceil_ste(torch.log2(max_val) - math.log2(max_norm))
+    )
     scale_emax = 2.0 ** float(8 - 1) - 1
     shared_exp = shared_exp.clamp(min=-scale_emax, max=scale_emax)
 
@@ -441,7 +454,7 @@ def quant_mx_rceil_v2(
         KeyError: If `data_type` is not found in `MXFP_FORMAT_CACHE`.
     """
     tensor, orig_shape, pad_len = reshape_pad_tensor_by_group_size(tensor, group_size)
-    data_type = data_type if data_type in MXFP_FORMAT_CACHE else "mx_fp" + str(bits)
+    data_type = _resolve_mx_format(data_type, bits)
     ebits, mbits, emax, max_norm, min_norm = MXFP_FORMAT_CACHE[data_type]
     orig_dtype = tensor.dtype
     tensor = tensor.to(torch.float32)

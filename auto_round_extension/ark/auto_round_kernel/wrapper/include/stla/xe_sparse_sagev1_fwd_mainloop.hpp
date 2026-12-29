@@ -39,8 +39,9 @@
 #include "cute/algorithm/functional.hpp"
 #include "cute/algorithm/gemm.hpp"
 #include "cute/algorithm/subgroup_algorithms.hpp"
+#include "sage_horizontal_add.hpp"
+#include "sage_row_max.hpp"
 #include "cute/atom/mma_atom.hpp"
-#include "flash_attention_v2/collective/fmha_fusion.hpp"
 #include <cmath>
 #include <type_traits>
 #include <cute/util/xe_split_barrier.hpp>
@@ -594,7 +595,16 @@ struct SPARSESAGEV1FwdMainloop<sage::XeDefault<Stages>, CausalMask_, FullMask_, 
           /* Apply softmax and scaling (tA rescaling fused into GEMM2 VTile loop) */
           auto rescale = softmax(first_block, tPrS, tA_max, tA_sum);
           if constexpr (!UseInt8PV) {
-            reorder(tPrS, tArP);
+            using Probability = typename decltype(tArP)::value_type;
+            if constexpr (is_same_v<Probability, half_t>) {
+              auto converted = make_fragment_like<Probability>(tPrS.tensor());
+              auto src_layout = project_strides(tPrS.tv_layout());
+              reorder_impl(Universal_Reorder_UU<ElementP, Probability>{}, tPrS.tensor(), converted, src_layout,
+                           src_layout);
+              reorder(converted, tArP, tPrS.tv_layout(), tArP.tv_layout());
+            } else {
+              reorder(tPrS, tArP);
+            }
           } else {
             reorder(tPrS, tArP_i8);
           }
@@ -876,6 +886,44 @@ struct SPARSESAGEV1FwdMainloop<sage::XeDefault<Stages>, CausalMask_, FullMask_, 
       }
   }
 
+  CUTLASS_DEVICE static auto softmax_row_sum(FragP const& scores) {
+#if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
+    if constexpr (!CausalMask_ && !FullMask_ && !CachedKV_ && !PagedKV_ && !UseInt8PV_ &&
+                  get<0>(TileShapeQK{}) == 64 && VTiles * get<1>(TileShapePV{}) == 128 &&
+                  is_same_v<typename TiledMMAPV::ValTypeA, half_t>) {
+      using TVToV = Layout<Shape<intel::_SGSize, int>, Stride<_0, _1>>;
+      constexpr auto tv_layout = FragP{}.tv_layout();
+      constexpr auto shape = atuple_coshape(tv_layout);
+      constexpr auto coord_to_tv = right_inverse(project_strides(tv_layout)).with_shape(shape);
+      constexpr auto row_to_tv = make_layout(select<1>(coord_to_tv), remove<1>(coord_to_tv));
+      constexpr auto row_to_v = filter(composition(TVToV{}, row_to_tv), Step<_1, _1>{});
+      static_assert(size<0>(row_to_tv) == intel::_SGSize{} * size<0>(row_to_v));
+      static_assert(is_constant_v<0, decltype(size<1>(row_to_v) % _16{})>);
+
+      auto row_scores = make_tensor(scores.data(), row_to_v);
+      auto row_shape = replace<1>(shape, _1{});
+      auto sums = make_subgroup_tensor(make_tensor<ElementP>(ceil_div(size(row_shape), intel::_SGSize{})),
+                                       make_identity_layout(row_shape));
+      ElementP partial[size<1>(row_to_v)];
+      CUTLASS_PRAGMA_UNROLL
+      for (int row = 0; row < size<1>(row_to_v); ++row) partial[row] = row_scores(0, row);
+      CUTLASS_PRAGMA_UNROLL
+      for (int column = 1; column < size<0>(row_to_v); ++column) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int row = 0; row < size<1>(row_to_v); ++row) partial[row] += row_scores(column, row);
+      }
+      CUTLASS_PRAGMA_UNROLL
+      for (int row = 0; row < size<1>(row_to_v); row += 16) {
+        sums(row / 16) = sage::horizontal_add16(&partial[row]);
+      }
+      return sums;
+    } else
+#endif
+    {
+      return reduce<1>(scores, sycl::plus<void>{});
+    }
+  }
+
   // Single step of blocked softmax.
   CUTLASS_DEVICE
   FragARow softmax(bool first_block,    // First softmax block?
@@ -884,7 +932,7 @@ struct SPARSESAGEV1FwdMainloop<sage::XeDefault<Stages>, CausalMask_, FullMask_, 
                    FragARow& tS_sum) {   // Softmax row-wise sum accumulator
                                          /* Compute row-wise maxima for this block */
 
-    auto tS_bmax = reduce<1>(tS, sycl::maximum{});
+    auto tS_bmax = cute::sage_max::row_max(tS);
     FragARow rescale;
     CUTLASS_PRAGMA_UNROLL
     for (int i = 0; i < tS_max.size(); i++) {
@@ -918,7 +966,7 @@ struct SPARSESAGEV1FwdMainloop<sage::XeDefault<Stages>, CausalMask_, FullMask_, 
     }
 
     /* Update sums */
-    auto tS_bsum = reduce<1>(tS, sycl::plus<void>{});
+    auto tS_bsum = softmax_row_sum(tS);
     if constexpr (UseInt8PV) {
       constexpr ElementA kInvPQuantScale = ElementA(1.0f / 127.0f);
       CUTLASS_PRAGMA_UNROLL

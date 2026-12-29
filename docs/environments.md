@@ -40,6 +40,17 @@ export AR_ENABLE_COMPILE_PACKING=1
 export AR_NVFP4_FUSED_LAYER_GLOBAL_SCALE=0
 ```
 
+### AR_NVFP_ACT_AMAX_ALPHA
+- **Description**: Multiplier applied to the NVFP static activation amax when it is collected during calibration; the activation global scale is then derived directly from that amax (`global_scale = scale_max * FLOAT4_E2M1_MAX / amax`). A larger alpha lowers the global scale so that outliers stay representable in the block scales. Weight amax and the KV-cache amax are not affected.
+- **Default**: `1`
+- **Valid Values**: A positive finite float (for example `1.5`、`2`、`2.5`). Values such as `0`, negative numbers, `nan`, `inf`, `auto`, an empty value, or non-numeric strings raise `ValueError`.
+- **Usage**: Applies only to input/activation global scales; weight global scales are unchanged. Increasing alpha lowers the global scale and narrows the effective range available to the FP8 block scales. For the NVFP4 E4M3FN scale, alpha=2 lowers the maximum scale from 448 to about 224. Scale encodings above this limit remain representable, but that range is reserved for outliers and may waste capacity that could otherwise represent other scales. In NVFP4 quantization tests on DeepSeek-V3.2 MoE, alpha=2 significantly improved AIME25 accuracy, while at alpha=4 GPQA accuracy began to decline. For standard NVFP4, start with alpha=2 and validate against the target datasets; NVFP4_E5M3_GS uses the wider dynamic range of UE5M3 block scales, so larger values can be explored after validation.
+
+```bash
+export AR_NVFP_ACT_AMAX_ALPHA=1     # default
+export AR_NVFP_ACT_AMAX_ALPHA=2     # increase activation amax headroom
+```
+
 ### AR_DISABLE_DEFAULT_SHARED_LAYERS
 - **Description**: Disables AutoScheme's default sharing of one quantization scheme across the projections vLLM/SGLang fuse at serving time (`q_proj`/`k_proj`/`v_proj`, MLA `q_a_proj`/`kv_a_proj_with_mqa`, `gate_proj`/`up_proj`). A fused kernel can only apply one scheme, so sharing is enabled by default. Equivalent to `AutoScheme(default_shared_layers=False)` and the CLI flag `--disable_default_shared_layers`.
 - **Default**: `False` (equivalent to `"0"`)
@@ -231,6 +242,27 @@ export AR_AUTO_SCHEME_NSAMPLES=1  # set 1 for quick execution
 export AR_AUTO_SCHEME_BATCH_SIZE=1
 ```
 
+### AR_AUTO_SCHEME_LOSS
+- **Description**: Selects the calibration objective used to score AutoScheme candidates. KL objectives use the unquantized model output as the teacher distribution. When at least two candidate schemes need scoring, teacher outputs are cached under `AR_WORK_SPACE` and shared across schemes (including parallel workers) so each batch's teacher forward runs once; the estimated disk usage is logged, and the cache is removed right after scoring. Full logits for `reverse_kl` take about `nsamples × seqlen × vocab_size × dtype_bytes` (e.g. 16 × 256 × 152k × 2 B ≈ 1.25 GB in BF16); `topk_kl` stores only top-K values and indices.
+- **Default**: `ce`
+- **Valid Values**: `ce`, `reverse_kl`, `topk_kl`
+- **Usage**: Set this to compare candidate schemes with reverse KL or teacher top-K KL instead of label cross-entropy.
+
+```bash
+export AR_AUTO_SCHEME_LOSS=reverse_kl
+```
+
+### AR_AUTO_SCHEME_TOPK
+- **Description**: Number of teacher-logit entries retained per token for the `topk_kl` AutoScheme objective. Teacher and student distributions are renormalized over the teacher's top-K indices.
+- **Default**: `128`
+- **Valid Values**: Any positive integer; values larger than the vocabulary size use the full vocabulary.
+- **Usage**: Set this when `AR_AUTO_SCHEME_LOSS=topk_kl`.
+
+```bash
+export AR_AUTO_SCHEME_LOSS=topk_kl
+export AR_AUTO_SCHEME_TOPK=128
+```
+
 ### AR_AUTO_SCHEME_SEQLEN
 - **Description**: Controls the default calibration sequence length used by AutoScheme scoring when `AutoScheme.seqlen` is not explicitly set.
 - **Default**: unset → built-in heuristic applies (128 for MoE models, 256 otherwise)
@@ -322,7 +354,7 @@ AR_DISABLE_BATCHED_SEARCH=1 python -m auto_round --model ... --device_map 0,1,2,
 ```
 
 ### AR_PERF_COUNTERS
-- **Description**: Emits one per-block `[perf] tune phases` INFO line with the wall time of each tuning phase (wrap / prepare / loop / tail) and, inside the loop, the sampler draw, best-params snapshots, gradient sync + optimizer step, rest, and the serial forward+loss+backward time. Intended for performance attribution of large multi-device quantization runs; adds negligible overhead.
+- **Description**: Emits one per-block `[perf] tune phases` INFO line with the wall time of each tuning phase (wrap / prepare / loop / tail) and, inside the loop, the sampler draw, best-params snapshots, gradient sync + optimizer step, rest, and the serial forward+loss+backward time. Also one per-block `[perf] pipeline phases` line (preprocessor calibration forward, pre-quantize transforms, reference and quantized-input collection, tuning, quantized-output cascade) and, with AWQ, a per-block `[perf] awq searches` line (grid and clip search walls, how many ran sharded under `--data_parallel`) and one `[perf] awq grid split` line per grid search (reference replay, candidate QDQ, candidate replay; sharded searches add the replica build and call staging). Intended for performance attribution of large multi-device quantization runs; adds negligible overhead.
 - **Default**: `0` (disabled)
 - **Valid Values**: `0` / `1`
 - **Usage**: Set during benchmarking runs to attribute block time to wrap searches vs the tuning loop.

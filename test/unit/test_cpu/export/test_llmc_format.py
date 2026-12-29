@@ -31,6 +31,26 @@ def test_llmc_fp_export_scheme_requires_weight_only_activations():
     assert _get_scheme(9, "int", act_bits=16) is None
 
 
+def test_llmc_mixed_fp_config_places_global_scheme_first():
+    default_layers = ["model.layers.0.mlp.fc1", "model.layers.0.mlp.fc2"]
+    override_layers = ["model.layers.0.self_attn.q_proj"]
+    config = llmc_fp_export._build_mixed_fp_quantization_config(
+        scheme_groups={(8, "mx_fp", 16): override_layers, (4, "mx_fp", 16): default_layers},
+        layer_config={},
+        ignore=[],
+        global_bits=4,
+        global_data_type="mx_fp",
+        global_act_bits=16,
+        model=None,
+    )
+
+    groups = config["config_groups"]
+    assert groups["group_0"]["format"] == "mxfp4-pack-quantized"
+    assert groups["group_0"]["targets"] == ["Linear"]
+    assert groups["group_1"]["format"] == "mxfp8-quantized"
+    assert groups["group_1"]["targets"] == override_layers
+
+
 @pytest.mark.parametrize("data_type", ["fp", "float"])
 def test_llmc_format_accepts_full_precision_dtype_aliases(data_type, monkeypatch):
     from types import SimpleNamespace
@@ -515,12 +535,12 @@ class TestLLMC:
         quantization_config = model.config.quantization_config.to_dict()
         assert (
             quantization_config["format"] == "mixed-precision"
-            and quantization_config["config_groups"]["group_0"]["weights"]["num_bits"] == 8
-            and quantization_config["config_groups"]["group_0"]["input_activations"]["num_bits"] == 8
-            and quantization_config["config_groups"]["group_0"]["format"] == "mxfp8-quantized"
-            and quantization_config["config_groups"]["group_1"]["weights"]["num_bits"] == 4
-            and quantization_config["config_groups"]["group_1"]["input_activations"]["num_bits"] == 4
-            and quantization_config["config_groups"]["group_1"]["format"] == "mxfp4-pack-quantized"
+            and quantization_config["config_groups"]["group_0"]["weights"]["num_bits"] == 4
+            and quantization_config["config_groups"]["group_0"]["input_activations"]["num_bits"] == 4
+            and quantization_config["config_groups"]["group_0"]["format"] == "mxfp4-pack-quantized"
+            and quantization_config["config_groups"]["group_1"]["weights"]["num_bits"] == 8
+            and quantization_config["config_groups"]["group_1"]["input_activations"]["num_bits"] == 8
+            and quantization_config["config_groups"]["group_1"]["format"] == "mxfp8-quantized"
             and quantization_config["ignore"] == ["lm_head"]
         ), f"Invalid mixed precision quantization configuration: {quantization_config}"
 
@@ -537,7 +557,14 @@ def test_mixed_precision_targets_cover_fused_mlp_and_prefixed_lm_head():
                 "model.language_model.layers.1.mlp.gate_proj",
                 "lm_head",
             ],
-            (8, "mx_fp", 8): ["model.language_model.layers.0.self_attn.q_proj"],
+            (8, "mx_fp", 8): [
+                "model.language_model.layers.0.self_attn.q_proj",
+                "model.language_model.layers.0.self_attn.k_proj",
+                "model.language_model.layers.0.self_attn.v_proj",
+                "model.language_model.layers.0.self_attn.o_proj",
+                "model.language_model.layers.1.self_attn.q_proj",
+                "model.language_model.layers.1.self_attn.k_proj",
+            ],
         },
         layer_config={},
         ignore=[],
@@ -547,7 +574,11 @@ def test_mixed_precision_targets_cover_fused_mlp_and_prefixed_lm_head():
         model=None,
     )
 
-    targets = quantization_config["config_groups"]["group_0"]["targets"]
+    # The global (MXFP8) group covers the most layers, so it stays group_0 with the
+    # ["Linear"] catch-all; the MXFP4 override group carries prefix-agnostic regexes.
+    groups = quantization_config["config_groups"]
+    assert groups["group_0"]["targets"] == ["Linear"]
+    targets = groups["group_1"]["targets"]
     assert len(targets) == 2
     assert set(targets) == {"re:.*lm_head", "re:.*mlp.*proj.*"}
 
@@ -565,7 +596,33 @@ def test_mixed_precision_targets_cover_fused_mlp_and_prefixed_lm_head():
         assert any(matches(target, name) for target in targets), name
     assert any(matches(target, "language_model.lm_head") for target in targets)
     assert not any(matches(target, "model.language_model.layers.0.self_attn.qkv_proj") for target in targets)
-    assert quantization_config["config_groups"]["group_1"]["targets"] == ["Linear"]
+
+
+def test_fallback_group_keeps_lm_head_targeted():
+    """The catch-all group must still target lm_head when it holds the largest share."""
+    quantization_config = llmc_fp_export._build_mixed_fp_quantization_config(
+        scheme_groups={
+            (4, "mx_fp", 4): [
+                "model.layers.0.mlp.gate_proj",
+                "model.layers.0.mlp.up_proj",
+                "model.layers.0.mlp.down_proj",
+                "model.layers.1.mlp.gate_proj",
+                "lm_head",
+            ],
+            (8, "mx_fp", 8): ["model.layers.0.self_attn.q_proj"],
+        },
+        layer_config={},
+        ignore=[],
+        global_bits=8,
+        global_data_type="mx_fp",
+        global_act_bits=8,
+        model=None,
+    )
+
+    groups = quantization_config["config_groups"]
+    # Global group first, largest (MXFP4) group as the ["Linear"] fallback plus lm_head.
+    assert groups["group_0"]["targets"] == ["model.layers.0.self_attn.q_proj"]
+    assert groups["group_1"]["targets"] == ["Linear", "re:.*lm_head"]
 
 
 class TestLLMCNVFP4KV:

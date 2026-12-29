@@ -122,13 +122,78 @@ class TestGgmlQuantChunking:
         np.testing.assert_array_equal(out, ref)
         assert clear_mock.call_count == 16
 
-    def test_core_falls_back_to_cpu_on_oom(self):
+    def test_split_path_never_transfers_full_tensor_at_once(self, weight):
+        bf16_weight = weight.to(torch.bfloat16)
+        orig_to = torch.Tensor.to
+        moved_numels = []
+
+        def tracking_to(tensor, *args, **kwargs):
+            target_dev = kwargs.get("device")
+            if target_dev is None and args and isinstance(args[0], (str, torch.device)):
+                target_dev = args[0]
+            if target_dev is not None and str(target_dev) == "cuda:0":
+                moved_numels.append(tensor.numel())
+                new_args = tuple("cpu" if i == 0 and a == target_dev else a for i, a in enumerate(args))
+                if "device" in kwargs:
+                    kwargs = {**kwargs, "device": "cpu"}
+                return orig_to(tensor, *new_args, **kwargs)
+            return orig_to(tensor, *args, **kwargs)
+
+        ref = ggml_quant(bf16_weight.clone(), "q2_k", device="cpu", original=True)
+        with (
+            patch.object(packing, "_LARGE_TENSOR_BYTES_THRESHOLD", 1),
+            patch.object(packing, "clear_memory"),
+            patch.object(torch.Tensor, "to", new=tracking_to),
+        ):
+            out = ggml_quant(bf16_weight.clone(), "q2_k", device="cuda:0", original=True)
+
+        np.testing.assert_array_equal(out, ref)
+        assert moved_numels, "expected chunk transfers to target device"
+        assert max(moved_numels) < bf16_weight.numel()
+
+    @pytest.mark.parametrize(
+        "oom_exc",
+        [
+            torch.OutOfMemoryError("XPU out of memory. Tried to allocate 4.74 GiB"),
+            RuntimeError("level_zero backend failed with error: 39 (UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY)"),
+        ],
+    )
+    def test_ggml_quant_falls_back_to_cpu_when_device_transfer_ooms(self, weight, oom_exc):
+        bf16_weight = weight.to(torch.bfloat16)
+        orig_to = torch.Tensor.to
+
+        def oom_on_accelerator(tensor, *args, **kwargs):
+            target_dev = kwargs.get("device")
+            if target_dev is None and args and isinstance(args[0], (str, torch.device)):
+                target_dev = args[0]
+            if target_dev is not None and not str(target_dev).startswith("cpu"):
+                raise oom_exc
+            return orig_to(tensor, *args, **kwargs)
+
+        ref = ggml_quant(bf16_weight.clone(), "q2_k", imatrix=torch.ones(512), device="cpu", original=True)
+        with (
+            patch.object(packing, "clear_memory") as clear_mock,
+            patch.object(torch.Tensor, "to", new=oom_on_accelerator),
+        ):
+            out = ggml_quant(bf16_weight.clone(), "q2_k", imatrix=torch.ones(512), device="xpu:0", original=True)
+
+        np.testing.assert_array_equal(out, ref)
+        assert clear_mock.called
+
+    @pytest.mark.parametrize(
+        "oom_exc",
+        [
+            torch.OutOfMemoryError("fake oom"),
+            RuntimeError("level_zero backend failed with error: 39 (UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY)"),
+        ],
+    )
+    def test_core_falls_back_to_cpu_on_oom(self, oom_exc):
         calls = []
 
         def flaky_quant(blocks, scale, **kwargs):
             calls.append(blocks.device.type)
             if len(calls) == 1:
-                raise torch.OutOfMemoryError("fake oom")
+                raise oom_exc
             return blocks.numpy()
 
         blocks = torch.randn(2, 32)

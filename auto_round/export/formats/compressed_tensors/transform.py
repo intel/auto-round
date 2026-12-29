@@ -19,7 +19,6 @@ import torch
 
 from auto_round.experimental.qmodules.base import QModuleBase
 
-
 #: Projection groups that common inference stacks (e.g. vLLM) fuse into a
 #: single module sharing one input. A transform can only be applied to all
 #: partitions or to none; mixing rotated and unrotated partitions cannot be
@@ -110,12 +109,6 @@ def _export_hadamard_transform_config(model, data_type, ignore=None):
     if resolve_hadamard_backend(rotation_config, data_type) != "transform":
         raise NotImplementedError("llm_compressor Hadamard export requires the per-Linear transform backend")
 
-    from auto_round.algorithms.transforms.hadamard.apply import (
-        ROTATED_MODULE_NAMES_ATTR,
-        TRANSFORM_APPLIED_ATTR,
-    )
-    from auto_round.utils import get_lm_head_name
-
     from compressed_tensors.base import TRANSFORM_CONFIG_NAME
     from compressed_tensors.offload import register_offload_module
     from compressed_tensors.transform import (
@@ -127,6 +120,12 @@ def _export_hadamard_transform_config(model, data_type, ignore=None):
         _register_tied_transform_weights,
     )
     from compressed_tensors.transform.factory.base import TransformFactory
+
+    from auto_round.algorithms.transforms.hadamard.apply import (
+        ROTATED_MODULE_NAMES_ATTR,
+        TRANSFORM_APPLIED_ATTR,
+    )
+    from auto_round.utils import get_lm_head_name
 
     # Collect the modules inference stacks may target (the class ``Linear`` at
     # runtime, plus packed / compressed-tensors layers in the exported tree).

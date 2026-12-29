@@ -69,14 +69,33 @@ class BackendDataType(str, Enum):
     WINT_A16 = "wint_a16"
 
 
-def _check_divisible_by_32(scheme: QuantizationScheme, model, layer_config: dict) -> dict:
+def _check_divisible_by_32(
+    scheme: QuantizationScheme,
+    model,
+    layer_config: dict,
+    *,
+    is_mllm: bool = False,
+    quant_nontext_module: bool = False,
+    quant_block_list=None,
+) -> dict:
     if model is None:
         return layer_config
     default_dict = asdict(scheme)
     skipped_layers = []
     if default_dict["data_type"] == "int" and default_dict["act_bits"] >= 16:
+        from auto_round.utils.common import is_nontext_module_name
+        from auto_round.utils.model import get_layer_names_in_block
+
+        skip_nontext = is_mllm and not quant_nontext_module
+        layers_in_block = (
+            set(get_layer_names_in_block(model, SUPPORTED_LAYER_TYPES, quant_block_list, INNER_SUPPORTED_LAYER_TYPES))
+            if skip_nontext and quant_block_list
+            else set()
+        )
         for n, m in model.named_modules():
             if type(m) in SUPPORTED_LAYER_TYPES or m.__class__.__name__ in INNER_SUPPORTED_LAYER_TYPES:
+                if skip_nontext and n not in layers_in_block and is_nontext_module_name(n):
+                    continue
                 if m.weight.shape[0] % 32 or m.weight.shape[1] % 32:
                     if layer_config is None:
                         layer_config = {}

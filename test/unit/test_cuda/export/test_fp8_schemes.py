@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import shutil
+from test.helpers import is_cuda_support_fp8
 
 import pytest
 import torch
@@ -41,7 +42,7 @@ class TestFp8SchemesGpu:
 
     def test_fp8_block_export(self, tiny_qwen_model_path):
         autoround = AutoRound(tiny_qwen_model_path, scheme="FP8_BLOCK", iters=0, disable_opt_rtn=True, seqlen=2)
-        compressed_model, _ = autoround.quantize_and_save(output_dir=self.save_dir, format="auto_round")
+        compressed_model, _ = autoround.quantize_and_save(output_dir=self.save_dir, format="fp8")
         self._assert_fp8_weight(compressed_model)
 
     def test_fp8_static_export(self, tiny_qwen_model_path):
@@ -54,18 +55,21 @@ class TestFp8SchemesGpu:
         assert isinstance(model, torch.nn.Module)
 
     def test_fp8_block_forward(self, tiny_qwen_model_path):
-        """Reloaded FP8_BLOCK model must run a forward pass on GPU."""
+        """Reloaded FP8_BLOCK model must load and forward when the GPU supports FP8."""
         autoround = AutoRound(tiny_qwen_model_path, scheme="FP8_BLOCK", iters=0, disable_opt_rtn=True, seqlen=2)
-        _, quantized_model_path = autoround.quantize_and_save(output_dir=self.save_dir, format="auto_round")
+        _, quantized_model_path = autoround.quantize_and_save(output_dir=self.save_dir, format="fp8")
 
         config = AutoConfig.from_pretrained(quantized_model_path, trust_remote_code=True)
-        config.quantization_config = None
         model = AutoModelForCausalLM.from_pretrained(
             quantized_model_path,
             config=config,
             device_map="cuda:0",
             trust_remote_code=True,
         )
+        assert isinstance(model, torch.nn.Module)
+        if not is_cuda_support_fp8():
+            return
+
         input_ids = torch.randint(0, 1000, (1, 8), device="cuda:0")
         with torch.no_grad():
             out = model(input_ids)

@@ -36,7 +36,12 @@ import transformers
 import auto_round.envs as envs
 from auto_round.compressors.utils import BackendDataType, is_mx_fp, is_nv_fp
 from auto_round.data_type.mxfp import FP32_EXPONENT_BIAS, FP32_MIN_NORMAL
-from auto_round.data_type.nvfp import cast_to_fp4, float_to_e5m3_frexp, get_reciprocal
+from auto_round.data_type.nvfp import (
+    cast_to_fp4,
+    float_to_e5m3_frexp,
+    get_reciprocal,
+    validate_nvfp_global_scale,
+)
 from auto_round.data_type.utils import reshape_pad_tensor_by_group_size, revert_tensor_by_pad
 from auto_round.schemes import is_nvfp4_e5m3_gs
 from auto_round.utils import get_packing_device, logger
@@ -144,7 +149,9 @@ class QuantLinear(nn.Module):
     def pack(self, linear, scales, zeros=None, g_idx=None, global_scale=None, input_global_scale=None, device=None):
         device = get_packing_device(device)
         if getattr(linear, "bias", None) is not None:
-            self.bias = linear.bias.detach().to(torch.float16)
+            # Keep the model's bias dtype (e.g. BF16) instead of forcing FP16,
+            # which breaks inference with a BF16 input.
+            self.bias = linear.bias.detach()
 
         W = linear.weight.data.detach().to(device)
         if type(linear) == nn.Conv2d:
@@ -155,7 +162,9 @@ class QuantLinear(nn.Module):
         tensor, orig_shape, pad_len = reshape_pad_tensor_by_group_size(W, self.group_size)
         scales = scales.to(device)
         if self.has_global_scale:
-            assert global_scale is not None and global_scale.numel() == 1
+            validate_nvfp_global_scale(global_scale, "weight_global_scale")
+            if input_global_scale is not None:
+                validate_nvfp_global_scale(input_global_scale, "input_global_scale")
             global_scale = global_scale.reshape([1])
             global_scale = global_scale.to(device)
             scaled_tensor = tensor.to(global_scale.dtype) * get_reciprocal(

@@ -22,76 +22,88 @@ pr:
       - "*.md"
       - "**/*.md"
 
-stages:
-  - stage:
-    displayName: Compatibility Test
-    dependsOn: []
-    jobs:
-    - job:
-      timeoutInMinutes: 20
-      strategy:
-        matrix:
-          Python311_Linux:
-            python_version: '3.11'
-            vmImage: 'ubuntu-latest'
-          Python312_Linux:
-            python_version: '3.12'
-            vmImage: 'ubuntu-latest'
-          Python313_Linux:
-            python_version: '3.13'
-            vmImage: 'ubuntu-latest'
-          Python314_Linux:
-            python_version: '3.14'
-            vmImage: 'ubuntu-latest'
-          Python314t_Linux:
-            python_version: '3.14t'
-            vmImage: 'ubuntu-latest'
+resources:
+  repositories:
+    - repository: ci-templates
+      type: git
+      name: neural-compressor/ci-templates
+      ref: refs/heads/main
 
-          Python311_Windows:
-            python_version: '3.11'
-            vmImage: 'windows-latest'
-          Python312_Windows:
-            python_version: '3.12'
-            vmImage: 'windows-latest'
-          Python313_Windows:
-            python_version: '3.13'
-            vmImage: 'windows-latest'
-          Python314_Windows:
-            python_version: '3.14'
-            vmImage: 'windows-latest'
-          Python314t_Windows:
-            python_version: '3.14t'
-            vmImage: 'windows-latest'
+extends:
+  template: pr-gate-template.yml@ci-templates
+  parameters:
+    defaultTargetBranch: main
+    pythonVersion: "3.12"
+    testStages:
+      - stage: Compatibility_Test
+        displayName: Compatibility Test
+        dependsOn: []
+        jobs:
+        - job:
+          timeoutInMinutes: 20
+          strategy:
+            matrix:
+              Python311_Linux:
+                python_version: '3.11'
+                vmImage: 'ubuntu-latest'
+              Python312_Linux:
+                python_version: '3.12'
+                vmImage: 'ubuntu-latest'
+              Python313_Linux:
+                python_version: '3.13'
+                vmImage: 'ubuntu-latest'
+              Python314_Linux:
+                python_version: '3.14'
+                vmImage: 'ubuntu-latest'
+              Python314t_Linux:
+                python_version: '3.14t'
+                vmImage: 'ubuntu-latest'
+
+              Python311_Windows:
+                python_version: '3.11'
+                vmImage: 'windows-latest'
+              Python312_Windows:
+                python_version: '3.12'
+                vmImage: 'windows-latest'
+              Python313_Windows:
+                python_version: '3.13'
+                vmImage: 'windows-latest'
+              Python314_Windows:
+                python_version: '3.14'
+                vmImage: 'windows-latest'
+              Python314t_Windows:
+                python_version: '3.14t'
+                vmImage: 'windows-latest'
             
-      pool:
-        vmImage: $(vmImage)
+          pool:
+            vmImage: $(vmImage)
 
-      steps:
-      - bash: |
-          curl -LsSf https://astral.sh/uv/install.sh | sh
-          echo "##vso[task.prependpath]$HOME/.local/bin"
-        condition: ne(variables['Agent.OS'], 'Windows_NT')
-        displayName: 'Install uv (Linux)'
+          steps:
+          - bash: |
+              curl -LsSf https://astral.sh/uv/install.sh | sh
+              echo "##vso[task.prependpath]$HOME/.local/bin"
+            condition: ne(variables['Agent.OS'], 'Windows_NT')
+            displayName: 'Install uv (Linux)'
 
-      - powershell: |
-          irm https://astral.sh/uv/install.ps1 | iex
-          Write-Host "##vso[task.prependpath]$env:USERPROFILE\.local\bin"
-        condition: eq(variables['Agent.OS'], 'Windows_NT')
-        displayName: 'Install uv (Windows)'
+          - powershell: |
+              irm https://astral.sh/uv/install.ps1 | iex
+              Write-Host "##vso[task.prependpath]$env:USERPROFILE\.local\bin"
+            condition: eq(variables['Agent.OS'], 'Windows_NT')
+            displayName: 'Install uv (Windows)'
 
-      - bash: |
-          uv python install $(python_version)
-          uv venv --python $(python_version)
-          uv pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
-          uv build
-          uv pip install dist/*.tar.gz && uv pip uninstall auto-round
-          uv pip install dist/*.whl
-          uv pip list
-        env:
-          PYTHONUNBUFFERED: '1'
-          UV_NO_PROGRESS: '1'
-        displayName: 'Install dependencies'
+          - bash: |
+              uv python install $(python_version)
+              uv venv --python $(python_version)
+              uv pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cpu
+              uv build
+              uv pip install dist/*.tar.gz && uv pip uninstall auto-round
+              uv pip install dist/*.whl
+              uv pip list
+            env:
+              PYTHONUNBUFFERED: '1'
+              UV_NO_PROGRESS: '1'
+            displayName: 'Install dependencies'
 
-      - bash: |
-          uv run python .azure-pipelines/scripts/compat_smoke_test.py
-        displayName: 'Run compatibility test'
+          - bash: |
+              uv run python .azure-pipelines/scripts/compat_smoke_test.py
+            displayName: 'Run compatibility test'

@@ -109,6 +109,76 @@ class TestResumeState:
         assert state.resume_index == len(block_names)
         assert state.completed_blocks == block_names
 
+    def test_rng_state_round_trip_and_clear(self, tmp_path):
+        import random
+
+        import numpy as np
+
+        from auto_round.utils.resume import capture_rng_state
+
+        random.seed(12345)
+        np.random.seed(12345)
+        torch.manual_seed(12345)
+        for _ in range(7):
+            random.random()
+            np.random.rand(3)
+            torch.randn(4)
+
+        state = ResumeState(str(tmp_path), "sig", ["b0", "b1"])
+        snap = capture_rng_state()
+        state.save_rng_state(snap)
+        state.mark_block_done("b0", q_input=None, input_ids=torch.zeros(2))
+
+        expected_py = [random.random() for _ in range(5)]
+        expected_np = np.random.rand(5)
+        expected_torch = torch.randn(5)
+
+        # Clobber all RNGs as a fresh process's set_seed(42) would
+        random.seed(42)
+        np.random.seed(42)
+        torch.manual_seed(42)
+
+        resumed = ResumeState(str(tmp_path), "sig", ["b0", "b1"])
+        assert resumed.restore_rng_state() is True
+        assert [random.random() for _ in range(5)] == expected_py
+        np.testing.assert_array_equal(np.random.rand(5), expected_np)
+        torch.testing.assert_close(torch.randn(5), expected_torch)
+
+        resumed.clear()
+        assert not resumed.rng_state_path.exists()
+
+    def test_rng_state_not_advanced_when_crash_before_manifest_update(self, tmp_path, monkeypatch):
+        import random
+
+        import auto_round.utils.resume as resume_mod
+        from auto_round.utils.resume import capture_rng_state
+
+        state = ResumeState(str(tmp_path), "sig", ["b0", "b1"])
+        random.seed(100)
+        state.stage_rng_state("b0", capture_rng_state())
+        expected_after_b0 = [random.random() for _ in range(4)]
+        state.mark_block_done("b0", q_input=None, input_ids=torch.zeros(2))
+
+        # Advance RNG for block 1 and simulate a crash AFTER save_rng_state("b1")
+        # succeeds, BEFORE _atomic_write_json updates resume_manifest.json.
+        state.stage_rng_state("b1", capture_rng_state())
+        _ = [random.random() for _ in range(4)]
+
+        def fail_manifest_write(path, data):
+            raise RuntimeError("crash before manifest replace")
+
+        monkeypatch.setattr(resume_mod, "_atomic_write_json", fail_manifest_write)
+        with pytest.raises(RuntimeError, match="crash before manifest replace"):
+            state.mark_block_done("b1", q_input=None, input_ids=torch.zeros(2))
+
+        # Fresh process reloads: manifest still has only ["b0"], and restore_rng_state()
+        # must restore b0's RNG snapshot rather than b1's ahead-of-manifest snapshot.
+        random.seed(999)
+        resumed = ResumeState(str(tmp_path), "sig", ["b0", "b1"])
+        assert resumed.completed_blocks == ["b0"]
+        assert resumed.restore_rng_state() is True
+        assert [random.random() for _ in range(4)] == expected_after_b0
+
 
 class TestComputeRunSignature:
     def test_identical_inputs_produce_identical_signature(self):

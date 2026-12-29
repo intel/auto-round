@@ -1,0 +1,173 @@
+# Weekly e2e pipeline for CPU and XPU: quantize real/tiny models through the `auto_round` CLI,
+# then load, evaluate or run each artifact (lm-eval, llama.cpp, vLLM, diffusers, VLM/Omni probes).
+# Case tables live in .azure-pipelines/scripts/e2e/cases/; see .azure-pipelines/scripts/e2e/README.md.
+# Triggered only by the weekly schedule or manually (optionally with narrower groups / a case filter); no CI/PR triggers.
+
+trigger: none
+pr: none
+
+parameters:
+  # timeout is the job budget in minutes; per-case budgets are enforced by the framework.
+  - name: cpuGroups
+    type: object
+    default:
+      - { name: smoke_dense, timeout: 720 }
+      - { name: acc_dense, timeout: 360 }
+      - { name: gguf_llamacpp, timeout: 240 }
+      - { name: multimodal_light, timeout: 240 }
+  - name: xpuGroups
+    type: object
+    default:
+      - { name: smoke_dense, timeout: 480 }
+      - { name: acc_dense, timeout: 600 }
+      - { name: cov_llama, timeout: 600 }
+      - { name: moe, timeout: 480 }
+      - { name: vlm_omni, timeout: 480 }
+      - { name: diffusion, timeout: 600 }
+      - { name: train, timeout: 240 }
+      - { name: engine_vllm, timeout: 360 }
+  # Optional case-id regex for manual runs; a blank value runs every case of each group.
+  - name: caseFilter
+    type: string
+    default: " "
+
+schedules:
+  - cron: "0 18 * * 5"   # 02:00 Asia/Shanghai every Saturday
+    displayName: Weekly e2e run
+    branches:
+      include:
+        - main
+    always: true
+
+variables:
+  IMAGE_NAME: "auto-round"
+  UPLOAD_PATH: $(Build.SourcesDirectory)/log_dir
+  DOWNLOAD_PATH: $(Build.SourcesDirectory)/e2e_results
+  REPO: $(Build.Repository.Uri)
+
+stages:
+  - stage: CPU_E2E
+    displayName: CPU e2e
+    dependsOn: []
+    pool: INTEL-CPU
+    jobs:
+      - ${{ each group in parameters.cpuGroups }}:
+          - job: cpu_${{ group.name }}
+            displayName: CPU ${{ group.name }}
+            timeoutInMinutes: ${{ group.timeout }}
+            steps:
+              - template: template/e2e-template.yml
+                parameters:
+                  device: cpu
+                  group: ${{ group.name }}
+                  caseFilter: ${{ trim(parameters.caseFilter) }}
+                  uploadPath: $(UPLOAD_PATH)
+                  imageTag: "py314"
+                  dockerFileName: "cpu.dockerfile"
+                  containerName: "AutoRoundE2E$(NODE_LABEL)"
+
+  - stage: XPU_E2E
+    displayName: XPU e2e
+    dependsOn: []
+    pool: B60
+    jobs:
+      - ${{ each group in parameters.xpuGroups }}:
+          - job: xpu_${{ group.name }}
+            displayName: XPU ${{ group.name }}
+            timeoutInMinutes: ${{ group.timeout }}
+            steps:
+              - template: template/e2e-template.yml
+                parameters:
+                  device: xpu
+                  group: ${{ group.name }}
+                  caseFilter: ${{ trim(parameters.caseFilter) }}
+                  uploadPath: $(UPLOAD_PATH)
+                  imageTag: "py314-xpu"
+                  dockerFileName: "xpu.dockerfile"
+                  containerName: "AutoRoundE2E$(NODE_LABEL)"
+
+  - stage: Summary
+    displayName: e2e summary
+    pool:
+      vmImage: "ubuntu-latest"
+    dependsOn: [CPU_E2E, XPU_E2E]
+    condition: not(canceled())
+    jobs:
+      - job: Summary
+        steps:
+          - task: DownloadPipelineArtifact@2
+            inputs:
+              buildType: "current"
+              itemPattern: "e2e_*/**/results_*.jsonl"
+              path: $(DOWNLOAD_PATH)/current
+            displayName: "Download this run's results"
+
+          - task: DownloadPipelineArtifact@2
+            continueOnError: true
+            inputs:
+              buildType: "specific"
+              project: $(System.TeamProjectId)
+              definition: $(System.DefinitionId)
+              buildVersionToDownload: "latestFromBranch"
+              branchName: "refs/heads/main"
+              artifactName: "e2e_summary"
+              path: $(DOWNLOAD_PATH)/previous
+            displayName: "Download previous weekly summary"
+
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: "3.14"
+            displayName: "Use Python 3.14"
+
+          - script: |
+              set -o pipefail
+              mkdir -p $(DOWNLOAD_PATH)/summary $(DOWNLOAD_PATH)/previous
+              cp -r $(DOWNLOAD_PATH)/current/. $(DOWNLOAD_PATH)/summary/
+              python .azure-pipelines/scripts/e2e/framework/report.py summarize --root $(DOWNLOAD_PATH)/current \
+                | tee $(DOWNLOAD_PATH)/summary/summary.txt
+              status=$?
+              python .azure-pipelines/scripts/e2e/framework/report.py compare --current $(DOWNLOAD_PATH)/current \
+                --previous $(DOWNLOAD_PATH)/previous | tee $(DOWNLOAD_PATH)/summary/regressions.txt
+              [ $? -ne 0 ] && echo "##vso[task.logissue type=warning]e2e regressions vs previous weekly run"
+              grep -q '^NO_BASELINE' $(DOWNLOAD_PATH)/summary/regressions.txt \
+                && echo "##vso[task.logissue type=warning]no previous e2e_summary from main; regressions were not checked"
+              python .azure-pipelines/scripts/e2e/framework/report.py html --current $(DOWNLOAD_PATH)/current \
+                --previous $(DOWNLOAD_PATH)/previous --output $(DOWNLOAD_PATH)/summary/report.html \
+                --meta "$(Build.SourceBranchName) @ $(Build.SourceVersion) · build $(Build.BuildNumber) · $(Build.Reason)" \
+                || echo "##vso[task.logissue type=warning]failed to render e2e HTML report"
+              exit ${status}
+            displayName: "Summarize and compare with previous run"
+
+          - task: PublishPipelineArtifact@1
+            condition: always()
+            inputs:
+              targetPath: $(DOWNLOAD_PATH)/summary
+              artifact: "e2e_summary"
+              publishLocation: "pipeline"
+            displayName: "Publish e2e summary"
+
+          - bash: |
+              set -eu
+              if [[ ! -s "$E2E_REPORT_PATH" ]]; then
+                echo "##vso[task.logissue type=warning]No e2e HTML report to link on the Extensions tab"
+                exit 0
+              fi
+              if [[ -z "${SYSTEM_COLLECTIONURI:-}" || -z "${SYSTEM_TEAMPROJECTID:-}" ||
+                    -z "${BUILD_BUILDID:-}" || -z "${SYSTEM_TIMELINEID:-}" || -z "${SYSTEM_TASKINSTANCEID:-}" ]]; then
+                echo "##vso[task.logissue type=warning]Missing Azure run identifiers for the e2e report link; use the e2e_summary artifact"
+                exit 0
+              fi
+
+              type=e2e-report
+              name=report.html
+              summary_path="$AGENT_TEMPDIRECTORY/e2e-report-download.md"
+              url="${SYSTEM_COLLECTIONURI%/}/${SYSTEM_TEAMPROJECTID}/_apis/build/builds/${BUILD_BUILDID}"
+              url="$url/$SYSTEM_TIMELINEID/$SYSTEM_TASKINSTANCEID/attachments/$type/$name?api-version=7.1"
+              printf '# Weekly E2E report\n\n[Download E2E report (HTML)](%s)\n' "$url" > "$summary_path"
+              printf '##vso[task.addattachment type=%s;name=%s;]%s\n' "$type" "$name" "$E2E_REPORT_PATH"
+              printf '##vso[task.uploadsummary]%s\n' "$summary_path"
+            condition: succeededOrFailed()
+            continueOnError: true
+            displayName: "Add e2e report download link"
+            env:
+              E2E_REPORT_PATH: $(DOWNLOAD_PATH)/summary/report.html

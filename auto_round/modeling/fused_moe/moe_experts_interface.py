@@ -32,6 +32,7 @@ Usage:
 """
 
 import torch
+import torch.utils.checkpoint
 from torch import nn
 
 from auto_round import envs
@@ -39,6 +40,7 @@ from auto_round.modeling.fused_moe.fusion_spec import build_standard_moe_fusion_
 from auto_round.modeling.fused_moe.grouped_experts import (
     GROUPED_LINEAR_IMPL,
     GROUPED_LINEAR_SLICED_IMPL,
+    _projection_is_supported,
     grouped_linear_experts_forward,
 )
 from auto_round.modeling.fused_moe.utils import (
@@ -214,6 +216,104 @@ def _install_compact_expert_repr(module: nn.Module) -> None:
         cls.__iter__ = _iter
 
 
+def _expert_mlp(experts: nn.Module, expert: nn.Module, expert_input: torch.Tensor) -> torch.Tensor:
+    """One expert's MLP for linear_loop_experts_forward.
+
+    Non-gated MLP experts (e.g. NemotronH's @use_experts_implementation(has_gate=False)) expose only
+    up_proj/down_proj: out = down_proj(act_fn(up_proj(x))). Gated experts (Mixtral/Qwen3-MoE/...)
+    additionally own gate_proj. Mirrors the grouped path (grouped_linear_experts_forward in
+    grouped_experts.py), which keys the same branch off gate_proj presence: a change to one belongs in
+    the other, or the two paths compute different experts on the same model.
+
+    While tuning, linear_loop_experts_forward runs this under torch.utils.checkpoint, so backward calls it
+    a second time on the same input. That is exact only while the expert's forward has no side effects:
+    a projection that updated state during forward (an activation scale or amax history refreshed from
+    the batch) would quantise differently on the recompute and its gradients would drift. WrapperLinear,
+    the projection while tuning, keeps no such state: weight and dynamic activation scales are computed
+    from the tuned parameters and the current input; a static activation's act_max is collected by the
+    calibration hooks before tuning and only read here; its in-place clamp_ of act_min_scale /
+    act_max_scale gives the same values on the second call. Only with low_gpu_mem_usage, and only experts
+    that pass _expert_replay_safe, run under checkpoint; the tests run the recompute through WrapperLinear and check that a stateful
+    projection keeps the reference gradients by not being recomputed. The cast back to the hidden-states
+    dtype stays outside, in the caller.
+    """
+    up_out = expert.up_proj(expert_input)
+    if hasattr(expert, "gate_proj"):
+        gate_out = expert.gate_proj(expert_input)
+        if hasattr(experts, "_apply_gate"):
+            gated_out = experts._apply_gate(torch.cat([gate_out, up_out], dim=-1))
+        else:
+            gated_out = experts.act_fn(gate_out) * up_out
+    else:
+        gated_out = experts.act_fn(up_out)
+    return expert.down_proj(gated_out)
+
+
+def _low_gpu_mem_usage() -> bool:
+    """The compressor's ``low_gpu_mem_usage``; False when no compression is running (no CompressContext)."""
+    from auto_round.context.compress import CompressContext
+
+    context = CompressContext._instances.get(CompressContext)
+    return bool(getattr(context, "low_gpu_mem_usage", False))
+
+
+def _expert_replay_safe(expert: nn.Module) -> bool:
+    """Whether ``_expert_mlp`` may run under checkpoint for this expert: recomputed in backward, it must
+    give the same values as in forward.
+
+    Each projection must pass the grouped path's ``_projection_is_supported`` (a standard Linear or
+    WrapperLinear forward, no hooks beyond accelerate's alignment ones, a plain Linear inside): the same
+    reasons that path keeps a projection on its own forward make a replay unsafe (a hook would fire twice,
+    a custom forward may update state). Activation quantisation need not be row-independent here: the
+    replay sees the same rows as the forward. A projection large enough
+    for WrapperLinear's row-blocked path is excluded too: its windows follow the free accelerator memory at
+    call time, so the replay could save tensors of other shapes than the forward did.
+    """
+    from auto_round.wrapper import _ROW_BLOCKED_WEIGHT_ELEMS
+
+    names = ("gate_proj", "up_proj", "down_proj") if hasattr(expert, "gate_proj") else ("up_proj", "down_proj")
+    for name in names:
+        proj = getattr(expert, name)
+        if not _projection_is_supported(proj, row_independent_act=False):
+            return False
+        weight = getattr(getattr(proj, "orig_layer", proj), "weight", None)
+        if weight is not None and weight.numel() > _ROW_BLOCKED_WEIGHT_ELEMS:
+            return False
+    return True
+
+
+def _expert_mlp_eager(experts: nn.Module, expert: nn.Module, expert_input: torch.Tensor) -> torch.Tensor:
+    """``_expert_mlp`` with each WrapperLinear's quantisation functions uncompiled, for the checkpointed call.
+
+    Under ``enable_torch_compile`` the compiled weight / activation QDQ keeps one dynamo cache per code
+    object, shared by every wrapper; with each expert's own routed row count in it, the replay in backward
+    can select another compiled graph than its forward did and save tensors of other shapes
+    (``CheckpointError``). The eager callables (the ones the grouped path already uses for router-sized
+    tails) give forward and replay the same ops.
+    """
+    swapped = []
+    for name in ("gate_proj", "up_proj", "down_proj"):
+        proj = getattr(expert, name, None)
+        if proj is None or not getattr(proj, "enable_torch_compile", False):
+            continue
+        eager = {}
+        weight_eager = getattr(proj, "weight_quant_func_eager", None)
+        if weight_eager is not None:
+            eager["weight_quant_func"] = weight_eager
+        act = getattr(proj, "act_quant_func", None)
+        if act is not None:
+            eager["act_quant_func"] = getattr(act, "_torchdynamo_orig_callable", act)
+        swapped.append((proj, {key: proj.__dict__.get(key, getattr(proj, key)) for key in eager}))
+        for key, func in eager.items():
+            setattr(proj, key, func)
+    try:
+        return _expert_mlp(experts, expert, expert_input)
+    finally:
+        for proj, saved in swapped:
+            for key, func in saved.items():
+                setattr(proj, key, func)
+
+
 @_opaque_to_dynamo
 def linear_loop_experts_forward(
     self: nn.Module,
@@ -265,6 +365,8 @@ def linear_loop_experts_forward(
     num_tokens = hidden_states.size(0)
     num_experts = self.num_experts
 
+    recompute_in_backward = torch.is_grad_enabled() and _low_gpu_mem_usage()
+
     def _run_experts_with_routes(route_indices: torch.Tensor, route_weights: torch.Tensor) -> torch.Tensor:
         sorted_hidden_states, sorted_weights, permutation, route_plan = _prepare_moe_route_batches(
             hidden_states, route_indices, route_weights
@@ -280,25 +382,17 @@ def linear_loop_experts_forward(
 
             # Get this expert's container with its projection layers
             expert = getattr(self, str(expert_idx))
-            up_out = expert.up_proj(expert_input)  # (num_samples, intermediate_dim)
-
-            # Non-gated MLP experts (e.g. NemotronH's @use_experts_implementation(has_gate=False))
-            # expose only up_proj/down_proj: out = down_proj(act_fn(up_proj(x))). Gated experts
-            # (Mixtral/Qwen3-MoE/...) additionally own gate_proj. Mirror the grouped path
-            # (grouped_linear_experts_forward) which keys the same branch off gate_proj presence.
-            if hasattr(expert, "gate_proj"):
-                gate_out = expert.gate_proj(expert_input)  # (num_samples, intermediate_dim)
-                # Apply gating
-                if hasattr(self, "_apply_gate"):
-                    gate_up_out = torch.cat([gate_out, up_out], dim=-1)
-                    gated_out = self._apply_gate(gate_up_out)  # (num_samples, intermediate_dim)
-                else:
-                    gated_out = self.act_fn(gate_out) * up_out  # (num_samples, intermediate_dim)
+            if recompute_in_backward and _expert_replay_safe(expert):
+                # Tuning with low_gpu_mem_usage: keeping every routed expert's fake-quantised weights (fp32,
+                # weight-sized) alive until backward costs tens of GiB with hundreds of experts. Recompute
+                # each expert in backward instead: the same ops on the same inputs, the same gradients, for
+                # one more forward per expert. Without low_gpu_mem_usage the intermediates are kept (faster).
+                # Experts whose projections are not replay-safe keep them too (_expert_replay_safe).
+                expert_out = torch.utils.checkpoint.checkpoint(
+                    _expert_mlp_eager, self, expert, expert_input, use_reentrant=False
+                )
             else:
-                gated_out = self.act_fn(up_out)  # (num_samples, intermediate_dim)
-
-            # Down projection
-            expert_out = expert.down_proj(gated_out)  # (num_samples, hidden_dim)
+                expert_out = _expert_mlp(self, expert, expert_input)
             output_batches.append(expert_out.to(hidden_states.dtype))
 
         if output_batches:

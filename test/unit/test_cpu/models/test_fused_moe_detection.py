@@ -114,6 +114,7 @@ def test_families_with_a_dedicated_replacement_are_left_alone():
         "llama4",
         "deepseek_v2",
         "step3p5",
+        "tr_hash_moe",
         "kimi_vl",
         "kimi_linear",
         "kimi_k3",
@@ -125,6 +126,13 @@ def test_families_with_a_dedicated_replacement_are_left_alone():
         # These two only get a dedicated replacement on the pre-5.0 linear_loop path.
         expected |= {"qwen3_vl_moe", "gpt_oss"}
     assert set(BUILTIN_MODULES) == expected
+
+
+def test_tr_hash_rejects_forced_disk_streaming(tmp_path, monkeypatch):
+    context = _model_context_for_detection(tmp_path)
+    monkeypatch.setattr(envs, "AR_DISK_STREAM_MODEL", True)
+    with pytest.raises(ValueError, match="TR-HASH.*unset AR_DISK_STREAM_MODEL"):
+        context._should_use_meta_skeleton(_FakeConfig("tr_hash_moe"))
 
 
 def test_native_fused_checkpoint_enables_meta_skeleton_without_merge_converter(tmp_path, monkeypatch):
@@ -170,3 +178,22 @@ def test_meta_skeleton_override_precedence(
     monkeypatch.setattr(envs, "AR_DEBUG_LAYER_NUM", debug_layer_num)
 
     assert context._should_use_meta_skeleton(config) is expected
+
+
+def test_disk_stream_snapshot_includes_processor_support_files(monkeypatch, tmp_path):
+    import huggingface_hub
+    from huggingface_hub.utils import filter_repo_objects
+
+    model_context = ModelContext.__new__(ModelContext)
+    model_context.model = "test-org/fused-moe-vlm"
+    monkeypatch.setattr(envs, "AR_USE_MODELSCOPE", False)
+
+    def snapshot_download(repo_id, *, allow_patterns):
+        assert repo_id == model_context.model
+        support_files = ["processing_custom.py", "tokenizer/chat_template.jinja"]
+        assert list(filter_repo_objects(support_files, allow_patterns=allow_patterns)) == support_files
+        return str(tmp_path)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
+
+    assert model_context._resolve_local_checkpoint_dir() == str(tmp_path)
