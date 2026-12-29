@@ -41,17 +41,7 @@ STR_DEVICE_MAP = "0,1"
 DICT_DEVICE_MAP = {".*q_proj": "xpu:0", ".*k_proj": "xpu:1", ".*v_proj": 1, ".*fc1": "1"}
 DEVICE_MAPS = [
     pytest.param(STR_DEVICE_MAP, id="str"),
-    # TODO: remove this xfail once dict device_map tuning is fixed. Known library bugs:
-    # block_forward moves block inputs to the first parameter's card (compressors/utils.py),
-    # and WrapperLinear leaves the bias on the original card instead of tuning_device (wrapper.py).
-    # strict=True turns an unexpected pass into a failure, as a reminder to drop the mark.
-    pytest.param(
-        DICT_DEVICE_MAP,
-        id="dict",
-        marks=pytest.mark.xfail(
-            reason="dict device_map tuning mixes cards: block inputs and bias land on the wrong XPU", strict=True
-        ),
-    ),
+    pytest.param(DICT_DEVICE_MAP, id="dict"),
 ]
 # Plain RTN (iters=0 + disable_opt_rtn) would otherwise auto-route to model-free, hence disable_model_free.
 CALIB_DATA = [
