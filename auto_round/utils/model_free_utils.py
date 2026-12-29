@@ -36,6 +36,7 @@ import torch
 from auto_round.compressors.utils import is_mx_fp, is_nv_fp
 from auto_round.export.formats.compressed_tensors.utils import add_routed_experts_if_moe as _add_routed_experts_if_moe
 from auto_round.export.formats.compressed_tensors.utils import assign_config_group_targets
+from auto_round.export.formats.compressed_tensors.utils import compact_model_free_config as _compact_model_free_config
 from auto_round.export.formats.compressed_tensors.utils import (
     ignore_fused_experts_for_vllm as _ignore_fused_experts_for_vllm,
 )
@@ -3707,7 +3708,13 @@ def _build_quantization_config(
             qconfig["format"] = "nvfp4-pack-quantized"
             qconfig["config_groups"]["group_0"]["format"] = qconfig["format"]
         qconfig.update(_get_llm_compressor_metadata())
-        return _normalize_expert_groups(_ignore_fused_experts_for_vllm(qconfig, ignored_layers, quantized_layers))
+        return _normalize_expert_groups(
+            _compact_model_free_config(
+                _ignore_fused_experts_for_vllm(qconfig, ignored_layers, quantized_layers),
+                quantized_layers,
+                ignored_layers,
+            )
+        )
     if is_mx_fp(data_type) or (is_fp_default and _layer_config_has_mxfp(layer_config)):
         if format in ("auto_round", "auto_round:auto_gptq"):
             return _build_mxfp_autoround_quantization_config(
@@ -3731,7 +3738,13 @@ def _build_quantization_config(
             "compressed-tensors"
         ):
             qconfig = _explicit_mxfp_targets(qconfig, quantized_layers)
-        return _normalize_expert_groups(_ignore_fused_experts_for_vllm(qconfig, ignored_layers, quantized_layers))
+        return _normalize_expert_groups(
+            _compact_model_free_config(
+                _ignore_fused_experts_for_vllm(qconfig, ignored_layers, quantized_layers),
+                quantized_layers,
+                ignored_layers,
+            )
+        )
 
     # When the default is full-precision (BF16/FP16) but INT layers were
     # quantized via layer_config, derive the dominant INT scheme and use it as

@@ -16,6 +16,7 @@
 
 import json
 import os
+import re
 import tempfile
 from unittest.mock import Mock, patch
 
@@ -935,6 +936,66 @@ class TestBuildMxfpConfig:
         assert "RoutedExperts" in groups[0]["targets"]
         mxfp8_group = next(g for g in groups if g["format"] == "mxfp8-quantized")
         assert mxfp8_group["targets"] == ["Linear", *dense_layers]
+
+    @require_compressed_tensors
+    def test_build_mxfp_mixed_compacts_long_targets_and_ignore(self):
+        """Long exact layer lists are folded into short prefix-agnostic regex targets."""
+        default = {"bits": 8, "group_size": 32, "sym": True, "data_type": "mx_fp"}
+        layer_config = {"ffn.experts": {"bits": 4, "group_size": 32, "data_type": "mx_fp"}}
+        dense_layers = [f"model.layers.{i}.attn.{p}" for i in range(8) for p in ("wq_a", "wo_a")]
+        moe_layers = [f"model.layers.{i}.ffn.experts.{e}.w{p}" for i in range(8) for e in range(4) for p in (1, 2, 3)]
+        gates = [f"model.layers.{i}.ffn.gate" for i in range(8)]
+        cfg = _build_quantization_config(
+            default_scheme=default,
+            layer_config=layer_config,
+            quantized_layers=dense_layers + moe_layers,
+            ignored_layers=gates + ["lm_head"],
+            format="llm_compressor",
+        )
+        groups = cfg["config_groups"]
+        mxfp8_group = next(g for g in groups.values() if g["format"] == "mxfp8-quantized")
+        mxfp4_group = next(g for g in groups.values() if g["format"] == "mxfp4-pack-quantized")
+        assert mxfp8_group["targets"][0] == "Linear"
+        assert len(mxfp8_group["targets"]) == 2
+        assert len(mxfp4_group["targets"]) == 2
+        assert "RoutedExperts" in mxfp4_group["targets"]
+        assert "Linear" not in mxfp4_group["targets"]
+
+        def _matches(targets, name):
+            return any(t.startswith("re:") and re.match(t[3:], name) for t in targets)
+
+        assert _matches(mxfp8_group["targets"], "language_model.model.layers.0.attn.wq_a")
+        assert not _matches(mxfp8_group["targets"], "model.layers.0.ffn.experts.0.w1")
+        assert _matches(mxfp4_group["targets"], "language_model.model.layers.0.ffn.experts.1.w2")
+        assert not _matches(mxfp4_group["targets"], "model.layers.0.attn.wq_a")
+        assert len(cfg["ignore"]) == 2
+        assert any(
+            t.startswith("re:") and re.match(t[3:], "language_model.model.layers.3.ffn.gate") for t in cfg["ignore"]
+        )
+
+    @require_compressed_tensors
+    def test_build_mxfp_compaction_keeps_disambiguating_prefix(self):
+        """Regexes keep a literal prefix when dropping it would match another group's layers."""
+        default = {"bits": 8, "group_size": 32, "sym": True, "data_type": "mx_fp"}
+        layers = [f"model.layers.{i}.attn.wq_a" for i in range(8)]
+        mtp = [f"model.mtp.{i}.attn.wq_a" for i in range(4)]
+        cfg = _build_quantization_config(
+            default_scheme=default,
+            layer_config={"mtp": {"bits": 4, "group_size": 32, "data_type": "mx_fp"}},
+            quantized_layers=layers + mtp,
+            ignored_layers=["lm_head"],
+            format="llm_compressor",
+        )
+        groups = cfg["config_groups"]
+        mxfp8_targets = next(g for g in groups.values() if g["format"] == "mxfp8-quantized")["targets"]
+        mxfp4_targets = next(g for g in groups.values() if g["format"] == "mxfp4-pack-quantized")["targets"]
+        layer_regex = next(t for t in mxfp8_targets if t.startswith("re:"))
+        mtp_regex = next(t for t in mxfp4_targets if t.startswith("re:"))
+        assert re.match(layer_regex[3:], "model.layers.0.attn.wq_a")
+        assert not re.match(layer_regex[3:], "model.mtp.0.attn.wq_a")
+        assert re.match(mtp_regex[3:], "model.mtp.0.attn.wq_a")
+        assert not re.match(mtp_regex[3:], "model.layers.0.attn.wq_a")
+
 
 # ===========================================================================
 #  _expand_e8m0_block_scale
