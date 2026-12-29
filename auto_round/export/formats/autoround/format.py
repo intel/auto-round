@@ -136,7 +136,14 @@ class AutoRoundFormat(OutputFormat):
                         " may result in failure to export or import normally."
                     )
         if self.backend is None:
-            layer_config = _check_divisible_by_32(scheme, ctx.model, layer_config)
+            layer_config = _check_divisible_by_32(
+                scheme,
+                ctx.model,
+                layer_config,
+                is_mllm=getattr(ctx, "mllm", False),
+                quant_nontext_module=getattr(ctx, "quant_nontext_module", False),
+                quant_block_list=getattr(ctx, "quant_block_list", None),
+            )
         return None, scheme, layer_config, quant_block_list
 
     def _implementation(self):

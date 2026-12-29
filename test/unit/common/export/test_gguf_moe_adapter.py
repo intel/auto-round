@@ -12,12 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
+
 import gguf
 import numpy as np
 import pytest
 import torch
 from torch import nn
 
+from auto_round.algorithms.quantization.utils import register_imatrix_hooks
 from auto_round.export.formats.gguf import convert
 from auto_round.export.formats.gguf.hf_checkpoint_restorer import RestoredTensor
 from auto_round.export.formats.gguf.moe_adapter import (
@@ -27,6 +30,7 @@ from auto_round.export.formats.gguf.moe_adapter import (
     validate_moe_imatrices,
     validate_moe_source_qtypes,
 )
+from auto_round.export.formats.gguf.packing import ggml_quant
 from auto_round.modeling.fused_moe.fusion_spec import MoETensorSource
 
 
@@ -297,9 +301,55 @@ def test_validate_moe_source_qtypes_rejects_missing_or_inconsistent_values(expli
         )
 
 
-def test_validate_moe_imatrices_rejects_partial_missing():
-    modules = _expert_modules()
-    del modules[GATE_NAMES[1]].imatrix
+@pytest.mark.parametrize("qtype", [gguf.GGMLQuantizationType.Q2_K, gguf.GGMLQuantizationType.Q4_K])
+def test_pack_moe_k_quant_with_unrouted_expert(qtype):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    experts = nn.ModuleList([nn.Linear(256, 2, bias=False, device=device) for _ in GATE_NAMES])
+    for expert in experts:
+        expert.bits = 4
+    hooks = register_imatrix_hooks(SimpleNamespace(supported_types=(nn.Linear,)), experts)
+    with torch.no_grad():
+        experts[0](torch.linspace(-1, 1, 256, device=device).unsqueeze(0))
+    for hook in hooks:
+        hook.remove()
 
-    with pytest.raises(ValueError, match="block 0.*projection gate_proj.*expert 1"):
+    assert hasattr(experts[0], "imatrix")
+    assert not hasattr(experts[1], "imatrix")
+    modules = dict(zip(GATE_NAMES, experts))
+    model = nn.Module()
+    model.model = nn.Module()
+    model.model.layers = nn.ModuleList([nn.Module()])
+    model.model.layers[0].experts = nn.ModuleList([nn.Module() for _ in experts])
+    for expert, source in zip(model.model.layers[0].experts, experts):
+        expert.gate_proj = source
+    converter = SimpleNamespace(model=model, layer_config={})
+    data = torch.stack([expert.weight.detach() for expert in experts])
+    expected = np.stack(
+        [
+            ggml_quant(weight.clone(), qtype.name.lower(), imatrix=getattr(expert, "imatrix", None), device=device)
+            for expert, weight in zip(experts, data)
+        ]
+    )
+    validate_moe_imatrices(GATE_NAMES, modules.__getitem__, "block 0, projection gate_proj")
+    packed, packed_qtype = convert._pack_spec_moe_output(
+        converter,
+        data,
+        qtype,
+        GGUFMoEOutput("gate_proj", GATE_NAMES),
+        "model.layers.0.mlp.experts.gate_up_proj",
+        "blk.0.ffn_gate_exps.weight",
+        0,
+        device=device,
+    )
+
+    assert packed_qtype == qtype
+    np.testing.assert_array_equal(packed, expected)
+
+
+def test_validate_moe_imatrices_rejects_incorrect_shape_with_partial_coverage():
+    modules = _expert_modules()
+    del modules[GATE_NAMES[0]].imatrix
+    modules[GATE_NAMES[1]].imatrix = torch.ones(1, 3)
+
+    with pytest.raises(ValueError, match="expert 1: MoE source imatrix must be one-dimensional with length 3"):
         validate_moe_imatrices(GATE_NAMES, modules.__getitem__, "block 0, projection gate_proj")

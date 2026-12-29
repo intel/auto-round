@@ -1130,7 +1130,7 @@ class _ModelFreeCompressorCore:
         self._resume_parameters = self._build_resume_parameters()
         manifest = None
         try:
-            with open(self._resume_manifest_path) as f:
+            with open(self._resume_manifest_path, encoding="utf-8") as f:
                 manifest = json.load(f)
         except FileNotFoundError:
             pass
@@ -1590,15 +1590,23 @@ class _ModelFreeCompressorCore:
         self._remove_stale_quantization_config_files()
         _remove_quantization_configs(self.config)
         if self.format == "fake" and quantization_config.get("packing_format") != "auto_round:fake":
-            with open(os.path.join(self._quant_output_dir, "config.json"), "w") as f:
+            with open(
+                os.path.join(self._quant_output_dir, "config.json"),
+                "w",
+                encoding="utf-8",
+            ) as f:
                 json.dump(self.config, f, indent=2)
             return
 
         self.config["quantization_config"] = quantization_config
-        with open(os.path.join(self._quant_output_dir, "config.json"), "w") as f:
+        with open(os.path.join(self._quant_output_dir, "config.json"), "w", encoding="utf-8") as f:
             json.dump(self.config, f, indent=2)
 
-        with open(os.path.join(self._quant_output_dir, "quantization_config.json"), "w") as f:
+        with open(
+            os.path.join(self._quant_output_dir, "quantization_config.json"),
+            "w",
+            encoding="utf-8",
+        ) as f:
             json.dump(quantization_config, f, indent=2)
 
     def _quantize_additional_transformers(self) -> None:
@@ -2182,7 +2190,15 @@ class ModelFreeCompressor(_ModelFreeCompressorCore):
         # conservative when the format is not yet known). parse_scheme owns the
         # policy and the message; the scheme is still unresolved here, so pass
         # the raw inputs instead of self.default_scheme.
-        parse_scheme(self.scheme_input, dict(self.user_scheme_overrides or {}), format=format)
+        _, is_auto_scheme, final_attrs = parse_scheme(
+            self.scheme_input, dict(self.user_scheme_overrides or {}), format=format
+        )
+        if not is_auto_scheme:
+            for fmt in str(format or "").lower().replace(" ", "").split(","):
+                if fmt in ("auto_gptq", "gptqmodel"):
+                    from auto_round.export.formats.gptq.format import AutoGPTQFormat
+
+                    AutoGPTQFormat.validate_supported_config(final_attrs, output_format=fmt)
         # Early fallback gate for model-free + AutoScheme: avoid running
         # costly delta-loss selection when format is known incompatible.
         if self._precheck_auto_scheme_fallback(format):

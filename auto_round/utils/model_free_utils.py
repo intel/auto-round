@@ -206,7 +206,18 @@ def split_fused_expert_tensors(
         return dict(tensors_dict)
 
     result: dict[str, torch.Tensor] = {}
+    tr_hash = (model_type or "").lower() == "tr_hash_moe"
+    if tr_hash:
+        from auto_round.modeling.fused_moe.tr_hash_moe import TR_HASH_PROJECTIONS, tr_hash_linear_weight
+
     for tensor_name, tensor in tensors_dict.items():
+        if tr_hash and tensor.ndim == 3 and tensor.is_floating_point():
+            parent, _, name = tensor_name.rpartition(".")
+            projection = TR_HASH_PROJECTIONS.get(name)
+            if projection and parent.endswith("mlp.engine"):
+                for index in range(tensor.shape[0]):
+                    result[f"{parent}.experts.{index}.{projection}.weight"] = tr_hash_linear_weight(tensor, index)
+                continue
         if tensor.dim() not in (1, 2, 3):
             result[tensor_name] = tensor
             continue
@@ -518,7 +529,7 @@ class _PatternMatcher:
         for pattern, config in layer_config.items():
             try:
                 self._compiled_lc.append((re.compile(to_standard_regex(pattern)), None, config))
-            except re.error:
+            except (ValueError, re.error):
                 self._compiled_lc.append((None, pattern, config))
 
         self._ignore_cache: dict[str, bool] = {}
@@ -3107,7 +3118,7 @@ def _write_index_file(output_dir: str, weight_map: dict[str, str]):
             src = os.path.join(output_dir, shard_names[0])
             dst = os.path.join(output_dir, "model.safetensors")
             if os.path.exists(src):
-                os.rename(src, dst)
+                os.replace(src, dst)
             weight_map = {k: "model.safetensors" for k in weight_map}
         return
 
@@ -3189,7 +3200,9 @@ def _get_mxfp_group_scheme_and_format(
         # compressed-tensors. Reuse that preset so metadata matches tensor
         # layout when model-free does NVFP4 passthrough.
         tmp_qconfig = initialize_quantization(scheme="NVFP4", ignore=ignore)
-        return tmp_qconfig.config_groups["group_0"], "nvfp4-pack-quantized"
+        scheme = tmp_qconfig.config_groups["group_0"]
+        scheme.format = "nvfp4-pack-quantized"
+        return scheme, "nvfp4-pack-quantized"
 
     if group_data_type in _NVFP4_E5M3_FAMILY_DATA_TYPES:
         # NVFP4_E5M3(_GS) is not a compressed-tensors preset; use its dedicated builder.
@@ -3200,12 +3213,15 @@ def _get_mxfp_group_scheme_and_format(
 
         raw_scheme = nvfp4_dict["config_groups"]["group_0"]
         scheme_obj = QuantizationScheme.model_validate(raw_scheme)
+        scheme_obj.format = nvfp4_dict["format"]
         return scheme_obj, nvfp4_dict["format"]
     else:
         scheme_name = "MXFP4" if group_bits == 4 else "MXFP8"
         fmt = "mxfp4-pack-quantized" if group_bits == 4 else "mxfp8-quantized"
         tmp_qconfig = initialize_quantization(scheme=scheme_name, ignore=ignore)
-        return tmp_qconfig.config_groups["group_0"], fmt
+        scheme = tmp_qconfig.config_groups["group_0"]
+        scheme.format = fmt
+        return scheme, fmt
 
 
 def _build_mxfp_quantization_config(
@@ -3289,6 +3305,7 @@ def _build_mxfp_quantization_config(
             if is_fp_default and scheme_groups:
                 targets = _add_routed_experts_if_moe(list(quantized_layers), quantized_layers)
                 qconfig["config_groups"]["group_0"]["targets"] = targets
+            qconfig["config_groups"]["group_0"]["format"] = qconfig["format"]
             qconfig.update(_get_llm_compressor_metadata())
             return qconfig
         if is_nv_fp(actual_dt):
@@ -3303,12 +3320,13 @@ def _build_mxfp_quantization_config(
             qconfig.config_groups["group_0"].targets = targets
         qconfig = qconfig.to_dict()
         qconfig["format"] = fmt
+        qconfig["config_groups"]["group_0"]["format"] = fmt
         qconfig.update(_get_llm_compressor_metadata())
         return qconfig
 
     # Mixed precision: build one config_group per distinct (bits, data_type).
-    # Explicit groups come first and the catch-all group last, ordered by
-    # descending bit-width so that the higher-precision group gets the lower index.
+    # The configured default comes first; remaining explicit groups retain their
+    # descending bit-width order, with a different catch-all group last.
     default_key = (bits, default_data_type)
     fallback_key = None
     if default_key in scheme_groups:
@@ -3322,7 +3340,12 @@ def _build_mxfp_quantization_config(
         reverse=True,
     )
     fallback_item = (fallback_key, scheme_groups[fallback_key]) if fallback_key is not None else None
-    ordered = override_items + ([fallback_item] if fallback_item else [])
+    default_item = (default_key, scheme_groups[default_key]) if default_key in scheme_groups else None
+    ordered = (
+        ([default_item] if default_item else [])
+        + [item for item in override_items if item[0] != default_key]
+        + ([fallback_item] if fallback_item and fallback_key != default_key else [])
+    )
 
     config_groups: dict = {}
     group_formats: dict[str, str] = {}
@@ -3679,6 +3702,7 @@ def _build_quantization_config(
             qconfig = qconfig_obj.to_dict()
             qconfig["config_groups"]["group_0"]["targets"] = targets
             qconfig["format"] = "nvfp4-pack-quantized"
+            qconfig["config_groups"]["group_0"]["format"] = qconfig["format"]
         qconfig.update(_get_llm_compressor_metadata())
         return _normalize_expert_groups(_ignore_fused_experts_for_vllm(qconfig, ignored_layers, quantized_layers))
     if is_mx_fp(data_type) or (is_fp_default and _layer_config_has_mxfp(layer_config)):

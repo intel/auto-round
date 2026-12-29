@@ -39,9 +39,10 @@ namespace moe_mxfp_bdpas_detail {
 
 using namespace cute;
 
-// Slots 13/14 belong to W4A8; keep MXFP metadata and workspace independent.
-inline constexpr size_t kMetadataScratchLoc = 15;
-inline constexpr size_t kWorkspaceScratchLoc = 16;
+// Slots 13/14 belong to W4A8 and slot 15 to the dense S4 split-K4 workspace;
+// keep MXFP metadata and workspace independent.
+inline constexpr size_t kMetadataScratchLoc = 17;
+inline constexpr size_t kWorkspaceScratchLoc = 18;
 
 class UnpackMXFP4WeightToFP8Kernel;
 class TransposeActivationScaleKernel;

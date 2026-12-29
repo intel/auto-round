@@ -58,7 +58,7 @@ class TestAutoRound:
         _, quantized_model_path = autoround.quantize_and_save(output_dir=quantized_model_path, format="auto_gptq")
         quantization_config = AutoRoundConfig()
         model = AutoModelForCausalLM.from_pretrained(
-            quantized_model_path, device_map="cpu", quantization_config=quantization_config
+            quantized_model_path, device_map="auto", quantization_config=quantization_config
         )
         tokenizer = AutoTokenizer.from_pretrained(quantized_model_path)
         text = "There is a girl who likes adventure,"
@@ -93,7 +93,7 @@ class TestAutoRound:
         assert "group_size" not in extra_config[".*fc1.*"].keys()
         assert "act_bits" not in extra_config["model.decoder.layers.0.self_attn.k_proj"].keys()
         assert "group_size" not in extra_config["model.decoder.layers.0.self_attn.k_proj"].keys()
-        model = AutoModelForCausalLM.from_pretrained(quantized_model_path, device_map="cpu")
+        model = AutoModelForCausalLM.from_pretrained(quantized_model_path, device_map="auto")
         assert model.model.decoder.layers[0].self_attn.k_proj.bits == 8
         assert model.model.decoder.layers[0].self_attn.q_proj.bits == 3
         tokenizer = AutoTokenizer.from_pretrained(quantized_model_path)
@@ -118,7 +118,7 @@ class TestAutoRound:
         _, quantized_model_path = autoround.quantize_and_save(output_dir=quantized_model_path, format="auto_awq")
         quantization_config = AutoRoundConfig()
         model = AutoModelForCausalLM.from_pretrained(
-            quantized_model_path, device_map="cpu", quantization_config=quantization_config
+            quantized_model_path, device_map="auto", quantization_config=quantization_config
         )
         tokenizer = AutoTokenizer.from_pretrained(quantized_model_path)
         text = "There is a girl who likes adventure,"
@@ -164,7 +164,7 @@ class TestAutoRound:
         with open(config_file, "w", encoding="utf-8") as f:
             json.dump(config, f, indent=2, ensure_ascii=False)
 
-        model = AutoModelForCausalLM.from_pretrained(quantized_model_path, device_map="cpu")
+        model = AutoModelForCausalLM.from_pretrained(quantized_model_path, device_map="auto")
         assert model.model.decoder.layers[0].self_attn.k_proj.bits == 8
         assert model.model.decoder.layers[0].self_attn.q_proj.bits == 4
         tokenizer = AutoTokenizer.from_pretrained(quantized_model_path)
@@ -193,7 +193,7 @@ class TestAutoRound:
         model = AutoModelForCausalLM.from_pretrained(
             quantized_model_path,
             torch_dtype="auto",
-            device_map="cpu",
+            device_map="auto",
         )
         tokenizer = AutoTokenizer.from_pretrained(quantized_model_path)
 

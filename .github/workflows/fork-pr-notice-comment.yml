@@ -1,0 +1,56 @@
+name: Fork PR Notice Comment
+
+# Runs in the base repository context with a write token. It never checks out
+# or executes fork code; it only reads the PR number recorded by "Fork PR Notice".
+on:
+  workflow_run:
+    workflows: ["Fork PR Notice"]
+    types: [completed]
+
+permissions:
+  actions: read
+  pull-requests: write
+
+jobs:
+  comment:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: fork-pr-number
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+            const raw = fs.readFileSync("number", "utf8").trim();
+            if (!/^\d+$/.test(raw)) {
+              core.setFailed(`Invalid PR number: ${raw}`);
+              return;
+            }
+            const issue_number = Number(raw);
+            const { data: pr } = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: issue_number,
+            });
+            // Guard against a forged artifact: the PR must match the triggering run.
+            if (pr.head.sha !== context.payload.workflow_run.head_sha) {
+              core.setFailed("PR head SHA does not match the triggering workflow run.");
+              return;
+            }
+            const body = [
+              "CI for fork PRs must be triggered manually by a repository member after review, with:",
+              "",
+              "```text",
+              "/azp run PR-Gate-AutoRound,Unit-Test-AutoRound,Unit-Test-XPU-AutoRound,Unit-Test-CUDA-AutoRound,Unit-Test-HPU-AutoRound,Performance-Test-AutoRound,Compatibility-Test-AutoRound,Unit-Test-ARK,Night-Unit-Test-XPU-AutoRound,Night-Unit-Test-CPU-AutoRound",
+              "```",
+            ].join("\n");
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number,
+              body,
+            });

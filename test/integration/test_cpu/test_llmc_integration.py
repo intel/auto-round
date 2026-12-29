@@ -9,6 +9,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 from auto_round import AutoRound, AWQConfig
 from auto_round.calib_dataset import get_dataset
+from auto_round.experimental.qmodules.nvfp4 import NVFP4QuantLinear
 
 from ...unit.envs import multi_card
 
@@ -128,11 +129,13 @@ def test_oneshot_application(tiny_tiny_llama_model_path, recipe, tmp_path):
 
     # Check a specific layer is quantized
     targeted_linear_layer = model_loaded.model.layers[2].self_attn.q_proj
-    assert hasattr(targeted_linear_layer, "quantization_scheme")
+    # NVFP4 checkpoints are loaded with AutoRound's NVFP4QuantLinear instead of compressed-tensors modules
+    assert hasattr(targeted_linear_layer, "quantization_scheme") or isinstance(targeted_linear_layer, NVFP4QuantLinear)
 
     # Check lm-head is not quantized
     not_targeted = model_loaded.lm_head
     assert not hasattr(not_targeted, "quantization_scheme")
+    assert not isinstance(not_targeted, NVFP4QuantLinear)
 
 
 @multi_card

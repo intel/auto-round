@@ -154,6 +154,37 @@ class TestMaterializeModuleRoundTrip:
         materialize_module(block, "model.decoder.layers.0", index, device="cpu")
         assert torch.equal(block.self_attn.k_proj.weight.data, weight_before)
 
+    def test_free_preserves_wrapper_tuning_state(self):
+        from auto_round.wrapper import WrapperLinear
+
+        wrapper = WrapperLinear.__new__(WrapperLinear)
+        nn.Module.__init__(wrapper)
+        wrapper.orig_layer = nn.Linear(4, 3)
+        wrapper.register_buffer("value", torch.ones(()))
+        wrapper.register_parameter("min_scale", nn.Parameter(torch.ones(3)))
+        weight_before = wrapper.orig_layer.weight.detach().clone()
+
+        free_module(wrapper)
+
+        assert wrapper.orig_layer.weight.device.type == "meta"
+        assert wrapper.orig_layer.bias.device.type == "meta"
+        assert wrapper.value.device.type == "cpu"
+        assert wrapper.min_scale.device.type == "cpu"
+
+        class _FakeIndex:
+            weight_map = {"layer.weight": "model.safetensors"}
+
+            def has_tensor(self, name):
+                return name == "layer.weight"
+
+            def read_tensors(self, names, device="cpu"):
+                assert names == ["layer.weight"]
+                return {"layer.weight": weight_before.to(device)}
+
+        materialize_module(wrapper, "layer", _FakeIndex(), device="cpu")
+        assert torch.equal(wrapper.orig_layer.weight, weight_before)
+        assert wrapper.value.device.type == "cpu"
+
     def test_checkpoint_backed_cpu_buffer_is_overwritten(self):
         """Checkpoint data must replace a CPU buffer's constructor default."""
 
@@ -176,8 +207,40 @@ class TestMaterializeModuleRoundTrip:
                 return {"block.layer_scalar": torch.tensor([0.25])}
 
         materialize_module(module, "block", _FakeIndex(), device="cpu")
+        assert torch.allclose(module.layer_scalar, torch.tensor([0.25]))
 
-        assert torch.equal(module.layer_scalar, torch.tensor([0.25]))
+    def test_free_module_preserves_runtime_buffers_across_replay(self):
+        """Runtime buffers without a checkpoint counterpart must survive free_module
+        on CPU so a subsequent materialize_module + .to() pass does not crash."""
+
+        class _MixedModule(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.empty(4, 4, device="meta"))
+                self.register_buffer("runtime_scale", torch.tensor([1.0]))
+
+        module = _MixedModule()
+
+        class _FakeIndex:
+            def has_tensor(self, name):
+                return name == "block.weight"
+
+            def read_tensors(self, names, device="cpu"):
+                assert names == ["block.weight"]
+                return {"block.weight": torch.ones(4, 4, device=device)}
+
+        materialize_module(module, "block", _FakeIndex(), device="cpu")
+        assert module.weight.device.type == "cpu"
+        assert module.runtime_scale.device.type == "cpu"
+
+        free_module(module)
+        assert module.weight.device.type == "meta"
+        assert module.runtime_scale.device.type == "cpu"
+
+        materialize_module(module, "block", _FakeIndex(), device="cpu")
+        module.to("cpu")
+        assert torch.equal(module.weight, torch.ones(4, 4))
+        assert torch.equal(module.runtime_scale, torch.tensor([1.0]))
 
 
 class TestMaterializeModuleDtype:

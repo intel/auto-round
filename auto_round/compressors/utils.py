@@ -185,21 +185,21 @@ def block_forward(
                     input_others[param_name] = val
         positional_inputs = ()
 
-    # DDP-mirror device audit (last line of defense): every tensor kwarg must
-    # sit on the same accelerator device as the block's parameters. A stale
-    # kwarg (e.g. an entry recorded on the primary GPU while the replica
-    # lives elsewhere) silently overrides the staged first-arg inside this
-    # function and crashes cross-device inside the block forward -- serial
-    # runs with a single shared device stay unaffected. Move the stragglers
-    # onto the block's device AND name them (fail-visible).
-    try:
-        _block_dev = next(block.parameters()).device
-    except StopIteration:  # pragma: no cover - param-less blocks
-        _block_dev = device
+    # A single-device block has one safe target for stale inputs. A block
+    # explicitly split across accelerator devices does not; preserve the
+    # caller's staging and let each layer's device hook handle its inputs.
+    _accelerator_devices = {param.device for param in block.parameters() if param.device.type in ("cuda", "xpu", "hpu")}
+    if len(_accelerator_devices) > 1:
+        _block_dev = None
+    else:
+        try:
+            _block_dev = next(block.parameters()).device
+        except StopIteration:  # pragma: no cover - param-less blocks
+            _block_dev = device
 
     def _audit(value, prefix, bad):
         if torch.is_tensor(value):
-            if value.device.type in ("cuda", "xpu", "hpu") and value.device != _block_dev:
+            if _block_dev is not None and value.device.type in ("cuda", "xpu", "hpu") and value.device != _block_dev:
                 bad.append(f"{prefix}:{value.device}")
         elif isinstance(value, (list, tuple)):
             for _i, _v in enumerate(value):
@@ -214,7 +214,7 @@ def block_forward(
         # also migrate host tensors nested in lists/dicts onto the accelerator
         # (semantic change + VRAM), which the audit never flagged.
         if torch.is_tensor(value):
-            if value.device.type in ("cuda", "xpu", "hpu") and value.device != _block_dev:
+            if _block_dev is not None and value.device.type in ("cuda", "xpu", "hpu") and value.device != _block_dev:
                 return value.to(_block_dev)
             return value
         if isinstance(value, list):
@@ -237,7 +237,11 @@ def block_forward(
             " ..." if len(_bad) > 8 else "",
         )
         for _k in list(input_others.keys()):
-            if torch.is_tensor(input_others[_k]) and input_others[_k].device.type in ("cuda", "xpu", "hpu"):
+            if (
+                _block_dev is not None
+                and torch.is_tensor(input_others[_k])
+                and input_others[_k].device.type in ("cuda", "xpu", "hpu")
+            ):
                 if input_others[_k].device != _block_dev:
                     input_others[_k] = input_others[_k].to(_block_dev)
             elif isinstance(input_others[_k], (list, tuple, dict)):
@@ -593,6 +597,7 @@ def set_layer_config(
     quant_lm_head: bool = False,
     enable_gguf_official_mixed: bool = True,
     is_mllm: bool = False,
+    quant_nontext_module: bool = False,
     fill_default_value=True,
 ) -> tuple[dict, bool, dict]:
     """Compatibility adapter for the pure layer-config resolver and explicit apply phase."""
@@ -631,6 +636,7 @@ def set_layer_config(
         quant_lm_head=quant_lm_head,
         enable_gguf_official_mixed=enable_gguf_official_mixed,
         is_mllm=is_mllm,
+        quant_nontext_module=quant_nontext_module,
         fill_default_value=fill_default_value,
     )
     regex_config = extract_regex_config(
@@ -640,7 +646,10 @@ def set_layer_config(
         scale_dtype=default_scale_dtype,
         supported_types=supported_types,
         inner_supported_types=inner_supported_types,
+        quant_block_list=quant_block_list,
         ignore_layers=ignore_layers,
+        is_mllm=is_mllm,
+        quant_nontext_module=quant_nontext_module,
         fill_default_value=fill_default_value,
     )
     has_outside = has_quantized_layer_outside_blocks(resolved)
@@ -782,8 +791,15 @@ class IndexSampler:
         return batch
 
 
-def _get_quantized_layer_names_outside_blocks(model, layer_config, supported_types, quant_block_list) -> list:
+def _get_quantized_layer_names_outside_blocks(
+    model, layer_config, supported_types, quant_block_list, quant_nontext_module=False, is_mllm=True
+) -> list:
     """Gets the names of quantized layers outside blocks in the model.
+
+    When ``is_mllm`` is True and ``quant_nontext_module`` is False, layers
+    belonging to non-text multimodal components (vision/audio towers,
+    multimodal projectors, etc.) are excluded so they are never quantized via
+    the outside-block RTN path.
 
     Returns:
         list: List of layer names outside blocks.
@@ -791,11 +807,16 @@ def _get_quantized_layer_names_outside_blocks(model, layer_config, supported_typ
     if layer_config is None or len(layer_config) == 0:
         return []
 
+    from auto_round.utils.common import is_nontext_module_name
+
     layer_names = []
     all_layers_in_block = get_layer_names_in_block(model, supported_types, quant_block_list)
+    skip_nontext = is_mllm and not quant_nontext_module
 
     for key in layer_config.keys():
         if key in all_layers_in_block:
+            continue
+        if skip_nontext and is_nontext_module_name(key):
             continue
         layer = get_module(model, key)
         if layer is None:
@@ -814,7 +835,7 @@ def _get_diffusion_save_folder_name(format) -> str:
     only one format, it returns the original output directory directly.
 
     Args:
-        format_str (str): The format identifier (e.g., 'gguf:q2_k_s').
+        format (str): The format identifier (e.g., 'gguf:q2_k_s').
 
     Returns:
         str: The path to the folder where results should be saved.
@@ -849,7 +870,7 @@ def _get_save_folder_name(format, *args, **kwargs) -> str:
     only one format, it returns the original output directory directly.
 
     Args:
-        format_str (str): The format identifier (e.g., 'gguf:q2_k_s').
+        format (str): The format identifier (e.g., 'gguf:q2_k_s').
 
     Returns:
         str: The path to the folder where results should be saved.

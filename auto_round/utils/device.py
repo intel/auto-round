@@ -584,6 +584,32 @@ def _maybe_trim_malloc() -> None:
         pass
 
 
+def _proc_descendants(pid: int):
+    """Descendants of ``pid`` via Linux ``/proc/<pid>/task/<tid>/children``; None when unsupported."""
+    if not os.path.exists(f"/proc/{pid}/task/{pid}/children"):
+        return None
+    out, stack = [], [pid]
+    while stack:
+        cur = stack.pop()
+        try:
+            tids = os.listdir(f"/proc/{cur}/task")
+        except OSError:
+            continue
+        for tid in tids:
+            try:
+                with open(f"/proc/{cur}/task/{tid}/children") as f:
+                    kids = [int(k) for k in f.read().split()]
+            except (OSError, ValueError):
+                continue
+            for k in kids:
+                try:
+                    out.append(psutil.Process(k))
+                except psutil.Error:
+                    continue
+                stack.append(k)
+    return out
+
+
 def clear_memory_if_reached_threshold(threshold=0.85, device_list=None):
     """Check all available devices and clear memory if any device is using close to the threshold.
 
@@ -1656,7 +1682,11 @@ class MemoryMonitor:
         """Return the combined RSS of this process and all live descendants in GB."""
         process = psutil.Process()
         rss = process.memory_info().rss
-        for child in process.children(recursive=True):
+        children = _proc_descendants(process.pid)
+        if children is None:
+            # psutil walks every process on the host to build the ppid map (~50ms on busy nodes)
+            children = process.children(recursive=True)
+        for child in children:
             try:
                 rss += child.memory_info().rss
             except (psutil.NoSuchProcess, psutil.AccessDenied):
