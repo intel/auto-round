@@ -1037,6 +1037,23 @@ def diffusion_load_model(
         pipe, model = load_next_step_diffusion(pretrained_model_name_or_path, device_str, trust_remote_code)
         return pipe, pipe.model
 
+    pipelines = LazyImport("diffusers.pipelines")
+    if isinstance(pretrained_model_name_or_path, str):
+        # A Hub repo ID is not a local directory. Let Diffusers fetch every
+        # required pipeline file; is_diffusion_model() may have cached only
+        # model_index.json, which is not enough for from_pretrained().
+        if (
+            pretrained_model_name_or_path
+            and not os.path.isdir(pretrained_model_name_or_path)
+            and not os.path.isabs(pretrained_model_name_or_path)
+            and not pretrained_model_name_or_path.startswith(("./", "../"))
+        ):
+            pretrained_model_name_or_path = str(
+                pipelines.pipeline_utils.DiffusionPipeline.download(
+                    pretrained_model_name_or_path, trust_remote_code=trust_remote_code
+                )
+            )
+
     # A special case for Cosmos3: model_index.json _class_name may not match
     # diffusers, and the safety checker requires cosmos_guardrail which may not be installed.
     _model_index = None
@@ -1051,7 +1068,6 @@ def diffusion_load_model(
 
         return load_cosmos3_diffusion(pretrained_model_name_or_path, device_str)
 
-    pipelines = LazyImport("diffusers.pipelines")
     modular_pipeline_cls = _get_modular_pipeline_class()
     if isinstance(pretrained_model_name_or_path, str):
         model_index = os.path.join(pretrained_model_name_or_path, "model_index.json")
@@ -1506,7 +1522,14 @@ def is_diffusion_model(model_or_path: str | object, trust_remote_code: bool = Fa
             # A special case for NextStep
             if model_type == "nextstep":
                 return True
-        except Exception:
+        except Exception as exc:
+            if os.path.isdir(model_or_path):
+                if _find_pipeline_index_file(model_or_path) is not None:
+                    return True
+                config_path = os.path.join(model_or_path, "config.json")
+                if not os.path.exists(config_path):
+                    raise FileNotFoundError(f"Model config file not found: {config_path}") from exc
+                raise ValueError(f"Failed to load model config {config_path}: {exc}") from exc
             logger.warning(
                 f"Failed to load config for {model_or_path}, trying to check model_index.json for diffusion pipeline."
             )
