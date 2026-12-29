@@ -29,8 +29,12 @@ SCHEMES = [("MXFP4", 4.5), ("MXFP8", 8.5), ("NVFP4", 4.75), ("NVFP4_E5M3", 4.75)
 @multi_xpu
 @pytest.mark.parametrize("device_map", ["auto", "0,1", {".*up_proj": 0, ".*down_proj": 1}], ids=["auto", "str", "dict"])
 @pytest.mark.parametrize("option, target_bits", SCHEMES)
-def test_auto_scheme_multi_xpu(option, target_bits, device_map, tiny_qwen_model_path):
-    scheme = AutoScheme(avg_bits=target_bits, options=(option, "BF16"))
+def test_auto_scheme_multi_xpu(option, target_bits, device_map, tiny_qwen_model_path, tmp_path, monkeypatch):
+    # A per-scheme score cache hit would skip scoring entirely, so isolate it per test.
+    monkeypatch.setenv("AR_AUTO_SCHEME_CACHE", str(tmp_path / "auto_scheme_cache"))
+    # low_gpu_mem_usage=True (default) consolidates scoring onto the major device; disable it to
+    # dispatch the model across the cards in device_map.
+    scheme = AutoScheme(avg_bits=target_bits, options=(option, "BF16"), low_gpu_mem_usage=False)
     ar = AutoRound(
         model=tiny_qwen_model_path,
         scheme=scheme,
