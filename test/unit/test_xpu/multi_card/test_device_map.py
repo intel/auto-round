@@ -51,8 +51,18 @@ CALIB_DATA = [
 FORMATS = ["auto_round", "llm_compressor"]
 # Static attention (FP8 KV cache / SDPA) and llm_compressor export only run the MX schemes.
 MX_SCHEMES = {"MXFP4", "MXFP8"}
+# With P2P disabled (ForceZeDeviceCanAccessPerReturnValue=0 in CI), torch.ldexp used by E5M3 runs on the
+# current XPU instead of the tensor's device, returning wrong values or hanging on the second card.
+E5M3_SKIP = pytest.mark.skip(reason="torch.ldexp on XPU ignores tensor device without P2P; hangs on multi-card")
 CASES = [
-    pytest.param(scheme, kv, attn, fmt, id=f"{scheme}-{case.id}-{fmt}")
+    pytest.param(
+        scheme,
+        kv,
+        attn,
+        fmt,
+        id=f"{scheme}-{case.id}-{fmt}",
+        marks=E5M3_SKIP if scheme == "NVFP4_E5M3" else (),
+    )
     for scheme in SCHEMES
     for case in ATTN_CASES
     for kv, attn in [case.values]
