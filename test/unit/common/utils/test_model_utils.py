@@ -273,6 +273,12 @@ class TestGetExpertLinearNames:
 
         assert get_expert_linear_names(type(name, (torch.nn.Module,), {})()) == ["gate_proj", "down_proj", "up_proj"]
 
+    @pytest.mark.parametrize("name", ["SequentialGPTOSSMoE", "GptOssMLP"])
+    def test_gptoss_expert_linear_names(self, name):
+        from auto_round.utils.model import get_expert_linear_names
+
+        assert get_expert_linear_names(type(name, (torch.nn.Module,), {})()) == ["gate_proj", "down_proj", "up_proj"]
+
     def test_mixtral_moe_expert_linear_names(self):
         """Test get_expert_linear_names with Mixtral MoE module."""
         from auto_round.utils.model import get_expert_linear_names
@@ -324,6 +330,12 @@ class TestGetExpertInputProjNames:
 
     @pytest.mark.parametrize("name", ["Qwen3_5MoeSparseMoeBlock", "LinearQwen3_5MoeSparseMoeBlock"])
     def test_qwen35_input_proj_names(self, name):
+        from auto_round.utils.model import get_expert_input_proj_names
+
+        assert get_expert_input_proj_names(type(name, (torch.nn.Module,), {})()) == ["gate_proj", "up_proj"]
+
+    @pytest.mark.parametrize("name", ["SequentialGPTOSSMoE", "GptOssMLP"])
+    def test_gptoss_input_proj_names(self, name):
         from auto_round.utils.model import get_expert_input_proj_names
 
         assert get_expert_input_proj_names(type(name, (torch.nn.Module,), {})()) == ["gate_proj", "up_proj"]
@@ -1237,6 +1249,26 @@ class TestUnsupportedMetaDevice:
         result = unsupported_meta_device(model)
         assert result is False
 
+    def test_model_without_parameters(self):
+        """Test unsupported_meta_device returns False for a model with no parameters.
+
+        Immediate saving replaces every quantized Linear with its packed form, which holds only buffers; a model whose
+        only parameters were those Linears has none left when the export checks it.
+        """
+        import torch.nn as nn
+
+        from auto_round.utils.model import unsupported_meta_device
+
+        class Packed(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("qweight", torch.zeros(4, 10, dtype=torch.int32))
+                self.register_buffer("scales", torch.ones(1, 10, dtype=torch.float16))
+
+        model = nn.Sequential(Packed(), Packed())
+        assert next(model.parameters(), None) is None
+        assert unsupported_meta_device(model) is False
+
 
 class TestToDevice:
     """Test to_device function."""
@@ -1368,7 +1400,7 @@ class TestIsDiffusionModel:
         with tempfile.TemporaryDirectory() as tmpdir:
             config_path = os.path.join(tmpdir, "config.json")
             with open(config_path, "w") as f:
-                json.dump({"model_type": "diffusers"}, f)
+                json.dump({"model_type": "opt"}, f)
 
             result = is_diffusion_model(tmpdir)
             assert result is False

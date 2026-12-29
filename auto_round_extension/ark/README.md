@@ -46,12 +46,21 @@ Low-bit weight-only linear for LLM inference. Both CPU and XPU are supported.
 
 **Dense W4A16 on XPU (SYCL TLA)**
 
-K64 split-K4 for `M=1` is **enabled by default**. A call takes the split-K4 route when all of these hold: `N <= 65536` and `N % 128 == 0`, `K` splits into four whole groups (`K % (4*max(64, blocksize)) == 0`), and the packed weight exceeds 8 MiB (`K*N > 16 MiB` of INT4 elements). Set `ARK_WOQ_S4_DPAS_SPLIT_K4_M1=0` to explicitly fall back to GEMV.
+K64 split-K4 for `M=1` is **enabled by default**. A call takes the split-K4 route when all of these hold: `N <= 65536` and `N % 128 == 0`, `K` splits into four equal slices aligned to group boundaries (`K % (4*max(64, blocksize)) == 0`), and the packed weight exceeds 8 MiB (`K*N > 16 * 1024 * 1024` INT4 elements). Set `ARK_WOQ_S4_DPAS_SPLIT_K4_M1=0` to explicitly fall back to GEMV.
 
-The route also requires symmetric INT4 weights, FP16 kernel I/O, group-major FP16 scales with group size 32, 64, or 128, and an in-order queue outside graph recording. It reuses 1 MiB of FP32 scratch per queue (`4 x 65536` floats), adds optional bias once after summing the four FP32 partials, and then converts to FP16. Split-K changes the accumulation order, so results need not match unsplit DPAS bitwise.
+The split-K4 route supports power-of-two group sizes from `32` through `4096`, the same range as the `M>1` dense S4 DPAS route. It also requires symmetric INT4 weights, FP16 kernel I/O, group-major FP16 scales, and an in-order queue. In eager execution, `M=1` requests 1 MiB of FP32 scratch (`4 x 65536` floats) from the same per-queue buffer as the multi-row route. The buffer grows on demand to accommodate larger requests. During PyTorch XPU graph capture, both routes instead allocate `4 * M * N` FP32 values from the capture pool, independently of eager scratch and without scratch warmup. The route adds optional bias once after summing the four FP32 partials, and then converts to FP16. Split-K changes the accumulation order, so results need not match unsplit DPAS bitwise.
 
-Outside the rule (the 8 Mi amortization floor, off-tile `N`, a `K` that does not split into four whole groups, asymmetric weights, non-FP16 I/O, an out-of-order or recording queue) single-row calls retain GEMV. Dispatch for `M>1`, packed weights, and dtype conversion are unchanged. The selector checks the kernel dtype, so BF16 inputs already converted to FP16 can also select split-K4. The 8 Mi floor exists because below it the 4-kernel + 1 MiB scratch cost is not amortized and split-K4 measured slower than GEMV.
+Single-row calls that do not meet these requirements fall back to GEMV. Dtype conversion is unchanged. The split-K4 selector checks the kernel dtype, so BF16 inputs already converted to FP16 can also select split-K4. The 8 MiB packed-weight threshold keeps small calls on GEMV, where kernel launch and scratch overhead can outweigh the split-K4 benefit.
 
+For eligible weights with group sizes `256` through `4096`, ARK now appends a group-major scale section to the XPU packed blob without moving existing fields. This enables `M=1` split-K4 for calls that pass the other guards and lets `M>1` unsplit DPAS use group-major scales. Older ARK runtimes ignore the new tail; newer ones fall back to GEMV or the original scale layout when it is absent. Repack saved ARK blobs to enable the new paths.
+
+**Dense W4A16 on XPU (SYCL TLA), `M=2..128`**
+
+The default policy does not depend on device architecture. For eligible calls with `256 <= N <= 3072`, use K64 split-K4 at `M=2..32` and K32 split-K4 at `M=33..128`.
+
+Calls that do not qualify for split-K4 keep the existing unsplit route if dense DPAS is supported.
+
+Split-K4 retains the requirements above except for `N` alignment: 128 for `M<=32`, 256 for `M>32`. `M=32` with a single group falls back to unsplit DPAS. Scratch uses `4 * M * N` FP32 values (16 bytes per output element).
 
 ### Supported Data Types
 

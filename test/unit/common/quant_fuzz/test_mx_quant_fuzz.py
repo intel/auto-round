@@ -203,11 +203,6 @@ def test_mx_opt_rtn_never_worse_than_floor_rtn(x, key, group_size):
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="fuzz-found: quant_mx_rceil takes ceil_ste(log2(amax / max_norm)); for mx_bf16 the ratio underflows fp32 "
-    "to 0 when 0 < amax < ~4.7e-7, log2 yields -inf and ceil_ste(-inf) is NaN, so the whole group becomes NaN",
-)
 @pytest.mark.parametrize("key", ["mx_bf16", "mx_bfloat16"])
 def test_mx_rceil_tiny_group_stays_finite(key):
     x = torch.tensor([[1.5e-7, -1e-8, 0.0, 3e-9]], device=FUZZ_DEVICE)
@@ -215,24 +210,10 @@ def test_mx_rceil_tiny_group_stays_finite(key):
     assert torch.isfinite(qdq).all()
 
 
-# ``quant_mx_opt_rtn`` / ``quant_mx_rceil`` resolve the element format with
-# ``data_type if data_type in MXFP_FORMAT_CACHE else "mx_fp" + str(bits)``, but the
-# wrapper passes the *registry key* (e.g. "opt_rtn_mx_int4", "mx_int8_rceil"), so every
-# format whose name is not ``mx_fp<bits>``-equivalent silently falls back to another one.
-_MISROUTED = {"mx_int8", "mx_int4", "mx_int2", "mx_fp8e5m2", "mx_fp6e3m2", "mx_bfloat16", "mx_bf16"}
-_MISROUTE_REASON = (
-    "fuzz-found: registry key {key!r} is not in MXFP_FORMAT_CACHE, so the kernel falls back to "
-    "'mx_fp{bits}' and quantizes onto the wrong element grid"
-)
-
-
 def _registry_routing_cases():
     for base in MX_KEYS:
         for key in (f"opt_rtn_{base}", f"{base}_rceil"):
-            marks = ()
-            if base in _MISROUTED:
-                marks = pytest.mark.xfail(strict=True, reason=_MISROUTE_REASON.format(key=key, bits=_bits_of(base)))
-            yield pytest.param(key, base, id=key, marks=marks)
+            yield pytest.param(key, base, id=key)
 
 
 @pytest.mark.parametrize("key, base", list(_registry_routing_cases()))
@@ -245,11 +226,6 @@ def test_mx_registry_key_uses_its_own_element_format(key, base):
     assert torch.equal(got, want)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="fuzz-found: the MXINT4 scheme with iters=0 resolves to 'opt_rtn_mx_int4', which falls back to "
-    "the mx_fp4 element grid {0, .5, 1, 1.5, 2, 3, 4, 6} instead of the int4 grid",
-)
 def test_mxint4_scheme_opt_rtn_stays_on_int4_grid():
     func, resolved = get_quant_func("mx_int", 4, True, disable_opt_rtn=False, group_size=32, iters=0)
     x = make_tensor((4, 64), torch.float32, "normal", seed=0, magnitude=1.0, device=FUZZ_DEVICE)

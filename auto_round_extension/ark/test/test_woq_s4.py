@@ -2,6 +2,8 @@
 # # SPDX-License-Identifier: Apache-2.0
 
 import importlib
+import os
+import subprocess
 import sys
 import time
 import unittest
@@ -204,8 +206,8 @@ def _repeat_nt_weight(weight, batch):
 
 
 def _guarded_output(m, n, dtype=DTYPE, device=DEVICE):
-    guard_rows = _dense_s4_dpas_tile_m(m) - m + 1
-    storage = torch.full((m + guard_rows, n), OUTPUT_GUARD_VALUE, dtype=dtype, device=device)
+    padded_rows = _dense_s4_dpas_tile_m(m) if m <= 128 else m
+    storage = torch.full((padded_rows + 1, n), OUTPUT_GUARD_VALUE, dtype=dtype, device=device)
     return storage[:m], storage[m:]
 
 
@@ -233,9 +235,10 @@ def _ark_woqgemm_with_output_guard(activation, packw, bias, n, k, blocksize):
 
 
 def _assert_ark_woqgemm_matches_reference_with_output_bounds(m, n=ACCURACY_N, k=ACCURACY_K, blocksize=BLOCKSIZE):
-    activation, packw, bias, ref_c = _ark_case(m, n=n, k=k, blocksize=blocksize)
+    activation, packw, bias, ref_c = _ark_case(m, n=n, k=k, blocksize=blocksize, with_bias=m != 1)
     actual = _ark_woqgemm_with_output_guard(activation, packw, bias, n, k, blocksize)
-    assert torch.allclose(actual, ref_c, rtol=0.1, atol=2.0)
+    rtol, atol = (0.01, 0.01) if m == 1 else (0.1, 2.0)
+    torch.testing.assert_close(actual, ref_c, rtol=rtol, atol=atol)
 
 
 def _memory_bytes(m, n=N, k=K, blocksize=BLOCKSIZE, dtype=DTYPE):
@@ -363,13 +366,160 @@ def test_dense_s4_dpas_non_tile_aligned_m_accuracy_and_output_bounds():
         _assert_ark_woqgemm_matches_reference_with_output_bounds(m)
 
 
-@pytest.mark.parametrize("group_size", [32, 64, 128])
+def test_dense_s4_dpas_default_launches():
+    if not hasattr(torch, "xpu") or not torch.xpu.is_available():
+        raise unittest.SkipTest("No XPU Device")
+
+    device = torch.xpu.current_device()
+    cases = [
+        (1, 3968, 4096, None),
+        (1, 4096, 4096, None),
+        (1, 4224, 4096, "m_4_n128_k64_split4"),
+        (1, 4160, 4096, None),
+        (1, 8192, 4224, None),
+        (2, 2048, 12288, "m_4_n128_k64_split4"),
+        (8, 2048, 12288, "m_8_n128_k64_split4"),
+        (16, 2048, 12288, "m_16_n128_k64_split4"),
+        (32, 3072, 5632, "m_32_n128_k64_split4"),
+        (33, 3072, 5632, "m_64_n256_k32_split4"),
+        (64, 256, 67584, "m_64_n256_k32_split4"),
+        (65, 2048, 12288, "m_128_n256_k32_split4"),
+        (128, 2048, 12288, "m_128_n256_k32_split4"),
+        (129, 2048, 12288, None),
+        (64, 3328, 5632, "m_64_n256"),
+    ]
+    shapes = [(m, n, k) for m, n, k, _ in cases]
+    script = (
+        "import torch\n"
+        "from test_woq_s4 import _assert_ark_woqgemm_matches_reference_with_output_bounds\n"
+        f"torch.xpu.set_device({device})\n"
+        f"for m, n, k in {shapes!r}:\n"
+        "    _assert_ark_woqgemm_matches_reference_with_output_bounds(m, n=n, k=k, blocksize=128)\n"
+    )
+    env = dict(os.environ, ARK_VERBOSE="1")
+    env.pop(M1_SPLIT4_SWITCH, None)
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parent,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    prefix = "[ARK_WOQ_S4_DPAS] launch:dpas_w4a16_dense_policy_"
+    launches = [line for line in result.stdout.splitlines() if line.startswith(prefix)]
+    expected = [
+        f"{prefix}{route} m={m} n={n} k={k} blocksize=128 scale_layout=group_n"
+        for m, n, k, route in cases
+        if route is not None
+    ]
+    assert launches == expected
+
+
+def _check_dense_s4_split4_graph_replay(device):
+    torch.xpu.set_device(device)
+    n, k, blocksize = 2048, 12288, 128
+    rows = (1, 8, 65)
+    activation, packw, bias, reference = _ark_case(128, n=n, k=k, blocksize=blocksize)
+    graph_input = activation[: rows[-1]].clone()
+    capture_stream = torch.xpu.Stream()
+    graph = torch.xpu.XPUGraph()
+
+    def woq(input_tensor):
+        return ark.woqgemm(input_tensor, packw, bias, n, k, blocksize, COMPUTE_TYPE, WEIGHT_TYPE, SCALE_TYPE, ASYM)
+
+    capture_stream.wait_stream(torch.xpu.current_stream())
+    with torch.xpu.stream(capture_stream):
+        woq(activation[:1])
+    with torch.xpu.graph(graph, stream=capture_stream):
+        outputs = [woq(graph_input[:m]) for m in rows]
+
+    capture_stream.synchronize()
+    graph.replay()
+    _sync_xpu()
+    for m, output in zip(rows, outputs):
+        torch.testing.assert_close(output.cpu(), reference[:m], rtol=0.01, atol=0.02)
+
+    with torch.xpu.stream(capture_stream):
+        eager_output = woq(activation)
+    capture_stream.synchronize()
+    torch.testing.assert_close(eager_output.cpu(), reference, rtol=0.01, atol=0.02)
+    torch.xpu.empty_cache()
+
+    graph_input.neg_()
+    graph.replay()
+    _sync_xpu()
+    negated_reference = 2 * bias.cpu() - reference
+    for m, output in zip(rows, outputs):
+        torch.testing.assert_close(output.cpu(), negated_reference[:m], rtol=0.01, atol=0.02)
+
+
+def test_dense_s4_dpas_split4_graph_capture():
+    if not hasattr(torch, "xpu") or not torch.xpu.is_available() or not hasattr(torch.xpu, "XPUGraph"):
+        pytest.skip("Requires XPU with XPUGraph support")
+
+    env = dict(os.environ, ARK_VERBOSE="1")
+    env.pop(M1_SPLIT4_SWITCH, None)
+    device = torch.xpu.current_device()
+    script = (
+        "from test_woq_s4 import _check_dense_s4_split4_graph_replay; " f"_check_dense_s4_split4_graph_replay({device})"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parent,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    prefix = "[ARK_WOQ_S4_DPAS] launch:dpas_w4a16_dense_policy_"
+    launches = [line for line in result.stdout.splitlines() if line.startswith(prefix)]
+    expected = [
+        (1, "m_4_n128_k64_split4"),
+        (1, "m_4_n128_k64_split4"),
+        (8, "m_8_n128_k64_split4"),
+        (65, "m_128_n256_k32_split4"),
+        (128, "m_128_n256_k32_split4"),
+    ]
+    assert launches == [
+        f"{prefix}{route} m={m} n=2048 k=12288 blocksize=128 scale_layout=group_n" for m, route in expected
+    ]
+
+
+def test_dense_s4_dpas_split4_scratch_growth(monkeypatch):
+    if not hasattr(torch, "xpu") or not torch.xpu.is_available():
+        raise unittest.SkipTest("No XPU Device")
+
+    monkeypatch.delenv(M1_SPLIT4_SWITCH, raising=False)
+    out_features, in_features, group_size = 2048, 12288, 128
+    stream = torch.xpu.Stream()
+    with torch.xpu.stream(stream):
+        activation, packw, bias, reference = _ark_case(65, n=out_features, k=in_features, blocksize=group_size)
+        options = (out_features, in_features, group_size, COMPUTE_TYPE, WEIGHT_TYPE, SCALE_TYPE, ASYM)
+        row_counts = (1, 64, 65)
+        outputs = [ark.woqgemm(activation[:rows], packw, bias, *options) for rows in row_counts]
+
+    stream.synchronize()
+    for rows, actual in zip(row_counts, outputs):
+        torch.testing.assert_close(actual.cpu(), reference[:rows], rtol=0.1, atol=2.0)
+
+
+@pytest.mark.parametrize("group_size", [32, 64, 128, 256, 512, 1024, 2048, 4096])
 def test_dense_s4_dpas_split4_group_scales_and_bias(monkeypatch, group_size):
     if not hasattr(torch, "xpu") or not torch.xpu.is_available():
         raise unittest.SkipTest("No XPU Device")
 
     monkeypatch.setenv(M1_SPLIT4_SWITCH, "1")
-    inner, columns = 4096, 8192
+    # inner scales with group_size so each K-slice (inner//4) covers a whole
+    # number of scale groups AND stays strictly larger than group_size: at
+    # inner = 8*group_size, slice_k = 2*group_size, so the five probe indices
+    # (0, group_size, slice_k, 2*slice_k, 3*slice_k) never collide. inner=4096
+    # is kept for group_size <= 512 (slice_k=1024 already >> group_size).
+    inner, columns = max(4096, 8 * group_size), 8192
     slice_k = inner // 4
     indices = [0, group_size, slice_k, 2 * slice_k, 3 * slice_k]
     weights = torch.zeros(inner, columns, dtype=torch.int8)

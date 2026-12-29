@@ -145,7 +145,12 @@ def validate_weight_map(
             f"got {type(weight_map).__name__}"
         )
     validated: dict[str, str] = {}
+    # The check depends only on the shard name, and large checkpoints map ~100k
+    # tensors onto a few hundred shards, so check each distinct name once.
+    checked: set[str] = set()
     for tensor_name, shard_name in weight_map.items():
-        resolve_within_directory(base_dir, shard_name, origin=f"{label}[{tensor_name}]")
+        if not (isinstance(shard_name, str) and shard_name in checked):
+            resolve_within_directory(base_dir, shard_name, origin=f"{label}[{tensor_name}]")
+            checked.add(shard_name)
         validated[tensor_name] = shard_name
     return validated

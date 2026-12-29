@@ -133,7 +133,7 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 if(ARK_XPU AND ARK_SYCL_TLA)
   # Fetch sycl-tla headers (header-only, don't build)
   set(SYCL_TLA_GIT_REPOSITORY "https://github.com/intel/sycl-tla.git" CACHE STRING "sycl-tla git repository")
-  set(SYCL_TLA_GIT_TAG "8da17e5b6604e9a1d6e671dd2d2ac7bf1dd4950b" CACHE STRING "sycl-tla git tag/commit")
+  set(SYCL_TLA_GIT_TAG "a272068a5561e9937e3ff425fd58f73aa9ecaec9" CACHE STRING "sycl-tla git tag/commit")
 
   FetchContent_Declare(
     sycl_tla

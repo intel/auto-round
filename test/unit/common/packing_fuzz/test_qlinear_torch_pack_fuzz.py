@@ -26,7 +26,7 @@ from test.fuzz_helpers import FUZZ_DEVICE, assert_where, scaled_settings
 import pytest
 import torch
 import torch.nn as nn
-from hypothesis import assume, given, note
+from hypothesis import given, note
 from hypothesis import strategies as st
 
 from auto_round.utils.bit_packing import pack_bitstream, pack_scalar_zero, requires_generic_bit_packing
@@ -36,21 +36,6 @@ from auto_round_extension.torch.qlinear_torch_zp import QuantLinear as TorchZpQu
 VARIANTS = {"torch": TorchQuantLinear, "torch_zp": TorchZpQuantLinear}
 ALL_BITS = (2, 3, 4, 5, 6, 7, 8)
 GENERIC_BITS = tuple(b for b in ALL_BITS if requires_generic_bit_packing(b))
-
-_GENERIC_NO_CLAMP_REASON = (
-    "fuzz-found: GenericBitPackingMixin.pack_generic_bits (5/6/7-bit) does not clamp round(W/s + zp) "
-    "into [0, maxq] like pack_248_bits/pack_3bits do; pack_bitstream then masks out-of-range levels, "
-    "so maxq + 1 decodes as 0 and -1 as maxq"
-)
-_GENERIC_ZP_ZERO_REASON = (
-    "fuzz-found: qlinear_torch_zp packs 5/6/7-bit zero points as zp - 1 without the clamp used by the "
-    "2/3/4/8-bit paths, so zp == 0 wraps to maxq and decodes as maxq + 1 instead of 1"
-)
-_G_IDX_FORWARD_REASON = (
-    "fuzz-found: QuantLinear.forward with g_idx (as built by auto_gptq pack_layer) slices scales/weight "
-    "columns, i.e. the output-feature axis, by the input size, so any layer with out_features > "
-    "in_features fails to reshape its output"
-)
 
 
 @dataclass
@@ -161,12 +146,9 @@ def _assert_forward_dequantizes_exactly(variant: str, case: PackCase, qlinear) -
 @scaled_settings(0.5)
 def test_quantlinear_pack_matches_bitstream_and_forward_dequantizes(variant, bits, data):
     generic = requires_generic_bit_packing(bits)
-    # The generic path is exact only for in-range levels and zp >= 1 (see the xfail tests below).
+    # Boundary behavior is covered separately; keep this property focused on bit-layout equivalence.
     noise = _within_half_step if generic else data.draw(st.sampled_from((_within_half_step, _up_to_two_steps)))
     case = data.draw(pack_cases(bits, noise, min_zp=1 if generic and variant == "torch_zp" else 0), label="case")
-    out_features, in_features = case.weight.shape
-    assume(not (case.g_idx and out_features > in_features))  # see test_g_idx_forward_handles_wide_outputs
-
     qlinear = _pack(variant, case)
 
     levels = _expected_levels(case).to(torch.int32)
@@ -181,7 +163,6 @@ def test_quantlinear_pack_matches_bitstream_and_forward_dequantizes(variant, bit
     _assert_forward_dequantizes_exactly(variant, case, qlinear)
 
 
-@pytest.mark.xfail(reason=_GENERIC_NO_CLAMP_REASON, strict=True)
 @pytest.mark.parametrize("bits", GENERIC_BITS)
 @pytest.mark.parametrize("variant", sorted(VARIANTS))
 @given(data=st.data())
@@ -196,24 +177,29 @@ def test_generic_bits_pack_clamps_out_of_range_levels(variant, bits, data):
     _assert_forward_dequantizes_exactly(variant, case, _pack(variant, case))
 
 
-@pytest.mark.xfail(reason=_GENERIC_ZP_ZERO_REASON, strict=True)
 @pytest.mark.parametrize("bits", GENERIC_BITS)
+@pytest.mark.parametrize("scalar_zero", [False, True])
 @given(data=st.data())
 @scaled_settings(0.5)
-def test_zp_generic_bits_zero_point_zero_degrades_like_legacy_widths(bits, data):
+def test_zp_generic_bits_zero_point_zero_degrades_like_legacy_widths(bits, scalar_zero, data):
     case = data.draw(pack_cases(bits, _within_half_step, g_idx=False), label="case")
-    if not isinstance(case.zeros, torch.Tensor):
-        case.zeros = torch.full_like(case.scales, float(case.zeros))
-    # An asymmetric group whose minimum is >= 0 gets zp == 0; keep its levels in range so that only
-    # the zero point is at stake.
-    case.zeros[0, 0] = 0.0
-    in_range_levels = torch.arange(case.group_size, dtype=torch.float32) % (case.maxq + 1)
-    case.weight[0, : case.group_size] = in_range_levels * case.scales[0, 0]
+    # Exercise both zero-point representations while keeping levels in range.
+    if scalar_zero:
+        case.zeros = 0
+        levels = torch.arange(case.weight.shape[1], dtype=torch.float32).expand(case.weight.shape[0], -1)
+        levels = levels.remainder(case.maxq + 1)
+        case.weight = levels * case.scales.repeat_interleave(case.group_size, 1)
+    else:
+        if not isinstance(case.zeros, torch.Tensor):
+            case.zeros = torch.full_like(case.scales, float(case.zeros))
+        # An asymmetric group whose minimum is >= 0 gets zp == 0.
+        case.zeros[0, 0] = 0.0
+        in_range_levels = torch.arange(case.group_size, dtype=torch.float32) % (case.maxq + 1)
+        case.weight[0, : case.group_size] = in_range_levels * case.scales[0, 0]
 
     _assert_forward_dequantizes_exactly("torch_zp", case, _pack("torch_zp", case))
 
 
-@pytest.mark.xfail(reason=_G_IDX_FORWARD_REASON, strict=True)
 @pytest.mark.parametrize("variant", sorted(VARIANTS))
 @given(bits=st.sampled_from((2, 3, 4, 8)), data=st.data())
 @scaled_settings(0.5)

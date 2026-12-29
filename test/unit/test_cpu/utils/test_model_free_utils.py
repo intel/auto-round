@@ -911,6 +911,7 @@ class TestBuildMxfpConfig:
             "model.layers.0.mlp.fc1",
             "model.layers.0.mlp.fc2",
         ]
+        assert cfg["config_groups"]["group_0"] == mxfp4_group
 
     @require_compressed_tensors
     def test_build_mxfp_mixed_default_mxfp8_keeps_linear_catch_all(self):
@@ -934,7 +935,6 @@ class TestBuildMxfpConfig:
         assert "RoutedExperts" in groups[0]["targets"]
         mxfp8_group = next(g for g in groups if g["format"] == "mxfp8-quantized")
         assert mxfp8_group["targets"] == ["Linear", *dense_layers]
-
 
 # ===========================================================================
 #  _expand_e8m0_block_scale

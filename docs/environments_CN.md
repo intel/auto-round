@@ -242,6 +242,27 @@ export AR_AUTO_SCHEME_NSAMPLES=1
 export AR_AUTO_SCHEME_BATCH_SIZE=1
 ```
 
+### AR_AUTO_SCHEME_LOSS
+- **描述**：选择 AutoScheme 候选方案评分时使用的校准目标函数。KL 目标以未量化模型输出作为 teacher 分布。当至少有两个候选方案需要评分时，teacher 输出会缓存到 `AR_WORK_SPACE` 下并在各方案（包括并行 worker）间共享，使每个 batch 的 teacher 前向只计算一次；运行时会打印预估磁盘占用，评分结束后立即删除缓存。`reverse_kl` 保存完整 logits，约占 `nsamples × seqlen × vocab_size × dtype 字节数`（例如 BF16 下 16 × 256 × 152k × 2 B ≈ 1.25 GB）；`topk_kl` 只保存 Top-K 的值和索引。
+- **默认值**：`ce`
+- **有效值**：`ce`、`reverse_kl`、`topk_kl`
+- **用途**：将其设为 `reverse_kl` 或 `topk_kl`，使用 KL 散度替代基于标签的交叉熵。
+
+```bash
+export AR_AUTO_SCHEME_LOSS=reverse_kl
+```
+
+### AR_AUTO_SCHEME_TOPK
+- **描述**：`topk_kl` 目标每个 token 保留的 teacher logits 数量。teacher 和 student 分布都会在 teacher 的 Top-K 索引集合内重新归一化。
+- **默认值**：`128`
+- **有效值**：任意正整数；若大于词表大小则使用完整词表。
+- **用途**：配置 `AR_AUTO_SCHEME_LOSS=topk_kl` 时使用。
+
+```bash
+export AR_AUTO_SCHEME_LOSS=topk_kl
+export AR_AUTO_SCHEME_TOPK=128
+```
+
 ### AR_AUTO_SCHEME_SEQLEN
 - **描述**：控制 AutoScheme 评分时使用的校准序列长度默认值，仅在 `AutoScheme.seqlen` 未显式设置时生效。
 - **默认值**：未设置 → 走内置启发式规则（MoE 模型为 128，其他为 256）
@@ -333,7 +354,7 @@ AR_DISABLE_BATCHED_SEARCH=1 python -m auto_round --model ... --device_map 0,1,2,
 ```
 
 ### AR_PERF_COUNTERS
-- **描述**：为每个 block 输出一行 `[perf] tune phases` INFO 日志，包含各调优阶段（wrap / prepare / loop / tail）的耗时，以及循环内部的采样器抽取、最优参数快照、梯度同步 + 优化器步进、剩余时间和串行 forward+loss+backward 时间。用于大型多设备量化运行的性能归因；开销可忽略。
+- **描述**：为每个 block 输出一行 `[perf] tune phases` INFO 日志，包含各调优阶段（wrap / prepare / loop / tail）的耗时，以及循环内部的采样器抽取、最优参数快照、梯度同步 + 优化器步进、剩余时间和串行 forward+loss+backward 时间。此外为每个 block 输出一行 `[perf] pipeline phases`（预处理器标定前向、量化前变换、参考输出与量化输入采集、调优、量化输出级联）；使用 AWQ 时，还会为每个 block 输出一行 `[perf] awq searches`（网格搜索与 clip 搜索的耗时，以及在 `--data_parallel` 下有多少搜索以分片方式执行），并为每次网格搜索输出一行 `[perf] awq grid split`（参考输出重放、候选 QDQ、候选重放；分片搜索另含副本构建与调用暂存）。用于大型多设备量化运行的性能归因；开销可忽略。
 - **默认值**：`0`（关闭）
 - **有效取值**：`0` / `1`
 - **用法**：在基准测试运行中设置，用于将 block 时间归因到封装搜索或调优循环。

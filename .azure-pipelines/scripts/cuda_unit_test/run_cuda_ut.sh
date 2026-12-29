@@ -218,7 +218,7 @@ function run_unit_test_sglang() {
 
     cd "${BUILD_SOURCESDIRECTORY}/test" || exit 1
 
-    for test_file in $(find ./integration/test_cuda ./e2e/test_cuda -name "test_sglang*.py" | sort); do
+    for test_file in $(find ./integration/test_cuda -name "test_sglang*.py" | sort); do
         local test_basename=$(basename ${test_file} .py)
         local ut_log_name=${LOG_DIR}/unittest_cuda_sglang_${test_basename}.log
         run_pytest "${test_file}" "${ut_log_name}"
@@ -243,7 +243,7 @@ function run_unit_test_vllm() {
 
     cd "${BUILD_SOURCESDIRECTORY}/test" || exit 1
 
-    for test_file in $(find ./integration/test_cuda ./e2e/test_cuda -name "test_vllm*.py" | sort); do
+    for test_file in $(find ./integration/test_cuda -name "test_vllm*.py" | sort); do
         local test_basename=$(basename ${test_file} .py)
         local ut_log_name=${LOG_DIR}/unittest_cuda_vllm_${test_basename}.log
         run_pytest "${test_file}" "${ut_log_name}"

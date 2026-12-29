@@ -41,7 +41,7 @@ from test.fuzz_helpers import (
 
 import pytest
 import torch
-from hypothesis import assume, given, note
+from hypothesis import given, note
 from hypothesis import strategies as st
 
 from auto_round.data_type import QUANT_FUNC_WITH_DTYPE
@@ -141,71 +141,16 @@ EXCLUDED = {"fp8_gaudi3_sym": "HPU-only kernel, exercised by the HPU test suite"
 # ``nv_fp4_rtn`` is the RTN candidate/fallback of the opt-RTN NVFP4 search.
 TUNABLE = [key for key in CASES if not key.startswith(("opt_rtn_", "rtn_")) and key != "nv_fp4_rtn"]
 
-_MX_INT2_REASON = (
-    "fuzz-found: {key!r} is not in MXFP_FORMAT_CACHE and the bits fallback looks up 'mx_fp2', "
-    "raising KeyError; see test_mx_quant_fuzz.py::test_mx_registry_key_uses_its_own_element_format"
-)
-CALL_FAILS = {key: _MX_INT2_REASON.format(key=key) for key in ("opt_rtn_mx_int2", "mx_int2_rceil")}
+CALL_FAILS = {}
 
-_MUTATES_REASON = (
-    "fuzz-found: the kernel runs in-place ops on reshape_pad_tensor_by_group_size(...) / .to(float32), "
-    "which alias the caller's tensor for fp32 input that needs no padding; WrapperLinear passes "
-    "orig_layer.weight itself, so the layer weight is overwritten"
-)
-MUTATES_INPUT = {
-    **{key: _MUTATES_REASON for key in QUANT_FUNC_WITH_DTYPE if key.startswith("opt_rtn_mx_")},
-    "rtn_int_sym_dq": _MUTATES_REASON,
-    "opt_rtn_int_asym_float_zp": _MUTATES_REASON,
-}
-
-_FLOAT_ZP_RECIPROCAL_REASON = (
-    "fuzz-found: opt_rtn_int_asym_float_zp clamps a degenerate fp16 scale to q_scale_thresh=1e-5, and "
-    "get_reciprocal(fp16 1e-5) ~ 99864 overflows fp16 to inf: zero weights become 0 * inf = NaN and tiny "
-    "weights saturate to 0 or maxq * scale, where int_asym_float_zp rounds them to ~0"
-)
-_FP16_CODE_OVERFLOW_REASON = (
-    "fuzz-found: with small tuned min_scale/max_scale the group scale clamps to q_scale_thresh=1e-5, and for "
-    "fp16 weights tensor / scale exceeds 65504 for |w| > ~0.66; the -inf/inf code goes through round_ste, whose "
-    "(x.round() - x).detach() + x is inf - inf = NaN, so the QDQ output (and its gradient) becomes NaN"
-)
-# Tunable INT kernels that compute ``round_ste(tensor / scale + v)`` in the weight dtype.
 FP16_CODE_OVERFLOW = ("int_sym", "int_asym", "int_sym_gptq", "int_asym_float_zp")
 
-# Float-zp kernels round ``x / s`` *before* adding the fractional zero point, so interior values sit
-# on ``s * k`` while the clamped ends sit on ``m + s * q``: up to ``2**bits + 1`` levels per group.
-# The resulting q4_1/q5_1 export mismatch is pinned in gguf_fuzz/test_gguf_roundtrip_fuzz.py.
-LEVELS_UNCHECKED = {"int_asym_float_zp", "opt_rtn_int_asym_float_zp"}
 
-
-def _float_zp_reciprocal_overflows(x, config, scale_dtype, mode):
-    """Some group's fp16 scale lies in the overflow window (see ``_FLOAT_ZP_RECIPROCAL_REASON``)."""
-    if scale_dtype != torch.float16:
-        return False
-    filled = torch.nan_to_num(_groups(to_f64(x), config["group_size"]), nan=0.0)
-    scale = (filled.amax(-1).clamp(min=0) - filled.amin(-1).clamp(max=0)) / (2 ** config["bits"] - 1)
-    return bool((scale < 2 * Q_SCALE_THRESH).any())
-
-
-def _fp16_codes_overflow(x, config, scale):
-    """Some fp16 ``x / scale`` code overflows to inf (see ``_FP16_CODE_OVERFLOW_REASON``)."""
-    if x.dtype != torch.float16 or not isinstance(scale, torch.Tensor):
-        return False
-    codes = _groups(to_f64(x).abs(), config["group_size"]) / to_f64(scale).abs().reshape(-1, 1)
-    return bool((codes > torch.finfo(torch.float16).max).any())
-
-
-# Inputs that trigger a known bug, excluded from the sweeps and pinned by a strict xfail below.
-KNOWN_PRECONDITIONS = {
-    "opt_rtn_int_asym_float_zp": _float_zp_reciprocal_overflows,
-}
-
-
-def _params(keys, failing):
+def _params(keys):
     params = []
     for key in keys:
-        reason = CALL_FAILS.get(key) or failing.get(key)
-        raises = KeyError if key in CALL_FAILS else AssertionError
-        marks = pytest.mark.xfail(strict=True, raises=raises, reason=reason) if reason else ()
+        reason = CALL_FAILS.get(key)
+        marks = pytest.mark.xfail(strict=True, raises=KeyError, reason=reason) if reason else ()
         params.append(pytest.param(key, marks=marks))
     return params
 
@@ -236,7 +181,7 @@ def _calls(draw, key, mode):
         f"magnitude={magnitude:g} scale_dtype={scale_dtype}"
     )
     x = make_tensor(shape, dtype, pattern, seed, magnitude, device=FUZZ_DEVICE)
-    return x, config, scale_dtype, (lambda: wrapper_quant_kwargs(key, x, config, scale_dtype, mode, seed))
+    return x, config, (lambda: wrapper_quant_kwargs(key, x, config, scale_dtype, mode, seed))
 
 
 def _groups(t, group_size):
@@ -260,18 +205,14 @@ def _qdq(key, x, kwargs):
     return out[0] if isinstance(out, tuple) else out
 
 
-def _check_contract(key, x, config, scale_dtype, make_kwargs, mode):
-    precondition = KNOWN_PRECONDITIONS.get(key)
-    assume(precondition is None or not precondition(x, config, scale_dtype, mode))
+def _check_contract(key, x, config, make_kwargs, mode):
     out = QUANT_FUNC_WITH_DTYPE[key](x.clone(), **make_kwargs())
     qdq = out[0] if isinstance(out, tuple) else out
-    if mode == "tune" and key in FP16_CODE_OVERFLOW:
-        assume(not _fp16_codes_overflow(x, config, out[1]))
     assert_shape_dtype_finite(qdq, x)
     xd, qd = to_f64(x), to_f64(qdq)
 
     bits = config["bits"]
-    if key not in LEVELS_UNCHECKED and 2**bits < _groups(qd, config["group_size"]).shape[-1]:
+    if 2**bits < _groups(qd, config["group_size"]).shape[-1]:
         levels = _distinct_per_group(qd, config["group_size"])
         assert_where(levels <= 2**bits, f"more than 2**{bits} distinct values in a group", levels=levels)
 
@@ -292,24 +233,24 @@ def test_every_registry_key_has_a_case():
     assert set(CASES) | set(EXCLUDED) == set(QUANT_FUNC_WITH_DTYPE)
 
 
-@pytest.mark.parametrize("key", _params([key for key in CASES if key != "opt_rtn_nv_fp4"], {}))
+@pytest.mark.parametrize("key", _params([key for key in CASES if key != "opt_rtn_nv_fp4"]))
 def test_registry_contract_rtn_layout(key):
     @scaled_settings(CASES[key].budget)
     @given(call=_calls(key, "rtn"))
     def check(call):
-        x, config, scale_dtype, make_kwargs = call
-        _check_contract(key, x, config, scale_dtype, make_kwargs, "rtn")
+        x, config, make_kwargs = call
+        _check_contract(key, x, config, make_kwargs, "rtn")
 
     check()
 
 
-@pytest.mark.parametrize("key", _params(TUNABLE, {}))
+@pytest.mark.parametrize("key", _params(TUNABLE))
 def test_registry_contract_tuning_layout(key):
     @scaled_settings(CASES[key].budget * 0.75)
     @given(call=_calls(key, "tune"))
     def check(call):
-        x, config, scale_dtype, make_kwargs = call
-        _check_contract(key, x, config, scale_dtype, make_kwargs, "tune")
+        x, config, make_kwargs = call
+        _check_contract(key, x, config, make_kwargs, "tune")
 
     check()
 
@@ -322,7 +263,7 @@ def _fixed_shape(case, config):
 
 
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES, ids=str)
-@pytest.mark.parametrize("key", _params(CASES, {"opt_rtn_int_asym_float_zp": _FLOAT_ZP_RECIPROCAL_REASON}))
+@pytest.mark.parametrize("key", _params(CASES))
 def test_registry_zero_input_maps_to_zero(key, dtype):
     case = CASES[key]
     for config in case.configs:
@@ -332,7 +273,7 @@ def test_registry_zero_input_maps_to_zero(key, dtype):
         assert_where(qdq == 0, f"zero input does not map to zero for {config}", qdq=qdq)
 
 
-@pytest.mark.parametrize("key", _params(CASES, MUTATES_INPUT))
+@pytest.mark.parametrize("key", _params(CASES))
 def test_registry_does_not_modify_its_input(key):
     case = CASES[key]
     for mode in ("rtn", "tune") if key in TUNABLE else ("rtn",):
@@ -351,9 +292,8 @@ def _assert_float_zp_kernels_agree(x, config, kwargs):
     diff = _groups(to_f64(fast) - to_f64(ref), group_size).nan_to_num(0.0)
     ref_groups = _groups(to_f64(ref), group_size).nan_to_num(0.0)
     step = to_f64(scale).reshape(-1, 1)
-    # One rounding step, plus both outputs being rounded to x.dtype. The fast kernel works in fp32,
-    # while the reference keeps x/s + zp in x.dtype, whose resolution near maxq is maxq*eps steps
-    # (about 2 steps for 8-bit bf16).
+    # Allow one rounding step plus dtype rounding. The reference can still compute
+    # codes in BF16, whose resolution near maxq is maxq * eps (about two steps at 8 bits).
     maxq = 2 ** config["bits"] - 1
     rel = 1 + 2 * torch.finfo(scale.dtype).eps + maxq * torch.finfo(x.dtype).eps
     tol = step * rel + 2 * dtype_slack(x.dtype, ref_groups)
@@ -363,13 +303,11 @@ def _assert_float_zp_kernels_agree(x, config, kwargs):
 @scaled_settings(0.6)
 @given(call=_calls("opt_rtn_int_asym_float_zp", "rtn"))
 def test_opt_rtn_float_zp_matches_int_asym_float_zp(call):
-    """The fast in-place RTN kernel must agree with the reference float-zp QDQ to within one step."""
-    x, config, scale_dtype, make_kwargs = call
-    assume(not _float_zp_reciprocal_overflows(x, config, scale_dtype, "rtn"))
+    """The optimized RTN kernel must agree with the reference float-zp QDQ to within one step."""
+    x, config, make_kwargs = call
     _assert_float_zp_kernels_agree(x, config, make_kwargs())
 
 
-@pytest.mark.xfail(strict=True, reason=_FLOAT_ZP_RECIPROCAL_REASON)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES, ids=str)
 @pytest.mark.parametrize("degenerate", ["pruned", "tiny"])
 def test_opt_rtn_float_zp_degenerate_group_matches_reference(degenerate, dtype):
@@ -389,7 +327,6 @@ def test_nvfp4_v2_with_global_scale_single_group_tuning_layout(dtype):
     assert_shape_dtype_finite(_qdq("nvfp4_v2_with_global_scale", x, kwargs), x)
 
 
-@pytest.mark.xfail(strict=True, reason=_FP16_CODE_OVERFLOW_REASON)
 @pytest.mark.parametrize("key", FP16_CODE_OVERFLOW)
 def test_int_tuning_fp16_code_overflow_stays_finite(key):
     x = torch.zeros(2, 32, dtype=torch.float16, device=FUZZ_DEVICE)
@@ -397,6 +334,12 @@ def test_int_tuning_fp16_code_overflow_stays_finite(key):
     config = dict(bits=8, group_size=16)
     kwargs = wrapper_quant_kwargs(key, x, config, torch.float16, "tune", 0)
     kwargs.update(
-        min_scale=torch.full_like(kwargs["min_scale"], 1e-3), max_scale=torch.full_like(kwargs["max_scale"], 1e-3)
+        v=kwargs["v"].requires_grad_(),
+        min_scale=torch.full_like(kwargs["min_scale"], 1e-3, requires_grad=True),
+        max_scale=torch.full_like(kwargs["max_scale"], 1e-3, requires_grad=True),
     )
-    assert_shape_dtype_finite(_qdq(key, x, kwargs), x)
+    qdq = _qdq(key, x, kwargs)
+    assert_shape_dtype_finite(qdq, x)
+    qdq.float().sum().backward()
+    for name in ("v", "min_scale", "max_scale"):
+        assert torch.isfinite(kwargs[name].grad).all(), f"nonfinite gradient for {name}"

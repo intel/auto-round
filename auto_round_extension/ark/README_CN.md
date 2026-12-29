@@ -46,12 +46,21 @@ ARK 算子已集成到以下项目：
 
 **XPU 上的稠密 W4A16（SYCL TLA）**
 
-K64 split-K4（`M=1`）**默认开启**。调用满足以下条件时走 split-K4：`N <= 65536` 且 `N % 128 == 0`，`K` 可被切成 4 个整组（`K % 4*max(64, blocksize) == 0`），打包权重大于 8 MiB（`K*N > 16 MiB` 的 INT4 元素）。设置 `ARK_WOQ_S4_DPAS_SPLIT_K4_M1=0` 可显式回退到 GEMV。
+K64 split-K4（`M=1`）**默认开启**。调用满足以下条件时走 split-K4：`N <= 65536` 且 `N % 128 == 0`，`K` 可均分为 4 段且每段与分组边界对齐（`K % (4*max(64, blocksize)) == 0`），打包权重大于 8 MiB（INT4 元素数 `K*N > 16 * 1024 * 1024`）。设置 `ARK_WOQ_S4_DPAS_SPLIT_K4_M1=0` 可显式回退到 GEMV。
 
-该路由还要求对称 INT4 权重、FP16 内核输入输出、group-major FP16 scale、group size 为 32、64 或 128，以及未处于图录制状态的有序队列。每个队列复用 1 MiB 的 FP32 临时空间（`4 * 65536` 个 float）；四份 FP32 partial 求和后加一次可选 bias，再转为 FP16。Split-K 改变累加顺序，输出不保证与不切分 DPAS 逐位相等。
+split-K4 路由支持 `32` 到 `4096` 范围内为 2 的幂的 group size，与 `M>1` dense S4 DPAS 路由一致。该路由还要求对称 INT4 权重、FP16 内核输入输出、group-major FP16 scale，以及有序队列。Eager 执行时，`M=1` 从同一队列与多行路由共享的缓冲区申请 1 MiB FP32 临时空间（`4 * 65536` 个 float），缓冲区按需增长。PyTorch XPU Graph 录制时，单行和多行都改为从图内存池分配 `4 * M * N` 个 FP32 元素，不依赖 eager 缓冲区，也不需要预热临时空间。四份 FP32 partial 求和后加一次可选 bias，再转为 FP16。Split-K 改变累加顺序，输出不保证与不切分 DPAS 逐位相等。
 
-规则未命中时（8 MiB 摊销下限以下、`N` 不对齐 128、`K` 切不出 4 个整组、非对称权重、非 FP16 输入输出、乱序或正在录制图的队列），单行调用仍走 GEMV。`M>1` 的调度、权重打包和 dtype 转换不变。调度检查的是内核 dtype，因此已转为 FP16 的 BF16 输入也可能命中 split-K4。8 MiB 下限是因为低于该权重时 4-kernel + 1 MiB 临时空间的开销无法摊销，实测 split-K4 比 GEMV 更慢。
+不满足这些条件的单行调用回退到 GEMV。dtype 转换不变。split-K4 调度检查的是内核 dtype，因此已转为 FP16 的 BF16 输入也可能命中。8 MiB 打包权重门槛让小规模调用继续走 GEMV，避免内核启动与临时空间开销抵消 split-K4 的收益。
 
+对于符合条件且 group size 为 `256` 到 `4096` 的权重，ARK 现在在 XPU 打包权重末尾追加 group-major scale 区段，不改变已有字段的偏移。满足其他守卫条件时，`M=1` 可命中 split-K4，`M>1` 不切分 DPAS 也可使用 group-major scale。旧版 ARK 会忽略新增区段；新版读取不含该区段的权重时，仍会回退到 GEMV 或原有 scale 布局。若要让已保存的 ARK 打包权重使用新路径，请重新打包。
+
+**XPU 上的稠密 W4A16（SYCL TLA），`M=2..128`**
+
+默认策略不区分设备架构。在 `256 <= N <= 3072` 且满足其余条件时，`M=2..32` 使用 K64 split-K4，`M=33..128` 使用 K32 split-K4。
+
+不满足 split-K4 条件但仍支持稠密 DPAS 的调用保持原有不切分路径。
+
+split-K4 保留上述保护条件，但 `N` 需按所选 tile 对齐（`M<=32` 时为 128，`M>32` 时为 256）。`M=32` 且只有一组时回退到不切分 DPAS。临时空间使用 `4 * M * N` 个 FP32 值（每个输出元素 16 字节）。
 
 ### 支持的数据类型
 

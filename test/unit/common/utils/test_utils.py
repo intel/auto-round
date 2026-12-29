@@ -168,6 +168,25 @@ def test_expand_layer_config_for_weight_renames_to_model_names(monkeypatch):
     assert expanded[model_name]["bits"] == 4
 
 
+def test_expand_layer_config_skips_replacement_templates_as_patterns(monkeypatch):
+    core_model_loading = pytest.importorskip("transformers.core_model_loading")
+    rule = core_model_loading.WeightRenaming(
+        source_patterns=r"\.experts\.(\d+)\.gate_proj\.",
+        target_patterns=r".experts.\1.gate_proj.",
+    )
+    reversed_rule = rule.reverse_transform()
+    reverse_mapping = {pattern: reversed_rule.target_patterns for pattern in reversed_rule.source_patterns}
+    monkeypatch.setattr(
+        "auto_round.utils.common.get_reverse_checkpoint_conversion_mapping",
+        lambda model: reverse_mapping,
+    )
+
+    name = "model.layers.0.mlp.experts.5.gate_proj.weight"
+    expanded = expand_layer_config_for_weight_renames({name: {"bits": 4}}, model=SimpleNamespace(), to_model_names=True)
+
+    assert expanded == {name: {"bits": 4}}
+
+
 def test_expand_layer_config_for_deepseek_v4_actual_forward_mapping():
     pytest.importorskip("transformers.conversion_mapping")
     from transformers.conversion_mapping import get_checkpoint_conversion_mapping as tf_mapping

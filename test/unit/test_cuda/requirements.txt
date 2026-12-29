@@ -1,6 +1,7 @@
 einops
 hypothesis
 gptqmodel
+tokenicer<=0.0.28  # Remove after a released gptqmodel version no longer requires the legacy Tokenicer export.
 # pip install gguf
 lm_eval>=0.4.10  # for transformers >= 5.0.0
 optimum

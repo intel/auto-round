@@ -178,3 +178,22 @@ def test_meta_skeleton_override_precedence(
     monkeypatch.setattr(envs, "AR_DEBUG_LAYER_NUM", debug_layer_num)
 
     assert context._should_use_meta_skeleton(config) is expected
+
+
+def test_disk_stream_snapshot_includes_processor_support_files(monkeypatch, tmp_path):
+    import huggingface_hub
+    from huggingface_hub.utils import filter_repo_objects
+
+    model_context = ModelContext.__new__(ModelContext)
+    model_context.model = "test-org/fused-moe-vlm"
+    monkeypatch.setattr(envs, "AR_USE_MODELSCOPE", False)
+
+    def snapshot_download(repo_id, *, allow_patterns):
+        assert repo_id == model_context.model
+        support_files = ["processing_custom.py", "tokenizer/chat_template.jinja"]
+        assert list(filter_repo_objects(support_files, allow_patterns=allow_patterns)) == support_files
+        return str(tmp_path)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
+
+    assert model_context._resolve_local_checkpoint_dir() == str(tmp_path)

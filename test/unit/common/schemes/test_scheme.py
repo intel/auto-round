@@ -44,7 +44,11 @@ class TestAutoRound:
     def test_quantize_preserves_gc_freeze_state(self, tiny_opt_model_path, dataloader, pre_frozen):
         import gc
 
+        # Some builds (e.g. conda CPython 3.12) report a non-zero permanent generation that is
+        # re-established by any full gc.collect(), even though this process never called gc.freeze().
+        # Settle that baseline first and compare against it instead of a hard-coded 0.
         gc.unfreeze()
+        gc.collect()
         if pre_frozen:
             gc.freeze()
         expected = gc.get_freeze_count()
@@ -55,7 +59,7 @@ class TestAutoRound:
                 # Frozen objects may be freed during the run, but the generation must not be released.
                 assert gc.get_freeze_count() > expected // 2
             else:
-                assert gc.get_freeze_count() == 0
+                assert gc.get_freeze_count() == expected
         finally:
             gc.unfreeze()
 
@@ -72,6 +76,7 @@ class TestAutoRound:
         ar = AutoRound(
             micro_qwen_moe_model_path,
             scheme="W4A16_MIXED",
+            group_size=32,
             nsamples=1,
             iters=0,
             seqlen=2,

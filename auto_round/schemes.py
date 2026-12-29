@@ -599,7 +599,11 @@ def format_allows_w8_asym(format: str | None) -> bool:
     # serve W8 asym (a mixed "auto_round,llm_compressor" request would still
     # produce a native artifact that stock vLLM cannot load - require the
     # explicit AR_ALLOW_W8_ASYM=1 opt-in for that).
-    parts = str(format).split(",")
+    # Normalize the same way format resolution does, so "LLM_Compressor" or
+    # "llm_compressor, fake" are judged as the formats they export to.
+    parts = [p for p in str(format).lower().replace(" ", "").split(",") if p]
+    if not parts:
+        return False
     return all("llm_compressor" in p.split(":") or "fake" in p.split(":") for p in parts)
 
 

@@ -187,7 +187,14 @@ class AutoAWQFormat(OutputFormat):
 
     def check_and_reset_format(self, scheme: QuantizationScheme, ctx):
         if self.backend is None:
-            ctx.layer_config = _check_divisible_by_32(scheme, ctx.model, ctx.layer_config)
+            ctx.layer_config = _check_divisible_by_32(
+                scheme,
+                ctx.model,
+                ctx.layer_config,
+                is_mllm=getattr(ctx, "mllm", False),
+                quant_nontext_module=getattr(ctx, "quant_nontext_module", False),
+                quant_block_list=getattr(ctx, "quant_block_list", None),
+            )
             # Also re-applied after layer-config resolution (regex/partial user
             # entries are expanded then) via apply_layer_config_special_cases.
             ctx.layer_config = mark_awq_unservable_layers(ctx.model, ctx.layer_config, asdict(scheme))

@@ -31,6 +31,26 @@ def test_llmc_fp_export_scheme_requires_weight_only_activations():
     assert _get_scheme(9, "int", act_bits=16) is None
 
 
+def test_llmc_mixed_fp_config_places_global_scheme_first():
+    default_layers = ["model.layers.0.mlp.fc1", "model.layers.0.mlp.fc2"]
+    override_layers = ["model.layers.0.self_attn.q_proj"]
+    config = llmc_fp_export._build_mixed_fp_quantization_config(
+        scheme_groups={(8, "mx_fp", 16): override_layers, (4, "mx_fp", 16): default_layers},
+        layer_config={},
+        ignore=[],
+        global_bits=4,
+        global_data_type="mx_fp",
+        global_act_bits=16,
+        model=None,
+    )
+
+    groups = config["config_groups"]
+    assert groups["group_0"]["format"] == "mxfp4-pack-quantized"
+    assert groups["group_0"]["targets"] == ["Linear"]
+    assert groups["group_1"]["format"] == "mxfp8-quantized"
+    assert groups["group_1"]["targets"] == override_layers
+
+
 @pytest.mark.parametrize("data_type", ["fp", "float"])
 def test_llmc_format_accepts_full_precision_dtype_aliases(data_type, monkeypatch):
     from types import SimpleNamespace
@@ -515,12 +535,12 @@ class TestLLMC:
         quantization_config = model.config.quantization_config.to_dict()
         assert (
             quantization_config["format"] == "mixed-precision"
-            and quantization_config["config_groups"]["group_0"]["weights"]["num_bits"] == 8
-            and quantization_config["config_groups"]["group_0"]["input_activations"]["num_bits"] == 8
-            and quantization_config["config_groups"]["group_0"]["format"] == "mxfp8-quantized"
-            and quantization_config["config_groups"]["group_1"]["weights"]["num_bits"] == 4
-            and quantization_config["config_groups"]["group_1"]["input_activations"]["num_bits"] == 4
-            and quantization_config["config_groups"]["group_1"]["format"] == "mxfp4-pack-quantized"
+            and quantization_config["config_groups"]["group_0"]["weights"]["num_bits"] == 4
+            and quantization_config["config_groups"]["group_0"]["input_activations"]["num_bits"] == 4
+            and quantization_config["config_groups"]["group_0"]["format"] == "mxfp4-pack-quantized"
+            and quantization_config["config_groups"]["group_1"]["weights"]["num_bits"] == 8
+            and quantization_config["config_groups"]["group_1"]["input_activations"]["num_bits"] == 8
+            and quantization_config["config_groups"]["group_1"]["format"] == "mxfp8-quantized"
             and quantization_config["ignore"] == ["lm_head"]
         ), f"Invalid mixed precision quantization configuration: {quantization_config}"
 
