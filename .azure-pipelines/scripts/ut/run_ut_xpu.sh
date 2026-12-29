@@ -113,6 +113,10 @@ function run_unit_test() {
 
 function run_unit_test_multicard() {
     cd /auto-round/test || exit 1
+    # B60-2C multi-card workarounds for Level Zero peer access
+    export UR_LOADER_USE_LEVEL_ZERO_V2=0
+    export NEOReadDebugKeys=1
+    export ForceZeDeviceCanAccessPerReturnValue=0
     local xpu_count
     xpu_count=$(python -c "import torch; print(torch.xpu.device_count())")
     if [ "${xpu_count}" -lt 2 ]; then
