@@ -1185,6 +1185,8 @@ class WrapperLinear(torch.nn.Module):
         if bias is not None and bias.device.type == "meta":
             bias = self.orig_layer.get_bias().to(self.device)
         bias = self._apply_teq_bias(bias)
+        if bias is not None and bias.device != x.device:
+            bias = bias.to(x.device)
         if self.enable_norm_bias_tuning:
             bias, _, _ = self._qdq_bias(bias, self.bias_v)
 
@@ -1261,9 +1263,15 @@ class WrapperWALayer(torch.nn.Module):
 
         max_scale = self.orig_layer.act_max_scale if math.isclose(act_scale, 1.0, rel_tol=1e-6) else act_scale
         min_scale = self.orig_layer.act_min_scale if math.isclose(act_scale, 1.0, rel_tol=1e-6) else act_scale
+        if torch.is_tensor(max_scale):
+            max_scale = max_scale.to(x.device)
+        if torch.is_tensor(min_scale):
+            min_scale = min_scale.to(x.device)
         quant_kwargs = {}
         if hasattr(self.orig_layer, "input_global_scale"):
             quant_kwargs["global_scale"] = self.orig_layer.input_global_scale
+            if torch.is_tensor(quant_kwargs["global_scale"]):
+                quant_kwargs["global_scale"] = quant_kwargs["global_scale"].to(x.device)
         x, _, _ = self.act_quant_func(
             x,
             bits=self.orig_layer.act_bits,

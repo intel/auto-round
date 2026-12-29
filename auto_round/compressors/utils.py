@@ -185,21 +185,21 @@ def block_forward(
                     input_others[param_name] = val
         positional_inputs = ()
 
-    # DDP-mirror device audit (last line of defense): every tensor kwarg must
-    # sit on the same accelerator device as the block's parameters. A stale
-    # kwarg (e.g. an entry recorded on the primary GPU while the replica
-    # lives elsewhere) silently overrides the staged first-arg inside this
-    # function and crashes cross-device inside the block forward -- serial
-    # runs with a single shared device stay unaffected. Move the stragglers
-    # onto the block's device AND name them (fail-visible).
-    try:
-        _block_dev = next(block.parameters()).device
-    except StopIteration:  # pragma: no cover - param-less blocks
-        _block_dev = device
+    # A single-device block has one safe target for stale inputs. A block
+    # explicitly split across accelerator devices does not; preserve the
+    # caller's staging and let each layer's device hook handle its inputs.
+    _accelerator_devices = {param.device for param in block.parameters() if param.device.type in ("cuda", "xpu", "hpu")}
+    if len(_accelerator_devices) > 1:
+        _block_dev = None
+    else:
+        try:
+            _block_dev = next(block.parameters()).device
+        except StopIteration:  # pragma: no cover - param-less blocks
+            _block_dev = device
 
     def _audit(value, prefix, bad):
         if torch.is_tensor(value):
-            if value.device.type in ("cuda", "xpu", "hpu") and value.device != _block_dev:
+            if _block_dev is not None and value.device.type in ("cuda", "xpu", "hpu") and value.device != _block_dev:
                 bad.append(f"{prefix}:{value.device}")
         elif isinstance(value, (list, tuple)):
             for _i, _v in enumerate(value):
@@ -214,7 +214,7 @@ def block_forward(
         # also migrate host tensors nested in lists/dicts onto the accelerator
         # (semantic change + VRAM), which the audit never flagged.
         if torch.is_tensor(value):
-            if value.device.type in ("cuda", "xpu", "hpu") and value.device != _block_dev:
+            if _block_dev is not None and value.device.type in ("cuda", "xpu", "hpu") and value.device != _block_dev:
                 return value.to(_block_dev)
             return value
         if isinstance(value, list):
@@ -237,7 +237,11 @@ def block_forward(
             " ..." if len(_bad) > 8 else "",
         )
         for _k in list(input_others.keys()):
-            if torch.is_tensor(input_others[_k]) and input_others[_k].device.type in ("cuda", "xpu", "hpu"):
+            if (
+                _block_dev is not None
+                and torch.is_tensor(input_others[_k])
+                and input_others[_k].device.type in ("cuda", "xpu", "hpu")
+            ):
                 if input_others[_k].device != _block_dev:
                     input_others[_k] = input_others[_k].to(_block_dev)
             elif isinstance(input_others[_k], (list, tuple, dict)):
