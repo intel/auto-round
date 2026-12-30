@@ -864,6 +864,22 @@ def disable_moe_conversion_mapping(model):
             register_checkpoint_conversion_mapping(model_type, mapping=filtered, overwrite=True)
 
 
+def _register_gpt_oss_experts(model, quantization_config):
+    """Load GPT-OSS with the experts class that quantized it."""
+    if getattr(model.config, "model_type", None) != "gpt_oss":
+        return
+    from auto_round.modeling.fused_moe import gpt_oss
+    from auto_round.modeling.fused_moe.replace_modules import BUILTIN_MODULES
+
+    # Only AutoRound 0.12 on Transformers 5 used the generic experts, which split gate and up differently.
+    autoround_version = Version(getattr(quantization_config, "autoround_version", None) or "0")
+    transformers_version = Version(getattr(model.config, "transformers_version", None) or "0")
+    if autoround_version.release[:2] == (0, 12) and transformers_version.major >= 5:
+        BUILTIN_MODULES.pop("gpt_oss", None)
+    else:
+        BUILTIN_MODULES["gpt_oss"] = gpt_oss
+
+
 def convert_hf_model(model: nn.Module, target_device: str = "cpu") -> tuple[nn.Module, list]:
     """Converts a HuggingFace model into an AutoRound model by replacing layers with quantized layers.
 
@@ -982,6 +998,7 @@ def convert_hf_model(model: nn.Module, target_device: str = "cpu") -> tuple[nn.M
         packing_format = "auto_round:auto_gptq"
     elif packing_format in ("mlx", "auto_round:mlx"):
         pass  # keep as-is for MLX backend selection
+    _register_gpt_oss_experts(model, quantization_config)
     is_applied = apply_modeling_patch(model)
     if not is_applied:
         # Preprocess model before replace layers
