@@ -105,7 +105,7 @@ Environment variables:
 `weekly-test-e2e.yml` runs every Saturday 02:00 (Asia/Shanghai). Each group is a separate job
 (CPU on `INTEL-CPU`, XPU on `B60`) with its own job timeout. A `Summary` stage merges all
 `results_*.jsonl`, publishes the `e2e_summary` artifact (`summary.txt`, `regressions.txt` and a self-contained
-`report.html`) and reports regressions against the previous weekly run on `main`; without that baseline the report shows regressions as `N/A` and the stage raises a warning. It is not triggered by PRs; it can also be run manually, narrowed via the `cpuGroups`/`xpuGroups`/`caseFilter` parameters (`caseFilter` only filters case ids and does not remove jobs). For example, to run only XPU `multi_card`, set `cpuGroups` to `[]` and `xpuGroups` to `[{ name: multi_card, timeout: 480 }]`; a device with an empty group list gets no stage.
+`report.html`) and reports regressions against the previous weekly run on `main`; without that baseline the report shows regressions as `N/A` and the stage raises a warning. It is not triggered by PRs; it can also be run manually, narrowed via the `cpuGroups`/`xpuGroups` parameters and `caseFilter` (case-id regex inside the selected groups). For example, to run only XPU `multi_card`, type `[]` for `cpuGroups` (a cleared box falls back to the default list) and `[{ name: multi_card, timeout: 480 }]` for `xpuGroups`; a device with an empty group list gets no stage.
 
 On the Azure Pipelines run page, open **Extensions** and select **Download E2E report (HTML)**.
 The link is published when the report is available, even if E2E tests failed. You can also download the file from

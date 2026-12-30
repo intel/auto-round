@@ -27,8 +27,8 @@ parameters:
       - { name: train, timeout: 240 }
       - { name: multi_card, timeout: 480 }
       - { name: engine_vllm, timeout: 360 }
-  # Manual runs can narrow the groups, e.g. only XPU multi_card: cpuGroups `[]`,
-  # xpuGroups `[{ name: multi_card, timeout: 480 }]`. A device with an empty list gets no stage.
+  # Manual runs can narrow the groups, e.g. only XPU multi_card: type `[]` for cpuGroups (a cleared box
+  # falls back to the default) and `[{ name: multi_card, timeout: 480 }]` for xpuGroups. An empty list gets no stage.
   # Optional case-id regex for manual runs; a blank value runs every case of each group.
   - name: caseFilter
     type: string
