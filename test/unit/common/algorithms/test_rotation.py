@@ -1140,3 +1140,23 @@ class TestMemoryCleanup:
             assert m.shape == (8, 8)
             del m
             gc.collect()
+
+
+class TestDenseOnlineHadamardFallback:
+    """Online hooks use a dense cached Hadamard instead of the butterfly."""
+
+    def test_dense_fallback_matches_butterfly(self):
+        import torch
+
+        from auto_round.algorithms.transforms.hadamard.inplace.hooks import (
+            FullOnlineHadamardHook,
+            get_hadK,
+            matmul_hadU,
+        )
+
+        for n in (16, 32, 64):
+            had_K, K = get_hadK(n)
+            hook = FullOnlineHadamardHook(had_K=had_K, K=K, use_fast_had=False)
+            x = torch.randn(2, 3, n)
+            (out,) = hook(None, (x,))
+            torch.testing.assert_close(out, matmul_hadU(x))
