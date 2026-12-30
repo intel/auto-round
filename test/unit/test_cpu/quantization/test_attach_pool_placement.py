@@ -150,6 +150,27 @@ class TestAttachPoolPlacement(unittest.TestCase):
         self.assertIs(runner.pool_placement, placement)
         resolve.assert_called_once()
 
+    def test_unindexed_primary_and_target_are_normalized(self):
+        """Review follow-up: cuda vs cuda:0 must compute the same reserved bytes."""
+        results = []
+        for cache_device, runner_device in (("cuda", "cuda"), ("cuda:0", "cuda:0")):
+            cls, self_, runner = _fake_orchestrator(cache_device=cache_device, mode="auto", runner_device=runner_device)
+            placement = _FakePlacement(("cuda:0",))
+            pools = self._pools()[0]
+            with mock.patch(
+                "auto_round.utils.device_manager.get_ar_device",
+                return_value=SimpleNamespace(current_device=lambda: 0),
+            ), mock.patch(
+                "auto_round.utils.pool_placement.resolve_placement_for_pool", return_value=placement
+            ), mock.patch(
+                "auto_round.utils.pool_placement.consolidate_pool_onto"
+            ) as cons:
+                cls._attach_pool_placement(self_, object(), pools)
+            _, target, _block, _bs = cons.call_args.args[:4]
+            results.append((target, cons.call_args.kwargs["reserved_bytes"]))
+        self.assertEqual(results[0][0], "cuda:0")
+        self.assertEqual(results[0], results[1])
+
 
 if __name__ == "__main__":
     unittest.main()

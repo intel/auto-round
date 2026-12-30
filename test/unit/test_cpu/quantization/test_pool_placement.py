@@ -388,6 +388,76 @@ class TestResolvePoolPlacement(unittest.TestCase):
         )
         self.assertNotIn("cuda:2", plan.counts())
 
+    def test_unindexed_primary_matches_indexed_plan(self):
+        fake = mock.Mock()
+        fake.current_device.return_value = 0
+        free = {"xpu": 20 * self.GB, "xpu:0": 20 * self.GB, "xpu:1": 20 * self.GB}
+        with mock.patch("auto_round.utils.device_manager.get_ar_device", return_value=fake):
+            plan = pp.resolve_pool_placement(
+                20 * self.GB,
+                128,
+                "xpu",
+                10 * self.GB,
+                ["xpu:0", "xpu:1"],
+                _fake_probe(free),
+            )
+            baseline = pp.resolve_pool_placement(
+                20 * self.GB,
+                128,
+                "xpu:0",
+                10 * self.GB,
+                ["xpu:0", "xpu:1"],
+                _fake_probe(free),
+            )
+        self.assertEqual(set(plan.devices), {"xpu:0", "xpu:1"})
+        self.assertEqual(plan.devices, baseline.devices)
+        self.assertEqual(plan.counts(), baseline.counts())
+
+
+class TestResolvePlacementForPool(unittest.TestCase):
+    def test_unindexed_keys_normalized_for_occupied_bytes(self):
+        fake = mock.Mock()
+        fake.current_device.return_value = 0
+        pool = [torch.zeros(4)]
+        captured = {}
+
+        def _fake_resolve(*args, **kwargs):
+            captured["primary"] = args[2]
+            captured["candidates"] = list(args[4])
+            captured["consumer"] = kwargs.get("consumer")
+            captured["occupied"] = kwargs.get("occupied_bytes")
+
+        with (
+            mock.patch("auto_round.utils.device_manager.get_ar_device", return_value=fake),
+            mock.patch.object(pp, "_bytes_by_device", return_value=({"xpu:0": 4}, 4)),
+            mock.patch.object(pp, "placement_need_bytes", return_value=1),
+            mock.patch.object(pp, "resolve_pool_placement", side_effect=_fake_resolve),
+        ):
+            pp.resolve_placement_for_pool(pool, 1, "xpu", ["xpu:0", "xpu:1"], mode="auto", consumer="xpu")
+
+        self.assertEqual(captured["primary"], "xpu:0")
+        self.assertEqual(captured["consumer"], "xpu:0")
+        self.assertEqual(captured["candidates"], ["xpu:0", "xpu:1"])
+        self.assertEqual(captured["occupied"], 4)
+
+
+class TestProbeUsableBytes(unittest.TestCase):
+    def test_unindexed_device_uses_the_current_device(self):
+        from auto_round.utils.device import probe_usable_bytes
+
+        fake = mock.Mock()
+        fake.current_device.return_value = 1
+        fake.mem_get_info.return_value = (100, 200)
+        fake.memory_reserved.return_value = 10
+        fake.memory_allocated.return_value = 5
+        with mock.patch("auto_round.utils.device_manager.get_ar_device", return_value=fake):
+            result = probe_usable_bytes("cuda")
+
+        self.assertEqual(result, 105)
+        fake.mem_get_info.assert_called_once_with(1)
+        fake.memory_reserved.assert_called_once_with(1)
+        fake.memory_allocated.assert_called_once_with(1)
+
 
 class TestPoolBytes(unittest.TestCase):
     def test_tensor_bytes_nested(self):
@@ -458,6 +528,19 @@ class TestConsolidate(unittest.TestCase):
         pool = [self._tensor_on("cuda:0") for _ in range(3)]
         with self._ctx(10, 0)[0], self._ctx(10, 0)[1], mock.patch.object(pp, "_move_pool_to") as mv:
             self.assertEqual(pp.consolidate_pool_onto([pool], "cuda:0", object(), 8), "local")
+        mv.assert_not_called()
+
+    def test_unindexed_target_normalizes_for_local_check(self):
+        fake = mock.Mock()
+        fake.current_device.return_value = 0
+        pool = [self._tensor_on("cuda:0") for _ in range(3)]
+        with (
+            mock.patch("auto_round.utils.device_manager.get_ar_device", return_value=fake),
+            self._ctx(10, 0)[0],
+            self._ctx(10, 0)[1],
+            mock.patch.object(pp, "_move_pool_to") as mv,
+        ):
+            self.assertEqual(pp.consolidate_pool_onto([pool], "cuda", object(), 8), "local")
         mv.assert_not_called()
 
     def test_consolidated_moves_in_place(self):
