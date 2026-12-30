@@ -1263,4 +1263,69 @@ python -m auto_round --model Qwen/Qwen3-0.6B --device_map xpu --output_dir <outp
 python framework/probes.py vllm --model <artifact> --device xpu
 ```
 
+## multi_card
+
+### `mc-q-ar`
+
+devices: xpu · tier: accuracy · check: acc · pass: acc >= 0.85 x BF16 · torch.compile (xpu): on
+
+```bash
+python -m auto_round --model Qwen/Qwen3-0.6B --device_map auto --output_dir <output_dir> --nsamples 32 --seqlen 512 --iters 200 &&
+python -m auto_round eval --model <artifact> --device_map xpu --tasks lambada_openai --limit 1000 --eval_bs 16
+```
+
+### `mc-q-ar-01`
+
+devices: xpu · tier: smoke · check: load · pass: ppl <= 3.0 x BF16 · torch.compile (xpu): on
+
+```bash
+python -m auto_round --model Qwen/Qwen3-0.6B --device_map 0,1 --output_dir <output_dir> --nsamples 32 --seqlen 512 --iters 200 &&
+python -m auto_round eval --model <artifact> --device_map xpu --tasks lambada_openai --limit 32 --eval_bs 16
+```
+
+### `mc-q-autoscheme`
+
+devices: xpu · tier: smoke · check: load · pass: ppl <= 6.0 x BF16
+
+```bash
+python -m auto_round --model Qwen/Qwen3-0.6B --device_map auto --output_dir <output_dir> --nsamples 32 --seqlen 512 --scheme W2A16,W4A16 --bits 3 --iters 200 &&
+python -m auto_round eval --model <artifact> --device_map xpu --tasks lambada_openai --limit 32 --eval_bs 16
+```
+
+### `mc-l-ar`
+
+devices: xpu · tier: coverage · check: acc · pass: acc >= 0.85 x BF16
+
+```bash
+python -m auto_round --model meta-llama/Llama-3.2-1B --device_map auto --output_dir <output_dir> --iters 200 &&
+python -m auto_round eval --model <artifact> --device_map xpu --tasks lambada_openai --limit 1000 --eval_bs 16
+```
+
+### `mc-moe-ar`
+
+devices: xpu · tier: smoke · check: generate · pass: probe succeeds · torch.compile (xpu): on
+
+```bash
+python -m auto_round --model <tiny:tiny_moe> --device_map auto --output_dir <output_dir> --nsamples 32 --seqlen 512 --iters 200 &&
+python framework/probes.py generate --model <artifact> --device xpu
+```
+
+### `mc-olmoe-ar`
+
+devices: xpu · tier: coverage · check: acc · pass: acc >= 0.85 x BF16
+
+```bash
+python -m auto_round --model allenai/OLMoE-1B-7B-0924 --device_map auto --output_dir <output_dir> --iters 200 &&
+python -m auto_round eval --model <artifact> --device_map xpu --tasks lambada_openai --limit 1000 --eval_bs 16
+```
+
+### `mc-qvl-text-ar`
+
+devices: xpu · tier: coverage · check: vlm · pass: output contains 'red'
+
+```bash
+python -m auto_round --model Qwen/Qwen2.5-VL-3B-Instruct --device_map auto --output_dir <output_dir> --nsamples 32 --seqlen 512 --iters 200 &&
+python framework/probes.py vlm --model <artifact> --device xpu
+```
+
 `<device>`: `cpu` or `xpu`, one run per listed device.

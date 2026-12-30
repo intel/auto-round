@@ -39,6 +39,7 @@ CI: `.azure-pipelines/weekly-test-e2e.yml` (weekly).
 | `multimodal_light` | CPU | Tiny MoE / VL / FLUX models |
 | `gguf_llamacpp` | CPU | GGUF export run with llama.cpp |
 | `engine_vllm` | XPU | vLLM serving of `auto_round` / `auto_gptq` / `auto_awq` / `llm_compressor` |
+| `multi_card` | XPU (2 cards) | Quantization with `--device_map auto` (one case with `0,1`): Qwen3-0.6B / Llama-3.2-1B AutoRound, AutoScheme, tiny MoE / OLMoE, Qwen2.5-VL; artifacts checked on one card; `SKIP-deps` with fewer than 2 cards |
 
 Case status values in the summary: `PASS`, `SKIP-deps` (checker module missing),
 `FAIL-timeout`, `FAIL-quant`, `FAIL-nan`, `FAIL-compile` (XPU only), `FAIL-export`,
@@ -91,7 +92,7 @@ Environment variables:
 1. Add a `Case(...)` row to the matching file in `cases/` (set `group`, `model`, CLI `args`,
    `devices`, `tier` and `check`).
 2. For `check="acc"` set `min_ratio`; `check="load"` compares perplexity with BF16 (override with `max_ppl_ratio`); for keyword checks set `expect`; set `compile="on"/"off"`
-   to assert the `torch.compile` state on XPU.
+   to assert the `torch.compile` state on XPU. For multi-card quantization set `device_map` (e.g. `"auto"`) and `min_cards`.
 3. A known failure gets `xfail="<reason and issue link>"`; it runs with `strict=True`, so the
    marker must be removed once the bug is fixed.
 4. New models go into `framework/models.py`; new checkers into `framework/probes.py`.

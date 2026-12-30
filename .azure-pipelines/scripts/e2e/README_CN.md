@@ -38,6 +38,7 @@ CI：`.azure-pipelines/weekly-test-e2e.yml`（每周）。
 | `multimodal_light` | CPU | Tiny MoE / VL / FLUX 模型 |
 | `gguf_llamacpp` | CPU | 用 llama.cpp 运行 GGUF 导出产物 |
 | `engine_vllm` | XPU | 用 vLLM 加载 `auto_round` / `auto_gptq` / `auto_awq` / `llm_compressor` 产物 |
+| `multi_card` | XPU（2 卡） | 用 `--device_map auto` 量化（另有一个 `0,1` 用例）：Qwen3-0.6B / Llama-3.2-1B AutoRound、AutoScheme、tiny MoE / OLMoE、Qwen2.5-VL；产物在单卡上检查；不足 2 卡时记为 `SKIP-deps` |
 
 汇总中的用例状态：`PASS`、`SKIP-deps`（缺少检查器依赖）、`FAIL-timeout`、`FAIL-quant`、`FAIL-nan`、
 `FAIL-compile`（仅 XPU）、`FAIL-export`、`FAIL-load`（eval/探针加载产物失败）、`FAIL-infer`（加载成功后运行失败）、`FAIL-acc`、`FAIL-keyword`、`FAIL-layout`、
@@ -88,7 +89,7 @@ HTML 报告在 *All cases* 表的 *Command* 列中展示。除非设置 `E2E_KEE
 
 1. 在 `cases/` 中对应文件里加一行 `Case(...)`（设置 `group`、`model`、CLI `args`、`devices`、`tier`、`check`）。
 2. `check="acc"` 需设置 `min_ratio`；`check="load"` 与 BF16 比较困惑度（可用 `max_ppl_ratio` 覆盖）；关键字检查设置 `expect`；设置 `compile="on"/"off"` 可在 XPU 上断言
-   `torch.compile` 状态。
+   `torch.compile` 状态。多卡量化设置 `device_map`（如 `"auto"`）和 `min_cards`。
 3. 已知问题用 `xfail="<原因及 issue 链接>"` 标记；它以 `strict=True` 运行，bug 修复后必须移除该标记。
 4. 新模型加到 `framework/models.py`，新检查器加到 `framework/probes.py`。
 5. 提交前用 `--e2e-dry-run` 检查生成结果。

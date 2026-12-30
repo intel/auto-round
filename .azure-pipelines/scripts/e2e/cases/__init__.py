@@ -13,9 +13,9 @@
 # limitations under the License.
 """All e2e case tables. Order inside a group is execution order."""
 
-from . import dense_llm, diffusion, engines, model_free, moe, omni, vlm
+from . import dense_llm, diffusion, engines, model_free, moe, multi_card, omni, vlm
 
-_MODULES = (dense_llm, model_free, moe, vlm, omni, diffusion, engines)
+_MODULES = (dense_llm, model_free, moe, vlm, omni, diffusion, engines, multi_card)
 
 CASES = [case for mod in _MODULES for case in mod.CASES]
 ORDER_CHECKS = [check for mod in _MODULES for check in mod.ORDER_CHECKS]

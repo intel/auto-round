@@ -25,6 +25,7 @@ parameters:
       - { name: vlm_omni, timeout: 480 }
       - { name: diffusion, timeout: 600 }
       - { name: train, timeout: 240 }
+      - { name: multi_card, timeout: 480 }
       - { name: engine_vllm, timeout: 360 }
   # Optional case-id regex for manual runs; a blank value runs every case of each group.
   - name: caseFilter
