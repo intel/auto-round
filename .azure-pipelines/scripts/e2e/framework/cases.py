@@ -58,6 +58,8 @@ class Case:
     xfail: str | None = None  # reason (with issue link); run with strict=True
     probe: tuple[tuple[str, str], ...] = ()  # extra probe options, e.g. (("steps", "4"), ("size", "256"))
     env: dict[str, str] = field(default_factory=dict)
+    device_map: str | None = None  # quantization --device_map override (e.g. "auto", "0,1"); None = the device
+    min_cards: int = 1  # cards of ``device`` needed; fewer -> SKIP-deps
 
     def __post_init__(self):
         assert self.tier in TIERS, f"{self.id}: bad tier {self.tier}"

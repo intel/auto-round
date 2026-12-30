@@ -110,7 +110,7 @@ def _run_case(case: Case, e2e, cmds: list[str]) -> tuple[float | None, float | N
     model, extra = resolve(case.model)
     env = {"AR_WORK_SPACE": str(e2e.out / "work" / e2e.device / case.id), **case.env}
     quant_log = logs / f"{case.id}.quant.log"
-    cmd = runner.quant_cmd(model, extra, case.args, e2e.device, out, case.calib)
+    cmd = runner.quant_cmd(model, extra, case.args, e2e.device, out, case.calib, case.device_map)
     cmds.append(shlex.join(cmd))
     q = runner.run(cmd, quant_log, case.budget, env)
     text = q.text
@@ -176,14 +176,25 @@ def _run_case(case: Case, e2e, cmds: list[str]) -> tuple[float | None, float | N
     return None, None, note, got
 
 
+def _card_count(device: str) -> int:
+    import torch
+
+    mod = getattr(torch, device, None)
+    return mod.device_count() if mod is not None and mod.is_available() else 0
+
+
 def test_case(case: Case, e2e):
     row = dict(device=e2e.device, group=case.group, tier=case.tier, case=case.id)
     needed = (*NEEDS.get(case.check, ()), *case.requires)
     missing = [m for m in needed if importlib.util.find_spec(m) is None]
+    if not e2e.dry_run and case.min_cards > 1 and _card_count(e2e.device) < case.min_cards:
+        missing.append(f"{case.min_cards} {e2e.device} cards")
     if missing or e2e.dry_run:
         spec = MODELS[case.model]
         model = spec.source if spec.builder is None else f"<{case.model} built from {spec.source}>"
-        planned = shlex.join(runner.quant_cmd(model, spec.extra_args, case.args, e2e.device, Path("<out>"), case.calib))
+        planned = shlex.join(
+            runner.quant_cmd(model, spec.extra_args, case.args, e2e.device, Path("<out>"), case.calib, case.device_map)
+        )
     if missing:
         e2e.recorder.record(**row, status="SKIP-deps", note=f"missing {','.join(missing)}", cmd=planned)
         pytest.skip(f"missing modules: {missing}")

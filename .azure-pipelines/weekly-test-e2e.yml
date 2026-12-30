@@ -8,6 +8,7 @@ pr: none
 
 parameters:
   # timeout is the job budget in minutes; per-case budgets are enforced by the framework.
+  # pool (optional) overrides the stage pool for that group's job, e.g. B60-2C for 2-card XPU cases.
   - name: cpuGroups
     type: object
     default:
@@ -25,7 +26,10 @@ parameters:
       - { name: vlm_omni, timeout: 480 }
       - { name: diffusion, timeout: 600 }
       - { name: train, timeout: 240 }
+      - { name: multi_card, timeout: 480, pool: B60-2C }
       - { name: engine_vllm, timeout: 360 }
+  # Manual runs can narrow the groups, e.g. only XPU multi_card: type `[]` for cpuGroups (a cleared box
+  # falls back to the default) and `[{ name: multi_card, timeout: 480, pool: B60-2C }]` for xpuGroups. An empty list gets no stage.
   # Optional case-id regex for manual runs; a blank value runs every case of each group.
   - name: caseFilter
     type: string
@@ -46,51 +50,58 @@ variables:
   REPO: $(Build.Repository.Uri)
 
 stages:
-  - stage: CPU_E2E
-    displayName: CPU e2e
-    dependsOn: []
-    pool: INTEL-CPU
-    jobs:
-      - ${{ each group in parameters.cpuGroups }}:
-          - job: cpu_${{ group.name }}
-            displayName: CPU ${{ group.name }}
-            timeoutInMinutes: ${{ group.timeout }}
-            steps:
-              - template: template/e2e-template.yml
-                parameters:
-                  device: cpu
-                  group: ${{ group.name }}
-                  caseFilter: ${{ trim(parameters.caseFilter) }}
-                  uploadPath: $(UPLOAD_PATH)
-                  imageTag: "py314"
-                  dockerFileName: "cpu.dockerfile"
-                  containerName: "AutoRoundE2E$(NODE_LABEL)"
+  - ${{ if ne(length(parameters.cpuGroups), 0) }}:
+    - stage: CPU_E2E
+      displayName: CPU e2e
+      dependsOn: []
+      pool: INTEL-CPU
+      jobs:
+        - ${{ each group in parameters.cpuGroups }}:
+            - job: cpu_${{ group.name }}
+              displayName: CPU ${{ group.name }}
+              timeoutInMinutes: ${{ group.timeout }}
+              steps:
+                - template: template/e2e-template.yml
+                  parameters:
+                    device: cpu
+                    group: ${{ group.name }}
+                    caseFilter: ${{ trim(parameters.caseFilter) }}
+                    uploadPath: $(UPLOAD_PATH)
+                    imageTag: "py314"
+                    dockerFileName: "cpu.dockerfile"
+                    containerName: "AutoRoundE2E$(NODE_LABEL)"
 
-  - stage: XPU_E2E
-    displayName: XPU e2e
-    dependsOn: []
-    pool: B60
-    jobs:
-      - ${{ each group in parameters.xpuGroups }}:
-          - job: xpu_${{ group.name }}
-            displayName: XPU ${{ group.name }}
-            timeoutInMinutes: ${{ group.timeout }}
-            steps:
-              - template: template/e2e-template.yml
-                parameters:
-                  device: xpu
-                  group: ${{ group.name }}
-                  caseFilter: ${{ trim(parameters.caseFilter) }}
-                  uploadPath: $(UPLOAD_PATH)
-                  imageTag: "py314-xpu"
-                  dockerFileName: "xpu.dockerfile"
-                  containerName: "AutoRoundE2E$(NODE_LABEL)"
+  - ${{ if ne(length(parameters.xpuGroups), 0) }}:
+    - stage: XPU_E2E
+      displayName: XPU e2e
+      dependsOn: []
+      pool: B60
+      jobs:
+        - ${{ each group in parameters.xpuGroups }}:
+            - job: xpu_${{ group.name }}
+              displayName: XPU ${{ group.name }}
+              pool: ${{ coalesce(group.pool, 'B60') }}
+              timeoutInMinutes: ${{ group.timeout }}
+              steps:
+                - template: template/e2e-template.yml
+                  parameters:
+                    device: xpu
+                    group: ${{ group.name }}
+                    caseFilter: ${{ trim(parameters.caseFilter) }}
+                    uploadPath: $(UPLOAD_PATH)
+                    imageTag: "py314-xpu"
+                    dockerFileName: "xpu.dockerfile"
+                    containerName: "AutoRoundE2E$(NODE_LABEL)"
 
   - stage: Summary
     displayName: e2e summary
     pool:
       vmImage: "ubuntu-latest"
-    dependsOn: [CPU_E2E, XPU_E2E]
+    dependsOn:
+      - ${{ if ne(length(parameters.cpuGroups), 0) }}:
+          - CPU_E2E
+      - ${{ if ne(length(parameters.xpuGroups), 0) }}:
+          - XPU_E2E
     condition: not(canceled())
     jobs:
       - job: Summary

@@ -55,7 +55,9 @@ def case_commands(case, device: str) -> list[str]:
     """Mirror of ``test_e2e_matrix._run_case`` command construction."""
     spec = MODELS[case.model]
     env = " ".join(f"{k}={shlex.quote(v)}" for k, v in case.env.items())
-    quant = runner.quant_cmd(_model(case.model), spec.extra_args, case.args, device, Path("<output_dir>"), case.calib)
+    quant = runner.quant_cmd(
+        _model(case.model), spec.extra_args, case.args, device, Path("<output_dir>"), case.calib, case.device_map
+    )
     cmds = [(env + " " if env else "") + _join(quant)]
     if case.check in ("load", "acc"):
         limit = SMOKE_LIMIT if case.check == "load" else EVAL_LIMIT

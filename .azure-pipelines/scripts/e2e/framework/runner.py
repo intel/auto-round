@@ -74,8 +74,17 @@ def run(cmd: list[str], log: Path, timeout: int, env: dict[str, str] | None = No
     return RunResult(rc, time.monotonic() - t0, timed_out, log)
 
 
-def quant_cmd(model: str, extra: tuple[str, ...], args: tuple[str, ...], device: str, out_dir: Path, calib: bool):
-    cmd = [PY, "-m", "auto_round", "--model", model, *extra, "--device_map", device, "--output_dir", str(out_dir)]
+def quant_cmd(
+    model: str,
+    extra: tuple[str, ...],
+    args: tuple[str, ...],
+    device: str,
+    out_dir: Path,
+    calib: bool,
+    device_map: str | None = None,
+):
+    dm = device_map or device
+    cmd = [PY, "-m", "auto_round", "--model", model, *extra, "--device_map", dm, "--output_dir", str(out_dir)]
     if calib and "--nsamples" not in args:
         cmd += list(CALIB_ARGS)
     return cmd + list(args)
