@@ -14,6 +14,7 @@ from auto_round.export.formats.compressed_tensors.utils import (
     assign_config_group_targets,
     collect_fused_expert_modules,
     compact_expert_targets,
+    compact_model_free_config,
     finalize_llmcompressor_config_names,
     ignore_fused_experts_for_vllm,
     revert_quantization_config_names,
@@ -177,6 +178,56 @@ def test_compact_llmcompressor_config_keeps_exact_paths_and_merges_regex_ignores
     pattern = compacted["ignore"][0][3:]
     assert all(re.match(pattern, f"model.layers.{layer}.mlp.gate") for layer in range(24))
     assert not re.match(pattern, "model.layers.24.mlp.gate")
+
+
+def test_compact_model_free_config_keeps_short_and_class_entries():
+    config = {
+        "config_groups": {"group_0": {"targets": ["Linear", "model.layers.0.attn.wq_a", "model.layers.0.attn.wo_a"]}},
+        "ignore": ["lm_head", "model.layers.0.ffn.gate"],
+    }
+    compacted = compact_model_free_config(
+        config,
+        ["model.layers.0.attn.wq_a", "model.layers.0.attn.wo_a"],
+        ["lm_head", "model.layers.0.ffn.gate"],
+    )
+
+    assert compacted == config
+
+
+def test_compact_model_free_config_folds_long_lists_into_prefix_agnostic_regexes():
+    dense = [f"model.layers.{layer}.attn.{proj}" for layer in range(8) for proj in ("wq_a", "wo_a")]
+    experts = [
+        f"model.layers.{layer}.ffn.experts.{expert}.w{proj}"
+        for layer in range(4)
+        for expert in range(4)
+        for proj in (1, 2, 3)
+    ]
+    gates = [f"model.layers.{layer}.ffn.gate" for layer in range(8)]
+    config = {
+        "config_groups": {
+            "group_0": {"targets": ["Linear", *dense]},
+            "group_1": {"targets": [*experts, "RoutedExperts"]},
+        },
+        "ignore": ["lm_head", *gates],
+    }
+
+    compacted = compact_model_free_config(config, dense + experts, ["lm_head", *gates])
+
+    mxfp8_targets = compacted["config_groups"]["group_0"]["targets"]
+    mxfp4_targets = compacted["config_groups"]["group_1"]["targets"]
+    assert mxfp8_targets[0] == "Linear" and len(mxfp8_targets) == 2
+    assert mxfp4_targets[-1] == "RoutedExperts" and len(mxfp4_targets) == 2
+    assert compacted["ignore"][0] == "lm_head" and len(compacted["ignore"]) == 2
+
+    def _matches(targets, name):
+        return any(target.startswith("re:") and re.match(target[3:], name) for target in targets)
+
+    assert _matches(mxfp8_targets, "language_model.model.layers.7.attn.wo_a")
+    assert not _matches(mxfp8_targets, "model.layers.0.ffn.experts.1.w2")
+    assert _matches(mxfp4_targets, "language_model.model.layers.3.ffn.experts.2.w1")
+    assert not _matches(mxfp4_targets, "model.layers.0.attn.wq_a")
+    assert _matches(compacted["ignore"], "language_model.model.layers.4.ffn.gate")
+    assert not _matches(compacted["ignore"], "model.layers.0.attn.wq_a")
 
 
 def test_compact_expert_targets_keeps_vllm_probe_names_and_exact_match_set():

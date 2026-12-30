@@ -36,11 +36,11 @@ import torch
 from auto_round.compressors.utils import is_mx_fp, is_nv_fp
 from auto_round.export.formats.compressed_tensors.utils import add_routed_experts_if_moe as _add_routed_experts_if_moe
 from auto_round.export.formats.compressed_tensors.utils import assign_config_group_targets
+from auto_round.export.formats.compressed_tensors.utils import compact_model_free_config as _compact_model_free_config
 from auto_round.export.formats.compressed_tensors.utils import (
     ignore_fused_experts_for_vllm as _ignore_fused_experts_for_vllm,
 )
 from auto_round.export.formats.compressed_tensors.utils import normalize_expert_groups as _normalize_expert_groups
-from auto_round.export.formats.compressed_tensors.utils import select_fallback_group
 from auto_round.logger import logger
 from auto_round.schemes import PRESET_SCHEMES, QuantizationScheme, preset_name_to_scheme
 from auto_round.utils.common import _normalize_tensor_name_for_warning, to_standard_regex
@@ -3229,7 +3229,6 @@ def _build_mxfp_quantization_config(
     quantized_layers: list[str],
     ignored_layers: list[str],
     layer_config: dict | None = None,
-    largest_group_fallback: bool = True,
 ) -> dict:
     """Build a compressed-tensors / llm-compressor style quantization_config
     dict for MXFP4 / MXFP8 model-free output, including mixed-precision cases.
@@ -3238,10 +3237,11 @@ def _build_mxfp_quantization_config(
     data_type (e.g. some layers are MXFP8 while the default is MXFP4, or
     some layers use NVFP4_E5M3 while the default is MXFP8), the function
     creates one ``config_group`` per distinct ``(bits, data_type)`` pair.
-    When a default group exists, the largest group (or the default group when
-    ``largest_group_fallback`` is False) uses ``targets=["Linear"]`` as a
-    catch-all and the others list their layers explicitly.  The top-level
-    ``"format"`` is set to ``"mixed-precision"`` when more than one group is produced.
+    When a default group exists, it owns the ``["Linear"]`` catch-all and keeps
+    its explicit layer targets as well, so renamed/fused modules or LinearBase
+    subclasses whose class name lacks ``Linear`` still match their scheme; the
+    other groups list their layers explicitly.  The top-level ``"format"`` is
+    set to ``"mixed-precision"`` when more than one group is produced.
 
     Mirrors the per-group format produced by
     :mod:`auto_round.export.formats.compressed_tensors.float`.
@@ -3328,12 +3328,16 @@ def _build_mxfp_quantization_config(
     # The configured default comes first; remaining explicit groups retain their
     # descending bit-width order, with a different catch-all group last.
     default_key = (bits, default_data_type)
-    fallback_key = None
-    if default_key in scheme_groups:
-        fallback_key = select_fallback_group(scheme_groups, default_key) if largest_group_fallback else default_key
+    fallback_key = default_key if default_key in scheme_groups else None
     group_targets = assign_config_group_targets(
         scheme_groups, ["Linear"] if fallback_key is not None else None, fallback_key
     )
+    if fallback_key is not None:
+        # Keep explicit targets next to the class catch-all: renamed/fused modules
+        # or LinearBase subclasses whose class name lacks "Linear" only match exact names.
+        group_targets[fallback_key] = list(
+            dict.fromkeys(group_targets[fallback_key] + list(scheme_groups[fallback_key]))
+        )
     override_items = sorted(
         [(key, layers) for key, layers in scheme_groups.items() if key != fallback_key],
         key=lambda x: x[0][0],
@@ -3704,7 +3708,13 @@ def _build_quantization_config(
             qconfig["format"] = "nvfp4-pack-quantized"
             qconfig["config_groups"]["group_0"]["format"] = qconfig["format"]
         qconfig.update(_get_llm_compressor_metadata())
-        return _normalize_expert_groups(_ignore_fused_experts_for_vllm(qconfig, ignored_layers, quantized_layers))
+        return _normalize_expert_groups(
+            _compact_model_free_config(
+                _ignore_fused_experts_for_vllm(qconfig, ignored_layers, quantized_layers),
+                quantized_layers,
+                ignored_layers,
+            )
+        )
     if is_mx_fp(data_type) or (is_fp_default and _layer_config_has_mxfp(layer_config)):
         if format in ("auto_round", "auto_round:auto_gptq"):
             return _build_mxfp_autoround_quantization_config(
@@ -3719,8 +3729,6 @@ def _build_quantization_config(
             quantized_layers=quantized_layers,
             ignored_layers=ignored_layers,
             layer_config=layer_config,
-            # Source conversion treats the catch-all group as the default MXFP scheme.
-            largest_group_fallback=source_quant_config is None,
         )
         source_ct = _source_config_to_ct(source_quant_config)
         if source_ct:
@@ -3730,7 +3738,13 @@ def _build_quantization_config(
             "compressed-tensors"
         ):
             qconfig = _explicit_mxfp_targets(qconfig, quantized_layers)
-        return _normalize_expert_groups(_ignore_fused_experts_for_vllm(qconfig, ignored_layers, quantized_layers))
+        return _normalize_expert_groups(
+            _compact_model_free_config(
+                _ignore_fused_experts_for_vllm(qconfig, ignored_layers, quantized_layers),
+                quantized_layers,
+                ignored_layers,
+            )
+        )
 
     # When the default is full-precision (BF16/FP16) but INT layers were
     # quantized via layer_config, derive the dominant INT scheme and use it as

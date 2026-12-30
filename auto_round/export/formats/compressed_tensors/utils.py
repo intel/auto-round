@@ -96,6 +96,163 @@ def assign_config_group_targets(
     return targets
 
 
+_TEMPLATE_MIN_GROUP_SIZE = 4
+
+
+def _name_template(name: str) -> tuple:
+    """Return a template replacing numeric dot-separated path segments with ``None``."""
+    return tuple(None if segment.isdigit() else segment for segment in name.split("."))
+
+
+def _template_numeric_columns(names: list[str], template: tuple) -> tuple:
+    """Return sorted numeric values for each ``None`` position of *template*."""
+    columns = []
+    for position, token in enumerate(template):
+        if token is None:
+            columns.append(tuple(sorted({int(name.split(".")[position]) for name in names})))
+    return tuple(columns)
+
+
+def _render_name_regex(template: tuple, columns: tuple, last_alternatives: tuple | None, start: int) -> str:
+    """Render a prefix-agnostic ``re:`` pattern for *template* keeping segments from *start*."""
+    tokens = []
+    column_index = 0
+    for index in range(start, len(template)):
+        token = template[index]
+        if token is None:
+            tokens.append(_numeric_values_to_regex(list(columns[column_index])))
+            column_index += 1
+        elif index == len(template) - 1 and last_alternatives is not None:
+            escaped = [re.escape(alternative) for alternative in last_alternatives]
+            tokens.append(escaped[0] if len(escaped) == 1 else "(?:" + "|".join(escaped) + ")")
+        else:
+            tokens.append(re.escape(token))
+    return r"re:(?:.*\.)?" + r"\.".join(tokens) + "$"
+
+
+def _compact_layer_name_entries(
+    entries: list[str],
+    allowed_names: set[str],
+    universe_names: set[str],
+    *,
+    min_group_size: int = _TEMPLATE_MIN_GROUP_SIZE,
+) -> list[str]:
+    """Fold runs of exact dotted layer names into short prefix-agnostic ``re:`` targets.
+
+    Class targets (``Linear``, ``RoutedExperts``) and existing ``re:`` entries are kept.  A template regex is
+    only accepted when it is shorter than the exact names it replaces and its match set over the model's layer
+    names stays within ``allowed_names``; otherwise the affected names stay literal.
+    """
+    compressible = [
+        entry for entry in entries if isinstance(entry, str) and "." in entry and not entry.startswith("re:")
+    ]
+    if len(compressible) < min_group_size:
+        return list(entries)
+
+    template_groups: dict[tuple, list[str]] = {}
+    for name in compressible:
+        template_groups.setdefault(_name_template(name), []).append(name)
+
+    buckets: dict[tuple, dict] = {}
+    for template, names in template_groups.items():
+        columns = _template_numeric_columns(names, template)
+        if not columns:
+            continue
+        if template[-1] is None:
+            key = (template, columns, False)
+            bucket = buckets.setdefault(
+                key, {"names": [], "template": template, "columns": columns, "alternatives": None}
+            )
+        else:
+            key = (template[:-1], columns, True)
+            bucket = buckets.setdefault(
+                key, {"names": [], "template": template, "columns": columns, "alternatives": set()}
+            )
+            bucket["alternatives"].add(template[-1])
+        bucket["names"].extend(names)
+
+    first_position = {name: index for index, name in enumerate(entries)}
+    ordered_buckets = sorted(buckets.values(), key=lambda bucket: min(first_position[name] for name in bucket["names"]))
+    accepted: list[tuple[str, set[str]]] = []
+    covered: set[str] = set()
+    for bucket in ordered_buckets:
+        names = bucket["names"]
+        if len(names) < min_group_size or set(names) <= covered:
+            continue
+        template = bucket["template"]
+        columns = bucket["columns"]
+        alternatives = None if bucket["alternatives"] is None else tuple(sorted(bucket["alternatives"]))
+        first_numeric = next((index for index, token in enumerate(template) if token is None), len(template))
+        if first_numeric == len(template):
+            continue
+        group_names = set(names)
+        exact_chars = sum(len(name) + 3 for name in names)
+        for start in range(first_numeric, -1, -1):
+            pattern = _render_name_regex(template, columns, alternatives, start)
+            try:
+                compiled = re.compile(pattern[3:])
+            except re.error:
+                continue
+            if len(pattern) + 2 >= exact_chars:
+                continue
+            matched_names = {name for name in universe_names if compiled.match(name)}
+            if not group_names <= matched_names or not matched_names <= allowed_names:
+                continue
+            accepted.append((pattern, matched_names))
+            covered.update(matched_names)
+            break
+
+    if not accepted:
+        return list(entries)
+
+    name_to_pattern: dict[str, str] = {}
+    for pattern, matched_names in accepted:
+        for name in matched_names:
+            name_to_pattern.setdefault(name, pattern)
+
+    compacted: list[str] = []
+    emitted_patterns: set[str] = set()
+    for entry in entries:
+        pattern = name_to_pattern.get(entry) if isinstance(entry, str) else None
+        if pattern is None:
+            compacted.append(entry)
+        elif pattern not in emitted_patterns:
+            compacted.append(pattern)
+            emitted_patterns.add(pattern)
+    return compacted
+
+
+def compact_model_free_config(qconfig: dict, quantized_layers: list[str], ignored_layers: list[str]) -> dict:
+    """Shorten model-free llm_compressor configs by folding long exact layer lists into ``re:`` targets.
+
+    Exact names in group targets and ``ignore`` are folded into prefix-agnostic patterns (e.g.
+    ``re:(?:.*\\.)?<layers>\\.attn\\.(?:wq_a|wo_a)$``) that match both checkpoint and runtime names (e.g. VLM
+    wrappers) because vLLM does not rewrite ``re:`` entries with its name mapper.  Every candidate pattern must
+    match exactly the allowed layer names of its group over the model's layer names, so groups and ``ignore``
+    stay disjoint after compaction.
+    """
+    universe = set(quantized_layers) | set(ignored_layers)
+    groups = qconfig.get("config_groups") or {}
+    for group in groups.values():
+        for target in group.get("targets") or []:
+            if isinstance(target, str) and "." in target and not target.startswith("re:"):
+                universe.add(target)
+    for entry in qconfig.get("ignore") or []:
+        if isinstance(entry, str) and "." in entry and not entry.startswith("re:"):
+            universe.add(entry)
+    for group in groups.values():
+        targets = group.get("targets")
+        if not targets:
+            continue
+        allowed = {t for t in targets if isinstance(t, str) and "." in t and not t.startswith("re:")}
+        group["targets"] = _compact_layer_name_entries(targets, allowed, universe)
+    ignore = qconfig.get("ignore")
+    if ignore:
+        allowed = {t for t in ignore if isinstance(t, str) and "." in t and not t.startswith("re:")}
+        qconfig["ignore"] = _compact_layer_name_entries(ignore, allowed, universe)
+    return qconfig
+
+
 def compact_expert_targets(qconfig: dict) -> dict:
     """Replace per-expert exact targets with the vLLM probe names plus one regex per expert container.
 
