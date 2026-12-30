@@ -452,8 +452,9 @@ class QuantLinear(GenericBitPackingMixin, nn.Module):
                 weights.append(scale_i[g_idx_i.long()] * (weight_i - zeros_i[g_idx_i.long()]))
             weights = torch.cat(weights, dim=1)
         else:
-            repeat_scales = self.scales.repeat_interleave(self.group_size, dim=0)
-            repeat_zeros = zeros.repeat_interleave(self.group_size, dim=0)
+            # The last group is shorter when group_size does not divide infeatures
+            repeat_scales = self.scales.repeat_interleave(self.group_size, dim=0)[: self.infeatures]
+            repeat_zeros = zeros.repeat_interleave(self.group_size, dim=0)[: self.infeatures]
             weights = repeat_scales * (weight - repeat_zeros)
         return weights
 

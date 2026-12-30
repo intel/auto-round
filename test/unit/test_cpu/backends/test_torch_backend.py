@@ -29,7 +29,11 @@ import torch
 from transformers import AutoModelForCausalLM, AutoRoundConfig, AutoTokenizer
 
 from auto_round import AutoRound
+from auto_round.inference.backend import get_layer_backend
+from auto_round.schemes import QuantizationScheme
 from auto_round.utils.device_manager import get_major_device
+from auto_round_extension.torch.qlinear_torch import QuantLinear
+from auto_round_extension.torch.qlinear_torch_zp import QuantLinear as QuantLinearZP
 
 _AVAILABLE_DEVICES = [get_major_device()]
 
@@ -99,3 +103,35 @@ class TestTorchBackendFunctional:
         )
         tokenizer = AutoTokenizer.from_pretrained(quantized_model_path)
         model_infer(model, tokenizer)
+
+
+# (in_features, group_size) where the last group is shorter than group_size.
+_SHORTER_LAST_GROUP_CASES = [(96, 64), (64, 128), (576, 128)]
+
+
+@pytest.mark.parametrize("layer_cls", [QuantLinear, QuantLinearZP])
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 7, 8])
+@pytest.mark.parametrize("in_features, group_size", _SHORTER_LAST_GROUP_CASES)
+def test_torch_layer_with_shorter_last_group(layer_cls, bits, in_features, group_size):
+    """The packed layer applies exactly the weight that was packed."""
+    generator = torch.Generator().manual_seed(0)
+    out_features, num_groups, maxq = 32, -(-in_features // group_size), 2**bits - 1
+    # Every weight is a value that float16 holds exactly.
+    scales = torch.randint(1, 9, (out_features, num_groups), generator=generator) / 64
+    zeros = torch.randint(1, maxq + 1, (out_features, num_groups), generator=generator).float()
+    levels = torch.randint(0, maxq + 1, (out_features, in_features), generator=generator).float()
+    group_of_input = torch.arange(in_features) // group_size
+    weight = (levels - zeros[:, group_of_input]) * scales[:, group_of_input]
+
+    linear = torch.nn.Linear(in_features, out_features, bias=False)
+    linear.weight.data = weight
+    layer = layer_cls(bits, group_size, in_features, out_features, bias=False)
+    layer.pack(linear, scales, zeros, device="cpu")
+
+    assert torch.equal(layer(torch.eye(in_features)), weight.t())
+
+
+@pytest.mark.parametrize("in_features, group_size", _SHORTER_LAST_GROUP_CASES)
+def test_torch_backend_accepts_shorter_last_group(in_features, group_size):
+    config = QuantizationScheme(bits=4, group_size=group_size, sym=True, data_type="int")
+    assert get_layer_backend("cpu", "torch", "auto_round:auto_gptq", config, in_features, 32) == "auto_round:torch_zp"
