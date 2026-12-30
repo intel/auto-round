@@ -180,6 +180,17 @@ class TestGetLayerConfig:
         remap.assert_called_once()
         assert sorted(configs) == ["model.layers.0.k", "model.layers.0.q"]
 
+    @pytest.mark.parametrize(
+        "blocks", ["language_model.model.layers", "vision_tower.transformer.layers,language_model.model.layers"]
+    )
+    def test_vlm_needs_the_rename_of_the_inner_class_too(self, blocks):
+        transformers = pytest.importorskip("transformers", minversion="5.9.0")
+        with torch.device("meta"):
+            model = transformers.Mistral3ForConditionalGeneration(transformers.Mistral3Config())
+        layers = cm.get_layer_config(model, _cfg(block_name_to_quantize=blocks))
+        assert "model.language_model.layers.0.mlp.up_proj" in layers
+        assert any("vision_tower" in name for name in layers) == ("vision_tower" in blocks)
+
 
 class TestConvertGptqV1ToV2:
     @pytest.mark.parametrize("version, cls_name", [("7.0.0", "ExllamaV2Linear"), ("6.0.0", "ExllamaV2QuantLinear")])

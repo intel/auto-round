@@ -20,6 +20,7 @@ import torch
 import torch.nn as nn
 from packaging.version import Version
 from tqdm import tqdm
+from transformers import PreTrainedModel
 from transformers.pytorch_utils import Conv1D
 
 from auto_round.export.formats import BackendDataType
@@ -187,6 +188,28 @@ def get_available_devices():
     return [*get_available_device_types(), "cpu"]  # CPU is always available
 
 
+def _apply_model_renames(model, quant_block_list, extra_config):
+    """Rename checkpoint paths to module paths the way Transformers does for the weights.
+
+    A VLM can need a rename from its outer class and another from its inner class (e.g. Mistral3Model).
+    """
+    try:
+        from transformers.conversion_mapping import get_model_conversion_mapping
+        from transformers.core_model_loading import WeightRenaming, rename_source_key
+    except ImportError:
+        return quant_block_list, extra_config
+    if not isinstance(model, PreTrainedModel):
+        return quant_block_list, extra_config
+
+    conversions = get_model_conversion_mapping(model, add_legacy=False)
+    renamings = [c for c in conversions if isinstance(c, WeightRenaming)]
+    new_block_list = [rename_source_key(b, renamings, [])[0] for b in quant_block_list]
+    if new_block_list == quant_block_list:
+        return quant_block_list, extra_config
+    logger.info(f"Remapped block_name_to_quantize: {quant_block_list} -> {new_block_list}")
+    return new_block_list, {rename_source_key(k, renamings, [])[0]: v for k, v in (extra_config or {}).items()}
+
+
 def _remap_paths_for_text_model(model, quant_block_list, extra_config):
     """Remap quantization paths when a composite model checkpoint is loaded as its text sub-model.
 
@@ -334,14 +357,6 @@ def get_layer_config(model, quantization_config):
                     quant_block_list[i], checkpoint_conversion_mapping
                 )
 
-    # Get layer names that will be quantized
-    layer_names = []
-    for n, m in model.named_modules():
-        if type(m) not in SUPPORTED_LAYER_TYPES:
-            continue
-        if check_start_with_block_name(n, quant_block_list):
-            layer_names.append(n)
-
     # Load extra configuration if available
     extra_config = getattr(quantization_config, "extra_config", {})
 
@@ -352,6 +367,16 @@ def get_layer_config(model, quantization_config):
             new_key = apply_checkpoint_conversion_mapping(key, checkpoint_conversion_mapping)
             remapped_extra_config[new_key] = value
         extra_config = remapped_extra_config
+
+    quant_block_list, extra_config = _apply_model_renames(model, quant_block_list, extra_config)
+
+    # Get layer names that will be quantized
+    layer_names = []
+    for n, m in model.named_modules():
+        if type(m) not in SUPPORTED_LAYER_TYPES:
+            continue
+        if check_start_with_block_name(n, quant_block_list):
+            layer_names.append(n)
 
     # When a composite model (e.g. VLM) is loaded as its text sub-model via AutoModelForCausalLM,
     # block_name_to_quantize may still reference composite-level paths (e.g. "model.language_model.layers")
