@@ -155,12 +155,21 @@ python -m auto_round --model facebook/opt-125m --device_map xpu --output_dir <ou
 python -m auto_round eval --model <artifact> --device_map xpu --tasks lambada_openai --limit 32 --eval_bs 16
 ```
 
-### `opt-fp8block-rtn`
+### `opt-fp8block-fp8-rtn`
 
 devices: xpu · tier: smoke · check: load · pass: ppl <= 3.0 x BF16 · torch.compile (xpu): off
 
 ```bash
-python -m auto_round --model facebook/opt-125m --device_map xpu --output_dir <output_dir> --nsamples 32 --seqlen 512 --scheme FP8_BLOCK --iters 0 &&
+python -m auto_round --model facebook/opt-125m --device_map xpu --output_dir <output_dir> --nsamples 32 --seqlen 512 --scheme FP8_BLOCK --iters 0 --format fp8 &&
+python -m auto_round eval --model <artifact> --device_map xpu --tasks lambada_openai --limit 32 --eval_bs 16
+```
+
+### `opt-fp8block-llmc-rtn`
+
+devices: xpu · tier: smoke · check: load · pass: ppl <= 3.0 x BF16 · torch.compile (xpu): off
+
+```bash
+python -m auto_round --model facebook/opt-125m --device_map xpu --output_dir <output_dir> --nsamples 32 --seqlen 512 --scheme FP8_BLOCK --iters 0 --format llm_compressor &&
 python -m auto_round eval --model <artifact> --device_map xpu --tasks lambada_openai --limit 32 --eval_bs 16
 ```
 
@@ -335,12 +344,21 @@ python -m auto_round --model <tiny:qwen2l> --device_map xpu --output_dir <output
 python -m auto_round eval --model <artifact> --device_map xpu --tasks lambada_openai --limit 32 --eval_bs 16
 ```
 
-### `qwen2l-fp8block-rtn`
+### `qwen2l-fp8block-fp8-rtn`
 
 devices: xpu · tier: smoke · check: load · pass: ppl <= 3.0 x BF16 · torch.compile (xpu): off
 
 ```bash
-python -m auto_round --model <tiny:qwen2l> --device_map xpu --output_dir <output_dir> --nsamples 32 --seqlen 512 --scheme FP8_BLOCK --iters 0 &&
+python -m auto_round --model <tiny:qwen2l> --device_map xpu --output_dir <output_dir> --nsamples 32 --seqlen 512 --scheme FP8_BLOCK --iters 0 --format fp8 &&
+python -m auto_round eval --model <artifact> --device_map xpu --tasks lambada_openai --limit 32 --eval_bs 16
+```
+
+### `qwen2l-fp8block-llmc-rtn`
+
+devices: xpu · tier: smoke · check: load · pass: ppl <= 3.0 x BF16 · torch.compile (xpu): off
+
+```bash
+python -m auto_round --model <tiny:qwen2l> --device_map xpu --output_dir <output_dir> --nsamples 32 --seqlen 512 --scheme FP8_BLOCK --iters 0 --format llm_compressor &&
 python -m auto_round eval --model <artifact> --device_map xpu --tasks lambada_openai --limit 32 --eval_bs 16
 ```
 
@@ -532,12 +550,21 @@ python -m auto_round --model facebook/opt-125m --device_map cpu --output_dir <ou
 python -m auto_round eval --model <artifact> --device_map cpu --tasks lambada_openai --limit 32 --eval_bs 16
 ```
 
-### `opt-fp8block-rtn`
+### `opt-fp8block-fp8-rtn`
 
 devices: cpu · tier: smoke · check: load · pass: ppl <= 3.0 x BF16
 
 ```bash
-python -m auto_round --model facebook/opt-125m --device_map cpu --output_dir <output_dir> --nsamples 32 --seqlen 512 --scheme FP8_BLOCK --iters 0 &&
+python -m auto_round --model facebook/opt-125m --device_map cpu --output_dir <output_dir> --nsamples 32 --seqlen 512 --scheme FP8_BLOCK --iters 0 --format fp8 &&
+python -m auto_round eval --model <artifact> --device_map cpu --tasks lambada_openai --limit 32 --eval_bs 16
+```
+
+### `opt-fp8block-llmc-rtn`
+
+devices: cpu · tier: smoke · check: load · pass: ppl <= 3.0 x BF16
+
+```bash
+python -m auto_round --model facebook/opt-125m --device_map cpu --output_dir <output_dir> --nsamples 32 --seqlen 512 --scheme FP8_BLOCK --iters 0 --format llm_compressor &&
 python -m auto_round eval --model <artifact> --device_map cpu --tasks lambada_openai --limit 32 --eval_bs 16
 ```
 
@@ -712,12 +739,21 @@ python -m auto_round --model <tiny:qwen2l> --device_map cpu --output_dir <output
 python -m auto_round eval --model <artifact> --device_map cpu --tasks lambada_openai --limit 32 --eval_bs 16
 ```
 
-### `qwen2l-fp8block-rtn`
+### `qwen2l-fp8block-fp8-rtn`
 
 devices: cpu · tier: smoke · check: load · pass: ppl <= 3.0 x BF16
 
 ```bash
-python -m auto_round --model <tiny:qwen2l> --device_map cpu --output_dir <output_dir> --nsamples 32 --seqlen 512 --scheme FP8_BLOCK --iters 0 &&
+python -m auto_round --model <tiny:qwen2l> --device_map cpu --output_dir <output_dir> --nsamples 32 --seqlen 512 --scheme FP8_BLOCK --iters 0 --format fp8 &&
+python -m auto_round eval --model <artifact> --device_map cpu --tasks lambada_openai --limit 32 --eval_bs 16
+```
+
+### `qwen2l-fp8block-llmc-rtn`
+
+devices: cpu · tier: smoke · check: load · pass: ppl <= 3.0 x BF16
+
+```bash
+python -m auto_round --model <tiny:qwen2l> --device_map cpu --output_dir <output_dir> --nsamples 32 --seqlen 512 --scheme FP8_BLOCK --iters 0 --format llm_compressor &&
 python -m auto_round eval --model <artifact> --device_map cpu --tasks lambada_openai --limit 32 --eval_bs 16
 ```
 

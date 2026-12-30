@@ -42,7 +42,9 @@ def _smoke(m: str, devices: tuple[str, ...], iters: int) -> list[Case]:
         c("mxfp4", "on", "--scheme", "MXFP4", *it),
         c("nvfp4", "on", "--scheme", "NVFP4", *it),
         c("fp8static", "off", "--scheme", "FP8_STATIC", *it),
-        c("fp8block-rtn", "off", "--scheme", "FP8_BLOCK", "--iters", "0"),
+        # FP8_BLOCK cannot be exported in auto_round format (#2795); cover both supported formats.
+        c("fp8block-fp8-rtn", "off", "--scheme", "FP8_BLOCK", "--iters", "0", "--format", "fp8"),
+        c("fp8block-llmc-rtn", "off", "--scheme", "FP8_BLOCK", "--iters", "0", "--format", "llm_compressor"),
         c("kvfp8", "on", *it, "--static_kv_dtype", "fp8"),
         c("awq-ar", "on", "--alg", "awq,auto_round", *it),
         c("teq-ar", "on", "--alg", "teq,auto_round", *it),
