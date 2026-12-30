@@ -1,4 +1,6 @@
 import shutil
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -72,6 +74,30 @@ def test_gptoss(scheme, tiny_gpt_oss_model_path, tmp_path):
     inp = torch.randint(0, 100, (1, 32))
     with torch.inference_mode():
         loaded_out = loaded_model(inp)
+
+
+def test_gptoss_experts_when_loading():
+    # Quantizing registers the GPT-OSS experts for the whole process, so only a new one shows what loading does.
+    code = """
+from types import SimpleNamespace
+from transformers import GptOssConfig, GptOssForCausalLM
+from auto_round.inference.convert_model import convert_hf_model
+
+def load(autoround_version, transformers_version):
+    config = GptOssConfig(vocab_size=64, hidden_size=32, intermediate_size=32, num_hidden_layers=1, head_dim=8,
+                          num_attention_heads=4, num_key_value_heads=4, num_local_experts=4, num_experts_per_tok=2)
+    model = GptOssForCausalLM(config)
+    model.config.quantization_config = SimpleNamespace(
+        quant_method="auto-round", packing_format="auto_round:auto_gptq", bits=4, group_size=32, sym=True,
+        block_name_to_quantize="model.layers", autoround_version=autoround_version)
+    model.config.transformers_version = transformers_version
+    return type(convert_hf_model(model)[0].model.layers[0].mlp).__name__
+
+assert load("0.13.0", "5.10.1") == "SequentialGPTOSSMoE"
+assert load("0.12.3", "4.57.6") == "SequentialGPTOSSMoE"
+assert load("0.12.3", "5.10.1") == "GptOssMLP"
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 def test_llama4(tiny_llama4_model_path):
