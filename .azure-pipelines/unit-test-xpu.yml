@@ -89,9 +89,34 @@ extends:
                   buildARKWheel: $(BUILD_ARK_WHEEL)
                   filterChangedTests: true
 
+      - stage: Unit_test_multicard
+        displayName: Unit Test Multi-Card
+        pool: B60-2C
+        dependsOn: [DetectArkChanges, BuildArkWheel]
+        condition: and(not(canceled()), succeeded('DetectArkChanges'), in(dependencies.BuildArkWheel.result, 'Succeeded', 'Skipped'))
+        variables:
+          BUILD_ARK_WHEEL: $[ stageDependencies.DetectArkChanges.Detect.outputs['SetArkWheelFlag.BUILD_ARK_WHEEL'] ]
+        jobs:
+          - job:
+            timeoutInMinutes: 60
+            variables:
+              PART: multicard
+            steps:
+              - template: /.azure-pipelines/template/ut-template.yml@self
+                parameters:
+                  utScriptFileName: "run_ut_xpu"
+                  uploadPath: $(UPLOAD_PATH)
+                  utArtifact: "ut-$(PART)"
+                  utTestMode: $(PART)
+                  imageTag: $(IMAGE_TAG)
+                  dockerFileName: $(DOCKERFILE_NAME)
+                  utContainerName: "AutoRoundUnitTestMultiCard$(NODE_LABEL)"
+                  buildARKWheel: $(BUILD_ARK_WHEEL)
+                  filterChangedTests: true
+
       - template: /.azure-pipelines/template/ai-stage-template.yml@self
         parameters:
-          dependsOn: [Unit_test]
+          dependsOn: [Unit_test, Unit_test_multicard]
           enableAiAnalysis: true
           postComment: true
 
@@ -99,7 +124,7 @@ extends:
         displayName: "Collect Coverage"
         pool:
           vmImage: "ubuntu-latest"
-        dependsOn: [Unit_test]
+        dependsOn: [Unit_test, Unit_test_multicard]
         jobs:
           - job: CollectDatafiles
             steps:
