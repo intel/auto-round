@@ -113,7 +113,8 @@ The link is published when the report is available, even if E2E tests failed. Yo
 All models are downloaded from the Hugging Face Hub (no local mirrors). The pipeline needs the `HF_TOKEN` secret
 variable, and the token must have access to the gated `meta-llama/Llama-3.2-1B`, `black-forest-labs/FLUX.1-schnell`
 and `black-forest-labs/FLUX.1-dev` (tiny FLUX smoke case builds from its configs only, no weights).
-`engine_vllm` cases are `SKIP-deps` unless vLLM is already installed in the XPU image.
+For the XPU `engine_vllm` group, `run_e2e.sh` builds vLLM from source (`VLLM_VERSION`, default `v0.36.0`,
+which must match the torch pinned in `scripts/ut/constraints.txt`); cases are `SKIP-deps` if vLLM is unavailable.
 
 ### Known issues / TODO
 
@@ -122,4 +123,3 @@ Open items found by the weekly run (build 20261216.2), to be handled later:
 | Area | Cases | Issue | Status |
 |---|---|---|---|
 | Framework | `opt-mxfp4` (XPU) | PPL 58.04 > 3× BF16 ceiling 47.26 on 32 samples (CPU 37.85); threshold/sample size may be too tight | TODO: re-evaluate with more samples |
-| Framework | `engine_vllm` | vLLM-XPU is not installed, so all cases are `SKIP-deps` | TODO |

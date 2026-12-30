@@ -19,12 +19,28 @@ E2E_OUT=${LOG_DIR}/e2e
 SUMMARY_LOG="${LOG_DIR}/results_summary.log"
 LOG_NAME="${LOG_DIR}/e2e_${DEVICE}_${GROUP}.log"
 
+# vLLM has no XPU wheel on PyPI, so build it from source. VLLM_VERSION must match the torch pinned in
+# .azure-pipelines/scripts/ut/constraints.txt (see requirements/xpu.txt of that vLLM tag).
+VLLM_VERSION=${VLLM_VERSION:-v0.36.0}
+function install_vllm_xpu() {
+    local src=/tmp/vllm-src
+    rm -rf "${src}"
+    git clone --depth 1 --branch "${VLLM_VERSION}" https://github.com/vllm-project/vllm.git "${src}"
+    uv pip install -r "${src}/requirements/xpu.txt" -c /auto-round/.azure-pipelines/scripts/ut/constraints.txt
+    (cd "${src}" && VLLM_TARGET_DEVICE=xpu uv pip install --no-build-isolation \
+        -c /auto-round/.azure-pipelines/scripts/ut/constraints.txt .)
+    python -c "import vllm, torch; print('vllm:', vllm.__version__, 'torch:', torch.__version__)"
+}
+
 function setup_environment() {
     echo "##[group]set up e2e env (${DEVICE}/${GROUP})..."
     cd /auto-round || exit 1
     uv pip install -r .azure-pipelines/scripts/e2e/requirements.txt
     if [[ "${GROUP}" == "gguf_llamacpp" ]]; then
         uv pip install llama-cpp-python
+    fi
+    if [[ "${GROUP}" == "engine_vllm" && "${DEVICE}" == "xpu" ]]; then
+        install_vllm_xpu
     fi
     uv pip list
     echo "##[endgroup]"
