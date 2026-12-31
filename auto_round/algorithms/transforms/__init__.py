@@ -458,6 +458,7 @@ def apply_rotation_hooks_from_config(
             location="input",
             desc="Register pre forward hook for hadamard transform",
             data_type=data_type,
+            weights_already_rotated=True,
         )
 
     # --- SerializerMixin-based methods (SpinQuant / QuaRot / future) ---

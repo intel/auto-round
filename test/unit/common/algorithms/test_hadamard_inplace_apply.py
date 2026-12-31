@@ -546,3 +546,48 @@ class TestApplyRotationHooksFromConfig:
         with torch.no_grad():
             actual = model(input_ids=input_ids).logits
         assert torch.allclose(actual, expected, atol=1e-4)
+
+    @pytest.mark.parametrize("block_size", [64, -1])
+    @torch.no_grad()
+    def test_restores_opt_layernorm_and_hooks(self, block_size):
+        from transformers import OPTConfig, OPTForCausalLM
+
+        from auto_round.algorithms.transforms import apply_rotation_hooks_from_config
+        from auto_round.algorithms.transforms.hadamard.apply import HadamardRotation
+
+        torch.manual_seed(0)
+        config = OPTConfig(
+            vocab_size=128,
+            hidden_size=64,
+            word_embed_proj_dim=64,
+            ffn_dim=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            tie_word_embeddings=False,
+        )
+        rotation_config = {
+            "backend": "auto",
+            "block_size": block_size,
+            "hadamard_type": "hadamard",
+            "fuse_online_to_weight": True,
+        }
+        model = OPTForCausalLM(config).eval()
+        input_ids = torch.randint(3, config.vocab_size, (2, 16))
+        original = model(input_ids=input_ids).logits
+
+        # Input-side rotation on a fresh model still has to rotate the weights.
+        rotation = HadamardRotation.from_config(rotation_config)
+        rotation.apply_to_model(model, location="input", compute_device="cpu", data_type="int")
+        rotated = model(input_ids=input_ids).logits
+        torch.testing.assert_close(rotated, original, atol=1e-4, rtol=1e-4)
+
+        # Load into a fresh model so restoring the checkpoint must replace LayerNorm.
+        loaded = OPTForCausalLM(config).eval()
+        layer = loaded.model.decoder.layers[0]
+        assert isinstance(layer.self_attn_layer_norm, nn.LayerNorm)
+        loaded = apply_rotation_hooks_from_config(loaded, {"data_type": "int", "rotation_config": rotation_config})
+        assert isinstance(layer.self_attn_layer_norm, _RMSNorm)
+        # Fusion may add a bias to OPT's normally bias-free output head.
+        loaded.lm_head.bias = nn.Parameter(torch.empty_like(model.lm_head.bias))
+        loaded.load_state_dict(model.state_dict())
+        torch.testing.assert_close(loaded(input_ids=input_ids).logits, rotated, atol=0, rtol=0)
