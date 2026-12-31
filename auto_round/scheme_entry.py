@@ -125,7 +125,11 @@ def resolve_entry_scheme(scheme, direct_kwargs):
     if legacy_options is not None:
         if scheme is not None and (not isinstance(scheme, str) or scheme.upper() != "W4A16"):
             raise ValueError("`scheme` and `options` cannot be used together.")
-        scheme = [opt.strip() for opt in legacy_options.split(",") if opt.strip()] if isinstance(legacy_options, str) else legacy_options
+        scheme = (
+            [opt.strip() for opt in legacy_options.split(",") if opt.strip()]
+            if isinstance(legacy_options, str)
+            else legacy_options
+        )
     if legacy_avg_bits is not None:
         if "bits" in direct_kwargs and direct_kwargs["bits"] is not None and direct_kwargs["bits"] != legacy_avg_bits:
             raise ValueError("`bits` and `avg_bits` disagree, please use only `bits`")
