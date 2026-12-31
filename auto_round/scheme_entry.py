@@ -74,13 +74,13 @@ def is_weight_scheme(scheme: str | dict | object) -> bool:
     if isinstance(scheme, str):
         return scheme.upper().startswith("W")
     if isinstance(scheme, dict):
-        return all(isinstance(s, str) and s.upper().startswith("W") for s in scheme.values())
+        return bool(scheme) and all(isinstance(s, str) and s.upper().startswith("W") for s in scheme.values())
     from auto_round.auto_scheme.gen_auto_scheme import AutoScheme
 
     if isinstance(scheme, AutoScheme):
         opts = scheme.options
         if isinstance(opts, (list, tuple)):
-            return all(isinstance(s, str) and s.upper().startswith("W") for s in opts)
+            return bool(opts) and all(isinstance(s, str) and s.upper().startswith("W") for s in opts)
         if isinstance(opts, str):
             return opts.upper().startswith("W")
     return False
@@ -125,7 +125,7 @@ def resolve_entry_scheme(scheme, direct_kwargs):
     if legacy_options is not None:
         if scheme is not None and (not isinstance(scheme, str) or scheme.upper() != "W4A16"):
             raise ValueError("`scheme` and `options` cannot be used together.")
-        scheme = legacy_options.split(",") if isinstance(legacy_options, str) else legacy_options
+        scheme = [opt.strip() for opt in legacy_options.split(",") if opt.strip()] if isinstance(legacy_options, str) else legacy_options
     if legacy_avg_bits is not None:
         if "bits" in direct_kwargs and direct_kwargs["bits"] is not None and direct_kwargs["bits"] != legacy_avg_bits:
             raise ValueError("`bits` and `avg_bits` disagree, please use only `bits`")
@@ -133,7 +133,7 @@ def resolve_entry_scheme(scheme, direct_kwargs):
 
     if not isinstance(scheme, (list, tuple, AutoScheme)):
         bits = direct_kwargs.get("bits")
-        if bits is not None and not float(bits).is_integer():
+        if bits is not None and (isinstance(bits, bool) or not float(bits).is_integer()):
             raise ValueError("`bits` must be an integer unless `scheme` is a list, tuple, or AutoScheme")
         if bits is not None:
             direct_kwargs["bits"] = int(bits)
