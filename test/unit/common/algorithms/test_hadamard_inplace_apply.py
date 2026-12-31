@@ -468,3 +468,126 @@ class TestApplyRotationTransformPublicAPI:
         )
         # With no layers, no hooks should be registered
         assert len(handles) == 0
+
+
+# ==============================================================================
+# Loading a saved checkpoint (apply_rotation_hooks_from_config)
+# ==============================================================================
+
+
+class QuantLinear(nn.Module):
+    """Stand-in for a loaded quantized linear: no ``weight`` attribute."""
+
+    def __init__(self, linear: nn.Linear):
+        super().__init__()
+        self.inner = linear
+
+    def forward(self, x):
+        return self.inner(x)
+
+
+class TestApplyRotationHooksFromConfig:
+    """Loading a checkpoint saved with the inplace backend must not fuse or rotate again."""
+
+    @pytest.mark.parametrize("fuse", [True, False])
+    @pytest.mark.parametrize("block_size", [64, -1])
+    def test_restores_hooks_on_quantized_linears(self, fuse, block_size):
+        from copy import deepcopy
+
+        from transformers import LlamaConfig, LlamaForCausalLM
+
+        from auto_round.algorithms.transforms import apply_rotation_hooks_from_config
+
+        torch.manual_seed(0)
+        config = LlamaConfig(
+            vocab_size=128,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+        )
+        reference = LlamaForCausalLM(config).eval()
+        input_ids = torch.randint(0, 128, (2, 16))
+        with torch.no_grad():
+            expected = reference(input_ids=input_ids).logits
+
+        # The checkpoint: rotated weights, without the online hooks.
+        model = deepcopy(reference)
+        group_size = block_size if block_size > 0 else None
+        _, handles = apply_rotation_transform(
+            model,
+            group_size=group_size,
+            rotation_matrix="hadamard",
+            compute_device="cpu",
+            fuse_online_to_weight=fuse,
+        )
+        for handle in handles:
+            handle.remove()
+        for layer in model.model.layers:
+            for parent, name in [(layer.self_attn, n) for n in ("q_proj", "k_proj", "v_proj", "o_proj")] + [
+                (layer.mlp, n) for n in ("gate_proj", "up_proj", "down_proj")
+            ]:
+                setattr(parent, name, QuantLinear(getattr(parent, name)))
+
+        quantization_config = {
+            "data_type": "int",
+            "rotation_config": {
+                "algorithm": "hadamard",
+                "backend": "auto",
+                "block_size": block_size,
+                "hadamard_type": "hadamard",
+                "fuse_online_to_weight": fuse,
+                "allow_online_rotation": True,
+            },
+        }
+        model = apply_rotation_hooks_from_config(model, quantization_config)
+
+        with torch.no_grad():
+            actual = model(input_ids=input_ids).logits
+        assert torch.allclose(actual, expected, atol=1e-4)
+
+    @pytest.mark.parametrize("block_size", [64, -1])
+    @torch.no_grad()
+    def test_restores_opt_layernorm_and_hooks(self, block_size):
+        from transformers import OPTConfig, OPTForCausalLM
+
+        from auto_round.algorithms.transforms import apply_rotation_hooks_from_config
+        from auto_round.algorithms.transforms.hadamard.apply import HadamardRotation
+
+        torch.manual_seed(0)
+        config = OPTConfig(
+            vocab_size=128,
+            hidden_size=64,
+            word_embed_proj_dim=64,
+            ffn_dim=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            tie_word_embeddings=False,
+        )
+        rotation_config = {
+            "backend": "auto",
+            "block_size": block_size,
+            "hadamard_type": "hadamard",
+            "fuse_online_to_weight": True,
+        }
+        model = OPTForCausalLM(config).eval()
+        input_ids = torch.randint(3, config.vocab_size, (2, 16))
+        original = model(input_ids=input_ids).logits
+
+        # Input-side rotation on a fresh model still has to rotate the weights.
+        rotation = HadamardRotation.from_config(rotation_config)
+        rotation.apply_to_model(model, location="input", compute_device="cpu", data_type="int")
+        rotated = model(input_ids=input_ids).logits
+        torch.testing.assert_close(rotated, original, atol=1e-4, rtol=1e-4)
+
+        # Load into a fresh model so restoring the checkpoint must replace LayerNorm.
+        loaded = OPTForCausalLM(config).eval()
+        layer = loaded.model.decoder.layers[0]
+        assert isinstance(layer.self_attn_layer_norm, nn.LayerNorm)
+        loaded = apply_rotation_hooks_from_config(loaded, {"data_type": "int", "rotation_config": rotation_config})
+        assert isinstance(layer.self_attn_layer_norm, _RMSNorm)
+        # Fusion may add a bias to OPT's normally bias-free output head.
+        loaded.lm_head.bias = nn.Parameter(torch.empty_like(model.lm_head.bias))
+        loaded.load_state_dict(model.state_dict())
+        torch.testing.assert_close(loaded(input_ids=input_ids).logits, rotated, atol=0, rtol=0)

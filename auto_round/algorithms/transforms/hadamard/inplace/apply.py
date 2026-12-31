@@ -761,10 +761,13 @@ def _register_online_hooks(
         )
 
     # --- Register ---
+    from auto_round.algorithms.transforms.spinquant.serialize import _is_quantlinear
+
     handles = []
 
     for name, module in model.named_modules():
-        if not isinstance(module, torch.nn.Linear):
+        # A loaded checkpoint holds QuantLinear modules instead of nn.Linear.
+        if not (isinstance(module, torch.nn.Linear) or _is_quantlinear(module)):
             continue
         suffix = name.split(".")[-1]
 
@@ -812,6 +815,7 @@ def apply_rotation_transform(
     compute_device: torch.device | str = None,
     fp32_had: bool = False,
     fuse_online_to_weight: bool | None = None,
+    transform_weights: bool = True,
 ):
     """Fuse layer norms, rotate weights, and register online Hadamard hooks.
 
@@ -833,6 +837,10 @@ def apply_rotation_transform(
             embedding/lm_head rotation; each linear layer is self-contained
             with input-side Had on weight + compensating online hook on
             activation.  No v_proj cross-head or inner-head rotation.
+        transform_weights: If ``False``, the weights already hold the fused
+            and rotated values (a saved checkpoint being loaded), so only
+            replace LayerNorm with RMSNorm where needed and register the
+            online hooks.
 
     Returns:
         list of hook handles."""
@@ -869,30 +877,33 @@ def apply_rotation_transform(
     # fusion in unfused mode avoids changing the weight distribution
     # (γ absorbed into W), which hurts quantisation quality.
     if fuse_online_to_weight:
-        _untie_word_embeddings(model, mapping)
+        if transform_weights:
+            _untie_word_embeddings(model, mapping)
+
+            if _uses_layernorm_with_mean(model, mapping):
+                _subtract_embedding_mean(model, mapping)
+
+            _fuse_layer_norms(model, mapping)
 
         if _uses_layernorm_with_mean(model, mapping):
-            _subtract_embedding_mean(model, mapping)
-
-        _fuse_layer_norms(model, mapping)
-
-        if _uses_layernorm_with_mean(model, mapping):
-            layers = _resolve(model, mapping.layers_attr)
-            for layer in layers:
-                _bake_mean_into_linear(_resolve(layer, mapping.attn_o))
-                _bake_mean_into_linear(_resolve(layer, mapping.mlp_out))
+            if transform_weights:
+                layers = _resolve(model, mapping.layers_attr)
+                for layer in layers:
+                    _bake_mean_into_linear(_resolve(layer, mapping.attn_o))
+                    _bake_mean_into_linear(_resolve(layer, mapping.mlp_out))
             _replace_layernorms_with_rmsnorm(model)
 
-    _rotate_weights(
-        model,
-        mapping,
-        use_fast_had=use_fast_had,
-        group_size=group_size,
-        compute_device=compute_device,
-        had_dict=had_dict,
-        preset=preset,
-        fuse_online_to_weight=fuse_online_to_weight,
-    )
+    if transform_weights:
+        _rotate_weights(
+            model,
+            mapping,
+            use_fast_had=use_fast_had,
+            group_size=group_size,
+            compute_device=compute_device,
+            had_dict=had_dict,
+            preset=preset,
+            fuse_online_to_weight=fuse_online_to_weight,
+        )
 
     handles = []
     if fuse_online_to_weight or allow_online_rotation:

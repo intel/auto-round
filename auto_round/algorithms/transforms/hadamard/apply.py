@@ -95,6 +95,8 @@ class HadamardRotation(BaseRotation, SerializerMixin):
         use_tqdm: bool = True,
         desc: str | None = None,
         data_type: str = "mx_fp",
+        *,
+        weights_already_rotated: bool = False,
         **kwargs: Any,
     ) -> torch.nn.Module:
         """Apply the Hadamard rotation to *model*.
@@ -106,6 +108,8 @@ class HadamardRotation(BaseRotation, SerializerMixin):
             use_tqdm:        Show a progress bar while iterating modules.
             desc:            Custom progress-bar description.
             data_type:       Quantization data type (e.g. ``"mx_fp"``).
+            weights_already_rotated: Skip changing weights when restoring a
+                pre-rotated checkpoint with the inplace backend.
             **kwargs:        Reserved for future use.
 
         Returns:
@@ -138,6 +142,7 @@ class HadamardRotation(BaseRotation, SerializerMixin):
             model, _hooks = _inplace_apply(
                 model,
                 group_size=group_size,
+                transform_weights=not weights_already_rotated,
                 allow_online_rotation=cfg.allow_online_rotation,
                 rotation_matrix=cfg.hadamard_type,
                 fuse_online_to_weight=fuse_online_to_weight,
@@ -442,6 +447,8 @@ def apply_rotation_transform(
     use_tqdm: bool = True,
     desc: str | None = None,
     data_type: str = "mx_fp",
+    *,
+    weights_already_rotated: bool = False,
 ) -> torch.nn.Module:
     """Apply a Hadamard rotation to *model*.
 
@@ -456,6 +463,8 @@ def apply_rotation_transform(
         use_tqdm:         Show progress bar.
         desc:             Custom progress-bar label.
         data_type:        Quantization data type (e.g. ``"mx_fp"``).
+        weights_already_rotated: Skip changing weights when restoring a
+            pre-rotated checkpoint with the inplace backend.
 
     Returns:
         The transformed model.
@@ -470,4 +479,5 @@ def apply_rotation_transform(
         use_tqdm=use_tqdm,
         desc=desc,
         data_type=data_type,
+        weights_already_rotated=weights_already_rotated,
     )
