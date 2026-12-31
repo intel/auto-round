@@ -758,6 +758,41 @@ def test_entry_warns_and_drops_shared_layers_without_schemes():
     assert "shared_layers" not in kwargs and "default_shared_layers" not in kwargs
 
 
+def test_is_weight_scheme_rejects_empty_containers():
+    """Empty dicts or AutoScheme option sequences must not be treated as weight schemes."""
+    from auto_round.scheme_entry import is_weight_scheme
+
+    assert is_weight_scheme({}) is False
+    assert is_weight_scheme(AutoScheme(options=[], avg_bits=4.0)) is False
+    assert is_weight_scheme(AutoScheme(options=(), avg_bits=4.0)) is False
+    assert is_weight_scheme({"layer0": "W4A16"}) is True
+    assert is_weight_scheme(AutoScheme(options=("W4A16", "W8A16"), avg_bits=4.0)) is True
+
+
+def test_resolve_entry_scheme_strips_legacy_options_and_rejects_empty():
+    """Comma-separated legacy options strip whitespace and reject empty input."""
+    from auto_round.scheme_entry import resolve_entry_scheme
+
+    scheme, kwargs = resolve_entry_scheme("W4A16", {"options": "W4A16, W8A16", "bits": 4.5})
+    assert scheme.options == ["W4A16", "W8A16"]
+    assert scheme.avg_bits == 4.5
+    assert "bits" not in kwargs
+
+    with pytest.raises(ValueError, match="must not be empty"):
+        resolve_entry_scheme("W4A16", {"options": "", "bits": 4.5})
+    with pytest.raises(ValueError, match="must not be empty"):
+        resolve_entry_scheme("W4A16", {"options": " , ", "bits": 4.5})
+
+
+@pytest.mark.parametrize("bad_bits", [True, False])
+def test_resolve_entry_scheme_rejects_bool_bits_for_fixed_scheme(bad_bits):
+    """Boolean bits must not be coerced to 1/0 for fixed schemes."""
+    from auto_round.scheme_entry import resolve_entry_scheme
+
+    with pytest.raises(ValueError, match="integer"):
+        resolve_entry_scheme("W4A16", {"bits": bad_bits})
+
+
 class TestAutoScheme:
     @pytest.fixture(autouse=True)
     def setup_save_dir(self, tmp_path, monkeypatch):
