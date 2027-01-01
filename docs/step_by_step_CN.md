@@ -3,6 +3,21 @@
 
 [English](./step_by_step.md) | 简体中文
 
+### 实验功能：在 SignRound 中对齐 Qwen MoE 路由
+
+向 `AutoRound` 传入 `alg_configs=SignRoundConfig(iters=1000, enable_quanted_input=False, vsraq_lambda=0.1)`，
+可对齐冻结路由器的原始 logits 数值、排序和边界间隔。该功能适用于 Qwen3.5/3.6 MoE 文本块，要求单设备、
+`batch_size=1`、`enable_torch_compile=False`，并使用 MXFP4、NVFP4 或对称 group-128 W4A16 配置。
+省略 `vsraq_lambda` 即可运行匹配的基线。打包导出并不代表推理时使用 FP4 激活：应分别验证稠密层和路由专家的实际内核。
+
+**如何选择路由损失权重。** [Park 等人，第 4.1 节及表 1](https://arxiv.org/abs/2606.05688) 在 Solar 上使用
+`vsraq_lambda=0.01`，在 Nemotron 上使用 `0.1`；论文没有给出 Qwen 的通用取值。对每种格式分别使用相同标定样本比较这两个候选值。
+短期诊断可设置 `vsraq_probe_steps=4`：每个选定块的前四步会记录重建损失、已乘权重的路由损失，以及两者对同一个注意力输出层舍入参数的更新前梯度 L2 范数。
+比较多个代表性块的量级；范数为零或非有限值并不说明梯度平衡。这是局部诊断，不是全模型梯度或准确率指标。请在标定集上确定权重后再评测，正式运行时关闭探针（默认关闭）。
+
+论文使用一个边界专家，sigmoid 权重指数为 1，权重下限为 0.001，排序间隔为 0，排序与边界项的系数分别为 0.01 和 0.05。
+`vsraq_alpha=0.3` 保留论文的 sigmoid 辅助项，但 Qwen 路由专家使用的是 softmax。可另设 `vsraq_alpha=0` 作对照：保留原始 top-k logit、排序及边界对齐，不使用 sigmoid 辅助项。两种设置均不改变模型路由器或推理图。
+
 本文档介绍了如何用 auto-round 量化大语言模型（LLM）。如需量化视觉大语言模型（VLM），请参阅[视觉大语言模型用户指南](../auto_round/compressors/mllm/README.md)；如需量化扩散模型，请参阅[扩散模型用户指南](../auto_round/compressors/diffusion/README.md)。
 
 * [1 安装必要库](#1-安装必要库)
