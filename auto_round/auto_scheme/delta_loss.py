@@ -3089,10 +3089,15 @@ def _gen_layer_config(
             "AutoScheme steps expanded(full_backward): "
             f"total_steps = scheme_num * nsamples = {effective_scheme_num} * {nsamples} = {pbar_cnt}"
         )
+    default_shared_layers = getattr(auto_scheme, "default_shared_layers", True)
+    if default_shared_layers and not getattr(auto_scheme, "_default_shared_layers_explicit", False) and export_format:
+        _fmt_parts = [p for p in str(export_format).lower().replace(" ", "").split(",") if p]
+        if _fmt_parts and all("gguf" in p.split(":") for p in _fmt_parts):
+            default_shared_layers = False
     shared_layers = resolve_shared_layers(
         model,
         auto_scheme.shared_layers,
-        default_shared_layers=getattr(auto_scheme, "default_shared_layers", True),
+        default_shared_layers=default_shared_layers,
     )
 
     # Auto-group MoE expert layers so DP treats all experts in one block as a unit.

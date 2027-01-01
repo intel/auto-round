@@ -731,11 +731,48 @@ def test_default_shared_layers_composes_with_expert_grouping():
 
 
 def test_autoscheme_default_shared_layers_field_defaults_true():
-    """AutoScheme shares vLLM-fused projections unless explicitly opted out."""
+    """AutoScheme shares vLLM-fused projections for non-GGUF schemes unless explicitly opted out."""
     assert AutoScheme(avg_bits=4.5, options=("W4A16", "W8A16")).default_shared_layers is True
     assert (
         AutoScheme(avg_bits=4.5, options=("W4A16", "W8A16"), default_shared_layers=False).default_shared_layers is False
     )
+
+
+def test_autoscheme_gguf_defaults_to_disable_shared_layers():
+    """GGUF AutoScheme disables vLLM projection sharing by default unless explicitly set True."""
+    from auto_round.scheme_entry import resolve_entry_scheme
+    from auto_round.schemes import preset_name_to_scheme
+
+    assert AutoScheme(avg_bits=3.5, options=("GGUF:Q2_K_S", "GGUF:Q4_K_M")).default_shared_layers is False
+    assert AutoScheme(avg_bits=3.5, options="gguf:q2_k_s,gguf:q4_k_s").default_shared_layers is False
+    assert (
+        AutoScheme(
+            avg_bits=3.5,
+            options=[preset_name_to_scheme("GGUF:Q2_K_S"), preset_name_to_scheme("GGUF:Q4_K_M")],
+        ).default_shared_layers
+        is False
+    )
+    assert (
+        AutoScheme(
+            avg_bits=3.5,
+            options=("GGUF:Q2_K_S", "GGUF:Q4_K_M"),
+            default_shared_layers=True,
+        ).default_shared_layers
+        is True
+    )
+
+    gguf_scheme, _ = resolve_entry_scheme(("gguf:q2_k_s", "gguf:q4_k_m"), {"bits": 3.5})
+    assert gguf_scheme.default_shared_layers is False
+
+    gguf_opt_in, _ = resolve_entry_scheme(("gguf:q2_k_s", "gguf:q4_k_m"), {"bits": 3.5, "default_shared_layers": True})
+    assert gguf_opt_in.default_shared_layers is True
+    assert gguf_opt_in._default_shared_layers_explicit is True
+
+    # Non-default_shared_layers overrides via resolve_entry_scheme must preserve implicit status.
+    base_non_gguf = AutoScheme(avg_bits=4.5, options=("W4A16G32", "W8A16G32"))
+    replaced_non_gguf, _ = resolve_entry_scheme(base_non_gguf, {"ignore_scale_zp_bits": True})
+    assert replaced_non_gguf.default_shared_layers is True
+    assert replaced_non_gguf._default_shared_layers_explicit is False
 
 
 def test_entry_threads_default_shared_layers_into_auto_scheme():

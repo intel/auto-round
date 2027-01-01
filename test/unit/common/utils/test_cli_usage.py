@@ -833,6 +833,45 @@ def test_disable_default_shared_layers_flag():
     assert p.parse_args(["--model", "dummy", "--disable_default_shared_layers"]).disable_default_shared_layers is True
 
 
+def test_cli_tune_autoscheme_gguf_disables_default_shared_layers(monkeypatch):
+    """CLI AutoScheme leaves GGUF default_shared_layers=False while keeping non-GGUF True."""
+    import auto_round
+    from auto_round.cli.main import tune
+    from auto_round.cli.parser import build_quantize_parser
+
+    captured = []
+
+    class _DummyCompressor:
+        tokenizer = None
+
+        def quantize_and_save(self, *args, **kwargs):
+            return None, []
+
+    def _fake_autoround(model_name, **kwargs):
+        captured.append(kwargs["scheme"])
+        return _DummyCompressor()
+
+    monkeypatch.setattr(auto_round, "AutoRound", _fake_autoround)
+
+    parser = build_quantize_parser()
+    tune(
+        parser.parse_args(
+            ["--model", "dummy", "--scheme", "gguf:q2_k_s,gguf:q4_k_m", "--bits", "3.5", "--format", "gguf:q2_k_s"]
+        )
+    )
+    assert captured[-1].default_shared_layers is False
+
+    tune(parser.parse_args(["--model", "dummy", "--scheme", "W4A16,W8A16", "--bits", "4.5"]))
+    assert captured[-1].default_shared_layers is True
+
+    tune(
+        parser.parse_args(
+            ["--model", "dummy", "--scheme", "W4A16,W8A16", "--bits", "4.5", "--disable_default_shared_layers"]
+        )
+    )
+    assert captured[-1].default_shared_layers is False
+
+
 def test_parse_max_shard_size():
     from auto_round.cli.parser import build_quantize_parser
 

@@ -369,7 +369,8 @@ def build_quantize_parser(*, prog: str = "auto_round quantize") -> argparse.Argu
         "--disable_default_shared_layers",
         action="store_true",
         help="Do not automatically share one quantization scheme across vLLM-fused projections "
-        "(q_proj/k_proj/v_proj, MLA q_a_proj/kv_a_proj_with_mqa, gate_proj/up_proj).",
+        "(q_proj/k_proj/v_proj, MLA q_a_proj/kv_a_proj_with_mqa, gate_proj/up_proj). "
+        "GGUF AutoScheme disables this sharing by default.",
     )
     rt.add_argument(
         "--static_kv_dtype",

@@ -572,7 +572,7 @@ ar.quantize_and_save()
 
 `shared_layers (Optional[Iterable[Iterable[str]]])`：仅支持 API 场景，用于在下方内置的 vLLM 融合分组之外，额外指定需要共享同一量化配置层的分组。
 
-`default_shared_layers (bool)`：是否自动为 vLLM/SGLang 在推理时融合的投影层共享同一量化配置，包括 `q_proj`/`k_proj`/`v_proj`（融合为 `qkv_proj`）、`q_a_proj`/`kv_a_proj_with_mqa`（DeepSeek 类 MLA，融合为 `fused_qkv_a_proj`）以及 `gate_proj`/`up_proj`（融合为 `gate_up_proj`）。默认 `True`；设为 `False` 或设置环境变量 `AR_DISABLE_DEFAULT_SHARED_LAYERS=1`，即可让 AutoScheme 为各投影层独立选择量化配置。命令行参数：`--disable_default_shared_layers`。
+`default_shared_layers (Optional[bool])`：是否自动为 vLLM/SGLang 在推理时融合的投影层共享同一量化配置，包括 `q_proj`/`k_proj`/`v_proj`（融合为 `qkv_proj`）、`q_a_proj`/`kv_a_proj_with_mqa`（DeepSeek 类 MLA，融合为 `fused_qkv_a_proj`）以及 `gate_proj`/`up_proj`（融合为 `gate_up_proj`）。非 GGUF 方案默认 `True`，GGUF 方案默认 `False`；设为 `False` 或设置环境变量 `AR_DISABLE_DEFAULT_SHARED_LAYERS=1`，即可让 AutoScheme 为各投影层独立选择量化配置。命令行参数：`--disable_default_shared_layers`。
 
 `batch_size (Optional[int])`：设为 `1` 可以降低显存占用，但会增加训练时间。
 
