@@ -1646,14 +1646,14 @@ def get_score_for_scheme(
             ds = _fallback
 
         try:
-            loader, _, _, _ = get_mllm_dataloader(
+            loader, _, _ = get_mllm_dataloader(
                 template=template,
                 model=model,
                 tokenizer=tokenizer,
                 processor=processor,
                 dataset=ds,
                 seqlen=seqlen,
-                bs=batch_size,
+                bs=1,  # images and texts differ in size, the collator cannot stack them
                 nsamples=nsamples,
                 # If, for any reason, get_mllm_dataloader still falls back to
                 # text-only, force it to hard-error rather than silently
@@ -1715,7 +1715,6 @@ def get_score_for_scheme(
                     f"falling back to multimodal calibration dataloader."
                 )
                 mllm_loader = _build_mllm_calib_dataloader()
-                batch_size = 1
                 if mllm_loader is None:
                     raise
                 model_forward_low_gpu(
