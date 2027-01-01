@@ -841,6 +841,7 @@ def get_ultrachat_dataset(
     system_prompt=None,
     nsamples=512,
 ):
+    split = _normalize_split(split)
     if split is None:
         split = "train_sft"
     all_splits = ["train_sft", "test_sft", "train_gen", "test_gen"]
@@ -909,6 +910,7 @@ def get_ultradata_agent_dataset(
     ``messages + tools`` exceeds it, since only the tool schema overflows); only
     if there are not enough of those do we fall back to the oversized ones.
     """
+    split = _normalize_split(split)
     if split is None:
         split = "train"
 
@@ -1215,6 +1217,7 @@ def get_ultrafinweb_dataset(
     system_prompt=None,
     nsamples=512,
 ):
+    split = _normalize_split(split)
     if split is not None:
         if split not in ["en", "zh"]:
             raise ValueError("split must be one of ['en', 'zh'] for Ultra-FineWeb dataset")

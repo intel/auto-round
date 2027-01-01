@@ -631,6 +631,19 @@ class TestUltraDataAgentDataset:
 
         assert calls == ["Code-Agent", "Tool-Use"]
 
+    def test_ultradata_split_option(self, tokenizer, monkeypatch):
+        splits = []
+
+        def _mock_load_dataset(repo, cfg, **kwargs):
+            splits.append(kwargs["split"])
+            return FakeIterableDataset([{"messages": [{"role": "user", "content": "hello world"}], "tools": None}])
+
+        monkeypatch.setattr(cd, "load_dataset", _mock_load_dataset)
+
+        cd._get_dataset_impl(tokenizer, 32, "openbmb/UltraData-SFT-Agent-2609:config=Code-Agent:split=train")
+
+        assert splits == ["train"]
+
     def test_ultradata_schema_cast_error_falls_back_to_data_files(self, tokenizer, monkeypatch):
         class BrokenIterableDataset:
             def shuffle(self, seed=None, **kwargs):
