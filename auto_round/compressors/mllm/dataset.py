@@ -96,7 +96,7 @@ class LlavaDataset(Dataset):
         self.tokenizer = tokenizer
         if os.path.exists(dataset_path):
             logger.info(f"use dataset {dataset_path}, loading from disk...")
-            with open(dataset_path, "r") as f:
+            with open(dataset_path, encoding="utf-8") as f:
                 self.questions = json.load(f)
         else:
             if dataset_path == "liuhaotian/llava":
@@ -193,6 +193,8 @@ class LlavaDataset(Dataset):
                     new_questions.append(source)
                 if len(new_questions) >= nsamples:
                     return new_questions
+            if min_word_len <= 0:
+                return new_questions  # fewer than nsamples questions in the file, all of them are taken
             if min_word_len > max_len:
                 logger.debug(
                     f"seqlen={min_word_len} is greater than the max length of dataset {max_len},"
@@ -306,13 +308,14 @@ def get_mllm_dataloader(
         )
 
     if os.path.isfile(dataset) or dataset in MLLM_DATASET:
-        if seqlen > MLLM_DATASET[dataset].MAX_SUPPORT_SEQLEN:
+        # A local file holds questions in the LLaVA format.
+        dataset_cls = MLLM_DATASET.get(dataset, MLLM_DATASET["liuhaotian/llava"])
+        if seqlen > dataset_cls.MAX_SUPPORT_SEQLEN:
             logger.warning(
                 f"seqlen({seqlen}) is greater than the maximum length supported by the {dataset},"
-                f" reset to {MLLM_DATASET[dataset].MAX_SUPPORT_SEQLEN}"
+                f" reset to {dataset_cls.MAX_SUPPORT_SEQLEN}"
             )
             seqlen = 512
-        dataset_cls = MLLM_DATASET[dataset]
         dataset_kwargs = {
             "seqlen": seqlen,
             "truncation": truncation,
