@@ -110,6 +110,11 @@ An existing torchrun environment is reused without launching more workers.
   replica count and an evenly split global batch. Blocks that fail runtime
   sample/batch eligibility checks tune serially with a reason logged.
   `auto` selects an eligible replica count.
+- **Gemma 4** blocks that reuse shared KV tune serially in `split` mode because
+  the cached batch cannot be split with the inputs. This can limit DP speedup.
+  `per_replica` allows these blocks to tune in parallel but increases the global
+  batch size. In both modes, blocks that store or reuse shared KV collect
+  activations on a single GPU.
 - With DP and AWQ, the AWQ calibration forward (activation statistics and the cached
   parent-module calls), the smoothing-ratio grid search and the weight-clip search are
   sharded across the GPUs too. Captures are merged in sample order, so the quantized

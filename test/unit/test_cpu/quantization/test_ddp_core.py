@@ -1276,6 +1276,7 @@ class TestMirrorPoolUnit:
         from auto_round.parallel.dp.engine import MirrorPool
         from auto_round.special_model_handler.gemma4 import _attach_gemma4_rotary_emb
 
+        pytest.importorskip("transformers", minversion="5.6")
         gemma = pytest.importorskip("transformers.models.gemma4.modeling_gemma4")
         cfg = gemma.Gemma4TextConfig(
             vocab_size=64,
@@ -1297,12 +1298,15 @@ class TestMirrorPoolUnit:
         shared = model.layers[0]._shared_kv_states_global_ref
         for writer in model.layers[:2]:
             block_forward(writer, x, positions, device=x.device).sum().backward()
-            key = shared[writer.self_attn.layer_type][0]
+            # Transformers 5.6 and 5.7 key shared KV by layer index.
+            attn = writer.self_attn
+            cache_key = attn.layer_type if attn.layer_type in shared else attn.layer_idx
+            key = shared[cache_key][0]
             assert not key.is_leaf
             pool = MirrorPool(writer, [x.device, torch.device("cpu:1"), torch.device("meta")])
             home, mirror, meta = pool.reps
             assert home._shared_kv_states_global_ref is shared
-            assert shared[writer.self_attn.layer_type][0] is key
+            assert shared[cache_key][0] is key
             for name, pair in shared.items():
                 assert all(t.is_meta for t in meta._shared_kv_states_global_ref[name])
                 for src, dst in zip(pair, mirror._shared_kv_states_global_ref[name], strict=True):
