@@ -367,6 +367,10 @@ def quantize_weight_rtn(
     # float32 buffers on the target device).
     weight = weight.to(device=device, dtype=torch.float32)
 
+    if group_size == -1:  # one group per row
+        group_size = in_features
+    unpadded_in_features = in_features
+
     # --- pad in_features to multiple of group_size ---
     if in_features % group_size != 0:
         pad = group_size - (in_features % group_size)
@@ -481,6 +485,10 @@ def quantize_weight_rtn(
         qzeros = (zp_packed << _shifts[None, None, :]).sum(dim=2).to(torch.int32)
         del zp_packed
     del _shifts
+
+    # Remove input padding from qweight: loaders derive its rows from the unpadded in_features
+    if unpadded_in_features % pack_factor == 0:
+        qweight = qweight[: unpadded_in_features // pack_factor]
 
     # Remove output padding from qweight / scales (qzeros stays in pack units)
     if out_pad > 0:
