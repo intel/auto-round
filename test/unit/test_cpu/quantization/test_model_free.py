@@ -1369,6 +1369,17 @@ class TestModelFreeQuantize:
         AutoRound(model=model_dir, scheme="W4A16", model_free=True, device_map="cpu").quantize_and_save(output_dir)
         assert os.path.exists(os.path.join(output_dir, "model.safetensors.index.json"))
 
+    def test_index_of_single_shard_source_is_not_copied(self, tmp_path):
+        """The only output shard is saved as model.safetensors, so the source index would name a missing file."""
+        model_dir = _make_model_dir(tmp_path, _SIMPLE_CONFIG, _SIMPLE_TENSORS)
+        shard_name = "model.safetensors-00001-of-00001.safetensors"
+        os.rename(os.path.join(model_dir, "model.safetensors"), os.path.join(model_dir, shard_name))
+        with open(os.path.join(model_dir, "model.safetensors.index.json"), "w") as f:
+            json.dump({"metadata": {"total_size": 0}, "weight_map": dict.fromkeys(_SIMPLE_TENSORS, shard_name)}, f)
+        output_dir = str(tmp_path / "output")
+        AutoRound(model=model_dir, scheme="W4A16", model_free=True, device_map="cpu").quantize_and_save(output_dir)
+        assert [f for f in os.listdir(output_dir) if "safetensors" in f] == ["model.safetensors"]
+
     def test_quant_lm_head(self, tmp_path):
         model_dir = _make_model_dir(tmp_path, _SIMPLE_CONFIG, _SIMPLE_TENSORS)
         output_dir = str(tmp_path / "output")

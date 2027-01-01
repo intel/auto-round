@@ -2980,11 +2980,7 @@ def _list_remote_weight_shards(model_name_or_path: str, subfolder: str | None = 
 
 
 def _is_weight_shard(fname: str) -> bool:
-    """Return True if *fname* is a weight shard (safetensors or .bin).
-
-    Excludes index files (``*.index.json``) so that they are copied to the
-    output directory as normal metadata.
-    """
+    """Return True if *fname* is a weight shard (safetensors or .bin), not an index file (``*.index.json``)."""
     if fname.endswith(".index.json"):
         return False
     return fname.endswith((".safetensors", ".bin"))

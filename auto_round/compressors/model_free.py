@@ -1661,7 +1661,8 @@ class _ModelFreeCompressorCore:
 
         metadata_dir = self.work_dir if self.is_streaming else self.source_dir
         for fname in os.listdir(metadata_dir):
-            if _is_weight_shard(fname) or _is_stale_quantization_metadata(fname):
+            # The source index lists the source shards; _write_index has already written the one for the output.
+            if _is_weight_shard(fname) or fname.endswith(".index.json") or _is_stale_quantization_metadata(fname):
                 continue
             src = os.path.join(metadata_dir, fname)
             dst = os.path.join(self.output_dir, fname)
