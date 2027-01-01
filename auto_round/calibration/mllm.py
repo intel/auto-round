@@ -143,11 +143,8 @@ class MLLMCalibrator(LLMCalibrator):
                 # text set) is valid calibration for a VLM whose non-text
                 # modules are NOT being quantized -- the full-model forward
                 # runs text-only and the generic-dict branch of the loop below
-                # feeds model(**batch). Upstream instead falls through to
-                # get_mllm_dataloader, which KeyErrors on any dataset not in
-                # its MLLM_DATASET registry (its `os.path.isfile(dataset) or
-                # dataset in MLLM_DATASET` guard still indexes MLLM_DATASET
-                # with the file path).
+                # feeds model(**batch). get_mllm_dataloader would read a local
+                # file as LLaVA-format questions with images.
                 from auto_round.calib_dataset import get_dataloader
 
                 logger.info(

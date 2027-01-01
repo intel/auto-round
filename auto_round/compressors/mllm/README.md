@@ -86,6 +86,7 @@ For MLLMs quantizing only text modules at 4 bits and above, the default is **75%
 
 Through argument --dataset(text file), user can use other datasets such as "liuhaotian/llava_conv_58k" "
 liuhaotian/llava_instruct_80k", "liuhaotian/llava_instruct_150k" or a file path to use local file.
+With `--quant_nontext_module`, a local file is read in the LLaVA format: a JSON list of questions with `image` and `conversations`. Without it, the file is read as text.
 
 </details>
 
