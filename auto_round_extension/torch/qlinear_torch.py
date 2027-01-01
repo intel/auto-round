@@ -62,28 +62,52 @@ class GenericBitPackingMixin:
     """
 
     def _to_intweight(self, linear, scales, zeros, device):
-        """Dequantization-domain -> integer grid, shared by the packing routines."""
-        W = linear.weight.data.to(device).clone()
+        """Quantize ``linear.weight`` onto the clamped ``[0, maxq]`` int32 grid."""
+        W = linear.weight.data.to(device)
         if type(linear) == nn.Conv2d:
             W = W.flatten(1)
         if type(linear) == transformers.pytorch_utils.Conv1D:
             W = W.t()
 
-        repeat_scales = scales.to(device).repeat_interleave(self.group_size, 1)
+        # Clamp into [0, maxq]: the searched (scale, zp) grid may leave
+        # round(W/s + zp) outside the level range (the search evaluates
+        # the clamped loss). An unclamped value shifts bits into the
+        # neighboring packed slot, or wraps in the generic 5/6/7-bit stream,
+        # which keeps only the low ``bits`` bits of a level.
+        if W.shape[1] % self.group_size == 0:
+            n_groups = W.shape[1] // self.group_size
+            W_grouped = W.reshape(W.shape[0], n_groups, self.group_size)
+            scales_g = scales.to(device)[:, :n_groups].unsqueeze(-1)
+            intweight = W_grouped / scales_g
+            if isinstance(zeros, torch.Tensor):
+                zeros_g = zeros.to(device)[:, :n_groups].unsqueeze(-1)
+                if torch.result_type(intweight, zeros_g) == intweight.dtype:
+                    intweight.add_(zeros_g)
+                else:
+                    intweight = intweight + zeros_g
+            else:
+                if torch.result_type(intweight, zeros) == intweight.dtype:
+                    intweight.add_(zeros)
+                else:
+                    intweight = intweight + zeros
+            return intweight.round_().clamp_(0, self.maxq).to(torch.int32).reshape(W.shape)
+
+        repeat_scales = scales.to(device).repeat_interleave(self.group_size, 1)[:, : W.shape[1]]
+        intweight = W / repeat_scales
+        del repeat_scales
         if isinstance(zeros, torch.Tensor):
-            repeat_zeros = zeros.to(device).repeat_interleave(self.group_size, 1)
-            intweight = torch.round(W.to(device) / repeat_scales[:, : W.shape[1]] + repeat_zeros[:, : W.shape[1]])
+            repeat_zeros = zeros.to(device).repeat_interleave(self.group_size, 1)[:, : W.shape[1]]
+            if torch.result_type(intweight, repeat_zeros) == intweight.dtype:
+                intweight.add_(repeat_zeros)
+            else:
+                intweight = intweight + repeat_zeros
+            del repeat_zeros
         else:
-            intweight = torch.round(W.to(device) / repeat_scales[:, : W.shape[1]] + zeros)
-        # Clamp into [0, maxq], for the same reason ``pack_248_bits`` and
-        # ``pack_3bits`` do: the searched (scale, zp) grid may leave
-        # round(W/s + zp) outside the level range, and an out-of-range level
-        # does not round-trip -- the generic bit-stream keeps only the low
-        # ``bits`` bits, so a level of maxq + 2 decodes as 1 and the
-        # dequantized weight is off by nearly the whole range. The 2/3/4/8-bit
-        # paths already clamp; the generic 5/6/7-bit path did not.
-        intweight = intweight.clamp_(0, self.maxq)
-        return intweight.to(torch.int32)
+            if torch.result_type(intweight, zeros) == intweight.dtype:
+                intweight.add_(zeros)
+            else:
+                intweight = intweight + zeros
+        return intweight.round_().clamp_(0, self.maxq).to(torch.int32)
 
     def pack_generic_bits(self, linear, scales, zeros, g_idx=None, device=None, zp_offset=0):
         """Pack 5/6/7-bit weights using the generic little-endian bit-stream layout.
