@@ -213,6 +213,22 @@ class EvalArgumentParser(argparse.ArgumentParser):
             "Lower values give more creative/random results.",
         )
         diffusion_args.add_argument(
+            "--cfg_reference_model",
+            default=None,
+            help="Full-precision Wan text-to-video checkpoint for matched, per-step CFG NMSE evaluation (no video decoding).",
+        )
+        diffusion_args.add_argument(
+            "--guidance_scale_2", default=None, type=float, help="Wan low-noise expert guidance scale."
+        )
+        diffusion_args.add_argument(
+            "--negative_prompt", default=None, help="Negative prompt for matched CFG evaluation."
+        )
+        diffusion_args.add_argument("--height", default=None, type=int, help="Frame height for matched CFG evaluation.")
+        diffusion_args.add_argument("--width", default=None, type=int, help="Frame width for matched CFG evaluation.")
+        diffusion_args.add_argument(
+            "--num_frames", default=None, type=int, help="Frame count for matched CFG evaluation."
+        )
+        diffusion_args.add_argument(
             "--num_inference_steps",
             default=50,
             type=int,
@@ -244,10 +260,6 @@ def _eval_init(tasks, model_path, device, disable_trust_remote_code=False, dtype
 
 
 def eval(args):
-    require_version(
-        "lm_eval>=0.4.2", "lm-eval is required for evaluation, please install it with `pip install 'lm-eval>=0.4.2'`"
-    )
-
     args.model_name = _resolve_exported_model_path(args.model_name)
 
     if is_diffusion_model(args.model_name, trust_remote_code=not args.disable_trust_remote_code):
@@ -257,6 +269,11 @@ def eval(args):
         pipe, _ = diffusion_load_model(args.model_name, trust_remote_code=not args.disable_trust_remote_code)
         evaluate_diffusion_model(args, pipe=pipe)
         return
+    if getattr(args, "cfg_reference_model", None) is not None:
+        raise ValueError("--cfg_reference_model requires a diffusion model.")
+    require_version(
+        "lm_eval>=0.4.2", "lm-eval is required for evaluation, please install it with `pip install 'lm-eval>=0.4.2'`"
+    )
     if args.eval_backend == "vllm":
         assert isinstance(args.model_name, str), "vllm evaluation only supports model name or path."
         eval_with_vllm(args)
