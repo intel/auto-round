@@ -1652,7 +1652,7 @@ def get_block_names(model, quant_vision=False):
         return _get_llm_block_names(model)
 
 
-def get_lm_head_name(model):
+def get_lm_head_name(model, *, allow_fallback: bool = True):
     """Resolve the name of the LM head module (e.g. ``lm_head``).
 
     Prefers the model's own ``get_output_embeddings()`` declaration — the
@@ -1662,6 +1662,11 @@ def get_lm_head_name(model):
     unregistered heads (trust-remote-code, diffusers, plain ``nn.Module``).
     Weight tying shares parameters while module objects stay distinct, so the
     identity mapping stays unambiguous for tied models.
+
+    ``allow_fallback=False`` disables the last-leaf walk: callers that use the
+    result to *exclude* a module (e.g. rotation) must not guess, because the
+    walk returns the final leaf of objects that have no output head at all
+    (a bare ``nn.Sequential`` resolves to its last layer).
     """
     getter = getattr(model, "get_output_embeddings", None)
     if callable(getter):
@@ -1674,6 +1679,8 @@ def get_lm_head_name(model):
                 if module is head:
                     return name
             # an unregistered head: fall through to the last-leaf walk
+    if not allow_fallback:
+        return None
     block_names = get_block_names(model, True)
     last_name = None
     for n, m in model.named_modules():

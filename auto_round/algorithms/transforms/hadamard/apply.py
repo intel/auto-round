@@ -34,9 +34,24 @@ from auto_round.algorithms.transforms.hadamard.config import RotationConfig, nor
 from auto_round.algorithms.transforms.hadamard.transforms import build_hadamard_transform
 from auto_round.compressors.utils import is_nv_fp
 from auto_round.experimental.qmodules.base import QModuleBase
-from auto_round.utils import logger
+from auto_round.utils import get_lm_head_name, logger
 
-__all__ = ["HadamardRotation", "apply_rotation_transform"]
+__all__ = [
+    "ROTATED_MODULE_NAMES_ATTR",
+    "TRANSFORM_APPLIED_ATTR",
+    "HadamardRotation",
+    "apply_rotation_transform",
+]
+
+#: Full module paths that received the per-Linear transform metadata (the
+#: input/weight pair published via the TEQ-equivalent protocol). Exporters use
+#: this to tell which layers the rotation could have touched.
+ROTATED_MODULE_NAMES_ATTR = "_autoround_rotated_module_names"
+
+#: Marks a model whose per-Linear transform backend actually ran in this
+#: process. Exporters pair it with the commit marker to decide whether a layer
+#: declaration is trustworthy or whether they must fall back to legacy behavior.
+TRANSFORM_APPLIED_ATTR = "_autoround_hadamard_transform_applied"
 
 
 def _triton_available(data_type: str = "mx_fp") -> bool:
@@ -149,17 +164,28 @@ class HadamardRotation(BaseRotation, SerializerMixin):
         # backend == "transform": original per-Linear triton-fused path.
         # Collect target modules.
         target_types = (torch.nn.Linear, QModuleBase)
+        # Resolve the output head so non-standard names (e.g. ``embed_out``) are
+        # skipped like ``lm_head``. No last-leaf fallback here: for objects
+        # without an output head it would return an ordinary layer.
+        head_name = get_lm_head_name(model, allow_fallback=False)
+        rotated_names = set(getattr(model, ROTATED_MODULE_NAMES_ATTR, ()) or ())
 
         modules = [(name, module) for name, module in model.named_modules() if isinstance(module, target_types)]
 
         _desc = desc or f"Applying {cfg.hadamard_type} transforms"
         for name, module in tqdm.tqdm(modules, desc=_desc, disable=not use_tqdm):
-            if "lm_head" in name:
+            if name == head_name or "lm_head" in name:
                 continue
             _apply_to_module(model, module, cfg, location, data_type)
+            if location == "weight":
+                rotated_names.add(name)
 
         # Store config on model for serialisation / downstream inspection.
         model._rotation_config = cfg
+        # Record which layers could have been rotated (their weights are only
+        # committed once a quantization wrapper runs) and that this backend ran.
+        setattr(model, ROTATED_MODULE_NAMES_ATTR, frozenset(rotated_names))
+        setattr(model, TRANSFORM_APPLIED_ATTR, True)
         return model
 
     # ------------------------------------------------------------------
@@ -218,6 +244,8 @@ class HadamardRotation(BaseRotation, SerializerMixin):
         self._layerwise_location = location
         self._layerwise_data_type = data_type
         model._rotation_config = self.config
+        self._layerwise_rotated_names: set[str] = set(getattr(model, ROTATED_MODULE_NAMES_ATTR, ()) or ())
+        setattr(model, TRANSFORM_APPLIED_ATTR, True)
         return self
 
     def rotate_layer(
@@ -231,12 +259,23 @@ class HadamardRotation(BaseRotation, SerializerMixin):
         location = getattr(self, "_layerwise_location", "weight")
         data_type = getattr(self, "_layerwise_data_type", "mx_fp")
         target_types = (torch.nn.Linear, QModuleBase)
+        prefix = getattr(layer, "global_name", None)
+        rotated_names = getattr(self, "_layerwise_rotated_names", None)
+        if rotated_names is None:
+            rotated_names = self._layerwise_rotated_names = set()
         for name, module in layer.named_modules():
             if not isinstance(module, target_types):
                 continue
             if "lm_head" in name:
                 continue
             _apply_to_module(layer, module, cfg, location, data_type)
+            rotated_names.add(f"{prefix}.{name}" if prefix and name else (name or prefix))
+
+    def finalize_layerwise(self, model: torch.nn.Module) -> None:
+        """Persist the layer-wise rotated-module registry on the model."""
+        names = getattr(self, "_layerwise_rotated_names", None)
+        if names is not None:
+            setattr(model, ROTATED_MODULE_NAMES_ATTR, frozenset(names))
 
     # ------------------------------------------------------------------
     # SerializerMixin — Save side

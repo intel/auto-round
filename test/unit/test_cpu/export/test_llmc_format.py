@@ -545,6 +545,86 @@ class TestLLMC:
         ), f"Invalid mixed precision quantization configuration: {quantization_config}"
 
 
+def test_mixed_precision_targets_cover_fused_mlp_and_prefixed_lm_head():
+    import re
+
+    quantization_config = llmc_fp_export._build_mixed_fp_quantization_config(
+        scheme_groups={
+            (4, "mx_fp", 4): [
+                "model.language_model.layers.0.mlp.gate_proj",
+                "model.language_model.layers.0.mlp.up_proj",
+                "model.language_model.layers.0.mlp.down_proj",
+                "model.language_model.layers.1.mlp.gate_proj",
+                "lm_head",
+            ],
+            (8, "mx_fp", 8): [
+                "model.language_model.layers.0.self_attn.q_proj",
+                "model.language_model.layers.0.self_attn.k_proj",
+                "model.language_model.layers.0.self_attn.v_proj",
+                "model.language_model.layers.0.self_attn.o_proj",
+                "model.language_model.layers.1.self_attn.q_proj",
+                "model.language_model.layers.1.self_attn.k_proj",
+            ],
+        },
+        layer_config={},
+        ignore=[],
+        global_bits=8,
+        global_data_type="mx_fp",
+        global_act_bits=8,
+        model=None,
+    )
+
+    # The global (MXFP8) group covers the most layers, so it stays group_0 with the
+    # ["Linear"] catch-all; the MXFP4 override group carries prefix-agnostic regexes.
+    groups = quantization_config["config_groups"]
+    assert groups["group_0"]["targets"] == ["Linear"]
+    targets = groups["group_1"]["targets"]
+    assert len(targets) == 2
+    assert set(targets) == {"re:.*lm_head", "re:.*mlp.*proj.*"}
+
+    def matches(target, name):
+        return target.startswith("re:") and re.match(target[3:], name) is not None
+
+    mlp_names = (
+        "layers.0.mlp.gate_up_proj",
+        "model.language_model.layers.0.mlp.gate_up_proj",
+        "language_model.model.layers.0.mlp.gate_up_proj",
+        "layers.0.mlp.down_proj",
+        "model.language_model.layers.1.mlp.gate_up_proj",
+    )
+    for name in mlp_names:
+        assert any(matches(target, name) for target in targets), name
+    assert any(matches(target, "language_model.lm_head") for target in targets)
+    assert not any(matches(target, "model.language_model.layers.0.self_attn.qkv_proj") for target in targets)
+
+
+def test_fallback_group_keeps_lm_head_targeted():
+    """The catch-all group must still target lm_head when it holds the largest share."""
+    quantization_config = llmc_fp_export._build_mixed_fp_quantization_config(
+        scheme_groups={
+            (4, "mx_fp", 4): [
+                "model.layers.0.mlp.gate_proj",
+                "model.layers.0.mlp.up_proj",
+                "model.layers.0.mlp.down_proj",
+                "model.layers.1.mlp.gate_proj",
+                "lm_head",
+            ],
+            (8, "mx_fp", 8): ["model.layers.0.self_attn.q_proj"],
+        },
+        layer_config={},
+        ignore=[],
+        global_bits=8,
+        global_data_type="mx_fp",
+        global_act_bits=8,
+        model=None,
+    )
+
+    groups = quantization_config["config_groups"]
+    # Global group first, largest (MXFP4) group as the ["Linear"] fallback plus lm_head.
+    assert groups["group_0"]["targets"] == ["model.layers.0.self_attn.q_proj"]
+    assert groups["group_1"]["targets"] == ["Linear", "re:.*lm_head"]
+
+
 class TestLLMCNVFP4KV:
     """NVFP4 static KV cache: calibration, saved global scales, and CT-parity export."""
 
