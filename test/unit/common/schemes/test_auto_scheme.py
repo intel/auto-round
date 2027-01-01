@@ -2259,3 +2259,58 @@ def test_autoscheme_warning_on_mixed_non_fp(caplog, monkeypatch, tiny_opt_model_
         except Exception:
             pass  # Some combos may not be fully supported in tiny model; we care about the warning
     assert any("mixed data_types" in record.message for record in caplog.records)
+
+
+@pytest.mark.parametrize("force_mllm", [True, False])
+def test_multimodal_calibration_gets_one_question_with_its_image(monkeypatch, force_mllm):
+    """Vision scoring and the fallback for models that refuse text-only inputs both read the real dataloader."""
+    import dataclasses
+    import types
+
+    from auto_round.auto_scheme import delta_loss
+    from auto_round.compressors.mllm.dataset import MLLM_DATASET
+    from auto_round.compressors.mllm.processor import BasicProcessor
+    from auto_round.compressors.mllm.template import TEMPLATES
+
+    class ImageProcessor(BasicProcessor):
+        def get_input(self, text, images, **kwargs):
+            return {"input_ids": torch.arange(len(text[-1]["content"])), "pixel_values": torch.ones(3)}
+
+    questions = [
+        {
+            "image": "0.jpg",
+            "conversations": [{"from": "human", "value": "<image>"}, {"from": "gpt", "value": "word " * words}],
+        }
+        for words in (4, 6)
+    ]
+    text_loader, batches = object(), []
+
+    def forward(model, loader, **kwargs):
+        if loader is text_loader:
+            raise ValueError("the model needs an image")
+        batches.extend(loader)
+
+    monkeypatch.setitem(TEMPLATES, "tiny_vlm", dataclasses.replace(TEMPLATES["default"], processor=ImageProcessor()))
+    monkeypatch.setattr(MLLM_DATASET["liuhaotian/llava"], "_download_questions", lambda self, name: questions)
+    monkeypatch.setattr(delta_loss, "get_dataloader", lambda *args, **kwargs: text_loader)
+    monkeypatch.setattr(delta_loss, "get_block_names", lambda *args, **kwargs: [[]])
+    monkeypatch.setattr(delta_loss, "model_forward_low_gpu", forward)
+    model = torch.nn.Module()
+    model.config = types.SimpleNamespace(model_type="tiny_vlm")
+
+    delta_loss.get_score_for_scheme(
+        model=model,
+        tokenizer=None,
+        quant_layer_names=[],
+        fixed_layer_scheme={},
+        dataset="NeelNanda/pile-10k",
+        nsamples=2,
+        seqlen=4,
+        batch_size=8,
+        processor=object(),
+        is_vlm=True,
+        force_mllm=force_mllm,
+    )
+
+    assert [batch["input_ids"].shape for batch in batches] == [(1, 20), (1, 30)]
+    assert all(batch["pixel_values"].shape == (1, 3) for batch in batches)

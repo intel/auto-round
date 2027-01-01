@@ -48,7 +48,7 @@ def test_calibration_memory_errors_do_not_change_dataset(
 
     def multimodal_loader(**kwargs):
         fallback_calls.append(kwargs["dataset"])
-        return [], None, None, None
+        return [], None, None
 
     # Exercise both real calibration branches without allocating GPU memory.
     def low_gpu_forward(model, loader, **kwargs):
