@@ -28,6 +28,7 @@ from auto_round.logger import logger
 from auto_round.parallel.dp.engine import (
     ENGINE_CALIBRATION_STATS,
     _quantizer_policy,
+    _shared_kv_role,
     distribute_pool,
     resolve_tune_ddp_plan_,
     sharded_nograd_forward,
@@ -101,6 +102,10 @@ class TuneParallelContext:
             raise
         except Exception as e:  # pragma: no cover - resolver reachability on odd hosts
             logger.warning("[tune-ddp] collection sharding declined: resolver unreachable (%s)", e)
+            return ctx
+        # Collection only merges outputs and hook stats. Shared K/V must keep
+        # the serial writer's final batch, and readers need full batches too.
+        if plan.world > 1 and _shared_kv_role(block):
             return ctx
         ctx.devices = plan.devices if plan.world > 1 else None
         ctx.collect_forward_cap = _quantizer_policy(composer.active_quantizer).collect_forward_cap
