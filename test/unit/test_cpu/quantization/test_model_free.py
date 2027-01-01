@@ -1363,6 +1363,15 @@ class TestModelFreeQuantize:
         assert "model.layers.0.mlp.fc1.weight" in keys and "model.layers.0.mlp.fc1.qweight" not in keys
         assert "model.layers.0.self_attn.q_proj.qweight" in keys
 
+    def test_one_group_per_row(self, tmp_path):
+        model_dir = _make_model_dir(tmp_path, _SIMPLE_CONFIG, _SIMPLE_TENSORS)
+        output_dir = str(tmp_path / "output")
+        AutoRound(model=model_dir, scheme="W4A16", group_size=-1, model_free=True, device_map="cpu").quantize_and_save(
+            output_dir
+        )
+        keys = _read_output_keys(output_dir)
+        assert "model.decoder.layers.0.fc1.qweight" in keys and "model.decoder.layers.0.fc1.weight" not in keys
+
     def test_multi_shard(self, tmp_path):
         model_dir = _make_model_dir(tmp_path, _SIMPLE_CONFIG, _SIMPLE_TENSORS, multi_shard=True)
         output_dir = str(tmp_path / "output")

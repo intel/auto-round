@@ -374,6 +374,22 @@ class TestQuantizeWeightRtn:
         s = sc.t().contiguous()  # [out, groups]
         return q, z, s
 
+    @pytest.mark.parametrize("group_size", [-1, 48])
+    def test_tensors_fit_the_loader(self, group_size):
+        """One group per row, and a last group that is not full."""
+        from auto_round_extension.torch.qlinear_torch import QuantLinear
+
+        torch.manual_seed(42)
+        w = torch.randn(32, 64) * 0.05
+        qw, qz, sc = quantize_weight_rtn(w, bits=4, group_size=group_size, sym=False, packing="auto_round")
+        layer = QuantLinear(4, group_size, 64, 32, bias=False)
+        layer.load_state_dict({"qweight": qw, "qzeros": qz, "scales": sc})
+
+        q, z, s = self._unpack_4bit(qw, qz, sc)
+        groups = torch.arange(64) // layer.group_size
+        w_rec = (q - z[:, groups]) * s[:, groups]
+        assert (w_rec - w).abs().max() <= 0.51 * s.max()
+
     def test_asym_auto_round_packing_stores_zp_directly(self):
         """Asym packing for the declared "auto_round" format must store zp directly.
 
