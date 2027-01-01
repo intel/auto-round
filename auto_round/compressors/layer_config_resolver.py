@@ -218,7 +218,7 @@ def _resolve_layer_config_presets(
             invalid = set(item) - set(scheme_keys + ("fixed_by_user", "scale_dtype"))
             if invalid:
                 raise ValueError(
-                    f"Invalid keys {invalid} in layer_config for '{layer_name}'. " f"Allowed keys: {scheme_keys}"
+                    f"Invalid keys {invalid} in layer_config for '{layer_name}'. Allowed keys: {scheme_keys}"
                 )
             config.update(item)
         else:
@@ -465,6 +465,11 @@ def get_fp_layer_names(model: torch.nn.Module, ignore_layers: str):
     """
     from auto_round.utils import INNER_SUPPORTED_LAYER_TYPES, SUPPORTED_LAYER_TYPES
 
+    if isinstance(ignore_layers, str):
+        # Accept the documented comma-separated string, but iterate over the
+        # individual patterns rather than the characters of the string.
+        ignore_layers = [pattern.strip() for pattern in ignore_layers.split(",") if pattern.strip()]
+
     if not ignore_layers:
         return []
 
@@ -483,7 +488,11 @@ def get_fp_layer_names(model: torch.nn.Module, ignore_layers: str):
         for name in all_layer_names:
             if fp_layer in name:
                 not_to_quantized_layers.append(name)
-    not_to_quantized_layers.extend(ignore_layers)  # keep regex name for later use
+    # Keep regex/unsupported patterns for later use, but do not duplicate a
+    # pattern that already resolved to an exact layer name.
+    for fp_layer in ignore_layers:
+        if fp_layer not in not_to_quantized_layers:
+            not_to_quantized_layers.append(fp_layer)
     if not_to_quantized_layers:
         logger.info(f"Ignored layers: {compress_layer_names(not_to_quantized_layers)}")
     return not_to_quantized_layers
