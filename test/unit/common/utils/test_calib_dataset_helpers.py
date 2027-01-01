@@ -513,6 +513,32 @@ class TestGetDatasetImpl:
 
         assert loader.call_args.kwargs["max_samples"] == calib_dataset._FINEWEB_EDU_MIN_CANDIDATES
 
+    @pytest.mark.parametrize(
+        "spec,column,expected",
+        [
+            ("openbmb/Ultra-FineWeb:split=zh", "content", "zh"),
+            ("openbmb/Ultra-FineWeb", "content", "en"),
+            ("HuggingFaceH4/ultrachat_200k:split=train_gen", "messages", "train_gen"),
+            ("HuggingFaceH4/ultrachat_200k", "messages", "train_sft"),
+        ],
+    )
+    def test_split_option_selects_the_split(self, monkeypatch, spec, column, expected):
+        import auto_round.calib_dataset as calib_dataset
+
+        text = "a calibration sample"
+        rows = [text if column == "content" else [{"role": "user", "content": text}]] * 2
+        load_dataset = MagicMock(return_value=Dataset.from_dict({column: rows}).to_iterable_dataset())
+        monkeypatch.setattr(calib_dataset, "load_dataset", load_dataset)
+
+        class Tokenizer:
+            def __call__(self, texts, **kwargs):
+                return {"input_ids": [list(range(8)) for _ in texts], "attention_mask": [[1] * 8 for _ in texts]}
+
+        dataset = calib_dataset._get_dataset_impl(Tokenizer(), 8, spec, nsamples=2)
+
+        assert load_dataset.call_args.kwargs["split"] == expected
+        assert len(dataset) == 2
+
     def test_combines_sources_with_different_metadata_schemas(self, monkeypatch):
         import auto_round.calib_dataset as calib_dataset
 
