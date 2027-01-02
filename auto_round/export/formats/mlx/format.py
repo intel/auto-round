@@ -149,9 +149,9 @@ class MLXFormat(OutputFormat):
                         if autoround_format and quant_cfg_full is not None:
                             sub_cfg["quantization_config"] = quant_cfg_full
 
-            # Flatten rope_parameters recursively so mlx-lm/mlx-vlm find rope_theta
-            # at the level it expects (top-level for LLMs, text_config for VLMs).
-            _flatten_rope_parameters_recursive(config)
+            # Flatten rope_parameters recursively so mlx-lm/mlx-vlm find rope_theta and
+            # rope_scaling at the level it expects (top-level for LLMs, text_config for VLMs).
+            _flatten_rope_parameters_recursive(config, for_transformers=autoround_format)
 
             # Backfill rope_theta from the live model.config object — required by
             # HF's model __init__ for the ``auto_round:mlx`` packing format (the
