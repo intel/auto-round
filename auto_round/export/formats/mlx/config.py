@@ -142,35 +142,44 @@ def _build_mlx_quantization_config(
 _TEXT_SUB_CONFIG_KEYS = ("text_config", "language_config", "thinker_config")
 
 
-def _flatten_rope_parameters_recursive(cfg: dict) -> None:
-    """Pop ``rope_parameters`` and surface its keys to the same level.
+def _flatten_rope_parameters_recursive(cfg: dict, for_transformers: bool = False) -> None:
+    """Surface the keys of ``rope_parameters`` to the same level.
 
-    mlx-lm / mlx-vlm both expect ``rope_theta`` (and friends) at the same level
-    as the rest of the model config — i.e. on the top-level config for LLMs and
-    on ``text_config`` for VLMs. We walk every nested dict so both cases work.
+    Most mlx-lm / mlx-vlm models read ``rope_theta`` and ``rope_scaling`` at the
+    same level as the rest of the model config — i.e. on the top-level config for
+    LLMs and on ``text_config`` for VLMs. Others, and transformers, read
+    ``rope_parameters`` itself, so it is kept. We walk every nested dict so both
+    cases work.
 
     Two ``rope_parameters`` shapes appear in the wild and both are handled:
       1. ``{"rope_theta": 1e6, "rope_type": "default", ...}`` (flat)
       2. ``{"default": {"rope_theta": 1e6, "rope_type": "default", ...}, ...}``
          (newer HF "by-mode" layout — we surface keys from the ``"default"``
          entry, falling back to the first sub-dict if absent).
+
+    ``for_transformers`` skips ``rope_scaling`` for the nested shape, because
+    transformers would apply that single dict to every layer type.
     """
     if not isinstance(cfg, dict):
         return
-    rope_params = cfg.pop("rope_parameters", None)
+    rope_params = cfg.get("rope_parameters")
     if isinstance(rope_params, dict):
         # If the dict is nested by mode, prefer "default", else any sub-dict.
         sub_dicts = {k: v for k, v in rope_params.items() if isinstance(v, dict)}
         if sub_dicts:
-            chosen = sub_dicts.get("default") or next(iter(sub_dicts.values()))
-            for k, v in chosen.items():
-                cfg.setdefault(k, v)
-        else:
-            for k, v in rope_params.items():
-                cfg.setdefault(k, v)
+            rope_params = sub_dicts.get("default") or next(iter(sub_dicts.values()))
+        for k, v in rope_params.items():
+            cfg.setdefault(k, v)
+        # Without ``rope_scaling`` these models silently run unscaled RoPE. Some look up ``type``, not ``rope_type``.
+        rope_type = rope_params.get("rope_type", "default")
+        is_scaled = rope_type != "default" or "mrope_section" in rope_params
+        if is_scaled and not (sub_dicts and for_transformers):
+            cfg.setdefault("rope_scaling", {"type": rope_type, **rope_params})
+    else:
+        cfg.pop("rope_parameters", None)
     for v in cfg.values():
         if isinstance(v, dict):
-            _flatten_rope_parameters_recursive(v)
+            _flatten_rope_parameters_recursive(v, for_transformers)
 
 
 def _extract_rope_theta_from_obj(config_obj) -> "float | None":

@@ -97,7 +97,7 @@ class TestFlattenRopeParameters:
         }
         _flatten_rope_parameters_recursive(cfg)
         assert cfg.get("rope_theta") == 1e6
-        assert "rope_parameters" not in cfg
+        assert cfg["rope_parameters"]["other"] == {"rope_theta": 2e6}
 
     def test_nested_rope_parameters_fallback_to_first(self):
         cfg = {
@@ -136,6 +136,35 @@ class TestFlattenRopeParameters:
         _flatten_rope_parameters_recursive(cfg)
         # rope_parameters is popped (removed) even when not a dict
         assert "rope_parameters" not in cfg
+
+    def test_scaled_rope_is_kept_for_mlx(self):
+        rope = {"rope_type": "llama3", "rope_theta": 5e5, "factor": 8.0}
+        cfg = {"text_config": {"rope_parameters": dict(rope)}}
+        _flatten_rope_parameters_recursive(cfg)
+        assert cfg["text_config"]["rope_parameters"] == rope
+        assert cfg["text_config"]["rope_scaling"] == {"type": "llama3", **rope}
+
+    def test_mrope_section_is_kept_for_mlx(self):
+        cfg = {"rope_parameters": {"rope_type": "default", "rope_theta": 1e6, "mrope_section": [16, 24, 24]}}
+        _flatten_rope_parameters_recursive(cfg)
+        assert cfg["rope_scaling"]["mrope_section"] == [16, 24, 24]
+
+    def test_default_rope_adds_no_scaling(self):
+        cfg = {"rope_parameters": {"rope_type": "default", "rope_theta": 1e6}}
+        _flatten_rope_parameters_recursive(cfg)
+        assert "rope_scaling" not in cfg
+
+    @pytest.mark.parametrize("for_transformers", [False, True])
+    def test_per_layer_type_scaling(self, for_transformers):
+        rope = {
+            "full_attention": {"rope_type": "linear", "rope_theta": 1e6, "factor": 8.0},
+            "sliding_attention": {"rope_type": "default", "rope_theta": 1e4},
+        }
+        cfg = {"rope_parameters": rope}
+        _flatten_rope_parameters_recursive(cfg, for_transformers=for_transformers)
+        assert cfg["rope_parameters"] == rope
+        # transformers would apply one ``rope_scaling`` to the sliding layers too.
+        assert ("rope_scaling" in cfg) is not for_transformers
 
 
 # ==============================================================================
